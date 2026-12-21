@@ -87,6 +87,7 @@ unicode-width = "0.1"
 
 # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -100,6 +101,7 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

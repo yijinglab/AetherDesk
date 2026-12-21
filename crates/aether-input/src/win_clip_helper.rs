@@ -12,10 +12,11 @@
 
 use crate::{
     clip_ipc::{read_cmd, read_event, write_cmd, write_event, HelperCmd, HelperEvent},
-    clipboard::{ClipboardBridge, ClipboardItem},
+    clipboard::{ClipboardBridge, ClipboardItem, LazyClipboardProvider, LazyFileRangeReader},
     win_clipboard::active_interactive_session_id,
 };
 use std::{
+    collections::HashMap,
     ffi::c_void,
     fs::File,
     io::{BufReader, BufWriter, Write},
@@ -23,7 +24,7 @@ use std::{
     os::windows::io::FromRawHandle,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -63,11 +64,167 @@ extern "system" {
     fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
 }
 
+enum PendingIpcReply {
+    Image(mpsc::SyncSender<anyhow::Result<(u32, u32, Vec<u8>)>>),
+    FileRange(mpsc::SyncSender<anyhow::Result<Vec<u8>>>),
+    Files(mpsc::SyncSender<anyhow::Result<Vec<PathBuf>>>),
+}
+
+struct IpcLazyProvider {
+    stdout_writer: Arc<Mutex<BufWriter<std::io::Stdout>>>,
+    next_req_id: Arc<AtomicU64>,
+    next_stream_id: Arc<AtomicU64>,
+    pending: Arc<Mutex<HashMap<u64, PendingIpcReply>>>,
+}
+
+impl IpcLazyProvider {
+    fn new(stdout_writer: Arc<Mutex<BufWriter<std::io::Stdout>>>) -> Arc<Self> {
+        Arc::new(Self {
+            stdout_writer,
+            next_req_id: Arc::new(AtomicU64::new(1)),
+            next_stream_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn send_evt(&self, evt: &HelperEvent) -> anyhow::Result<()> {
+        let mut g = self
+            .stdout_writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("clipboard-helper stdout poisoned"))?;
+        write_event(&mut *g, evt)?;
+        Ok(())
+    }
+}
+
+struct IpcLazyFileRangeReader {
+    provider: Arc<IpcLazyProvider>,
+    stream_id: u64,
+    offer_id: u64,
+    entry_index: u32,
+    file_size: u64,
+}
+
+impl LazyFileRangeReader for IpcLazyFileRangeReader {
+    fn read_range(&mut self, offset: u64, len: u32) -> anyhow::Result<Vec<u8>> {
+        let req_id = self.provider.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.provider
+            .pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("pending map poisoned"))?
+            .insert(req_id, PendingIpcReply::FileRange(tx));
+        if let Err(err) = self.provider.send_evt(&HelperEvent::PullFileRangeReq {
+            req_id,
+            stream_id: self.stream_id,
+            offer_id: self.offer_id,
+            entry_index: self.entry_index,
+            file_size: self.file_size,
+            offset,
+            len,
+        }) {
+            if let Ok(mut g) = self.provider.pending.lock() {
+                g.remove(&req_id);
+            }
+            return Err(err);
+        }
+        match rx.recv_timeout(Duration::from_secs(20)) {
+            Ok(res) => res,
+            Err(_) => {
+                if let Ok(mut g) = self.provider.pending.lock() {
+                    g.remove(&req_id);
+                }
+                anyhow::bail!("clipboard-helper timed out waiting for file range chunk")
+            }
+        }
+    }
+}
+
+impl Drop for IpcLazyFileRangeReader {
+    fn drop(&mut self) {
+        let _ = self.provider.send_evt(&HelperEvent::CloseFileRange {
+            stream_id: self.stream_id,
+        });
+    }
+}
+
+impl LazyClipboardProvider for IpcLazyProvider {
+    fn pull_image(&self, offer_id: u64) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("pending map poisoned"))?
+            .insert(req_id, PendingIpcReply::Image(tx));
+        if let Err(err) = self.send_evt(&HelperEvent::PullImageReq { req_id, offer_id }) {
+            if let Ok(mut g) = self.pending.lock() {
+                g.remove(&req_id);
+            }
+            return Err(err);
+        }
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(res) => res,
+            Err(_) => {
+                if let Ok(mut g) = self.pending.lock() {
+                    g.remove(&req_id);
+                }
+                anyhow::bail!("clipboard-helper timed out waiting for lazy image")
+            }
+        }
+    }
+
+    fn open_file_range_reader(
+        &self,
+        offer_id: u64,
+        entry_index: u32,
+        file_size: u64,
+    ) -> anyhow::Result<Box<dyn LazyFileRangeReader>> {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(IpcLazyFileRangeReader {
+            provider: Arc::new(Self {
+                stdout_writer: Arc::clone(&self.stdout_writer),
+                next_req_id: Arc::clone(&self.next_req_id),
+                next_stream_id: Arc::clone(&self.next_stream_id),
+                pending: Arc::clone(&self.pending),
+            }),
+            stream_id,
+            offer_id,
+            entry_index,
+            file_size,
+        }))
+    }
+
+    fn pull_files_to_cache(&self, offer_id: u64) -> anyhow::Result<Vec<PathBuf>> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending
+            .lock()
+            .map_err(|_| anyhow::anyhow!("pending map poisoned"))?
+            .insert(req_id, PendingIpcReply::Files(tx));
+        if let Err(err) = self.send_evt(&HelperEvent::PullFilesReq { req_id, offer_id }) {
+            if let Ok(mut g) = self.pending.lock() {
+                g.remove(&req_id);
+            }
+            return Err(err);
+        }
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(res) => res,
+            Err(_) => {
+                if let Ok(mut g) = self.pending.lock() {
+                    g.remove(&req_id);
+                }
+                anyhow::bail!("clipboard-helper timed out waiting for lazy files")
+            }
+        }
+    }
+}
+
 /// Entrypoint invoked by `aether-desktop.exe --clipboard-helper` inside the active user's desktop
 /// session (`WinSta0\Default`). Communicates strictly via binary-framed `stdin` / `stdout`.
 pub fn run_windows_clipboard_helper_stdio() -> anyhow::Result<()> {
     let mut stdin_reader = BufReader::new(std::io::stdin().lock());
     let stdout_writer = Arc::new(Mutex::new(BufWriter::new(std::io::stdout())));
+    let ipc_lazy_provider = IpcLazyProvider::new(Arc::clone(&stdout_writer));
 
     let send_evt = |writer: &Arc<Mutex<BufWriter<std::io::Stdout>>>, evt: &HelperEvent| -> bool {
         if let Ok(mut g) = writer.lock() {
@@ -189,6 +346,72 @@ pub fn run_windows_clipboard_helper_stdio() -> anyhow::Result<()> {
             Ok(Some(HelperCmd::RecheckNow)) => {
                 bridge.recheck_now();
             }
+            Ok(Some(HelperCmd::RegisterLazyImage { offer_id })) => {
+                bridge.register_remote_lazy_image(
+                    offer_id,
+                    Arc::clone(&ipc_lazy_provider) as Arc<dyn LazyClipboardProvider>,
+                );
+            }
+            Ok(Some(HelperCmd::RegisterLazyFiles { offer_id, entries })) => {
+                bridge.register_remote_lazy_files(
+                    offer_id,
+                    entries,
+                    Arc::clone(&ipc_lazy_provider) as Arc<dyn LazyClipboardProvider>,
+                );
+            }
+            Ok(Some(HelperCmd::ClearLazyClipboard)) => {
+                bridge.clear_remote_lazy_clipboard();
+            }
+            Ok(Some(HelperCmd::PullImageReply {
+                req_id,
+                ok,
+                width,
+                height,
+                png_bytes,
+                error,
+            })) => {
+                if let Ok(mut g) = ipc_lazy_provider.pending.lock() {
+                    if let Some(PendingIpcReply::Image(tx)) = g.remove(&req_id) {
+                        let _ = tx.send(if ok {
+                            Ok((width, height, png_bytes))
+                        } else {
+                            Err(anyhow::anyhow!(error))
+                        });
+                    }
+                }
+            }
+            Ok(Some(HelperCmd::PullFileRangeReply {
+                req_id,
+                ok,
+                data,
+                error,
+            })) => {
+                if let Ok(mut g) = ipc_lazy_provider.pending.lock() {
+                    if let Some(PendingIpcReply::FileRange(tx)) = g.remove(&req_id) {
+                        let _ = tx.send(if ok {
+                            Ok(data)
+                        } else {
+                            Err(anyhow::anyhow!(error))
+                        });
+                    }
+                }
+            }
+            Ok(Some(HelperCmd::PullFilesReply {
+                req_id,
+                ok,
+                paths,
+                error,
+            })) => {
+                if let Ok(mut g) = ipc_lazy_provider.pending.lock() {
+                    if let Some(PendingIpcReply::Files(tx)) = g.remove(&req_id) {
+                        let _ = tx.send(if ok {
+                            Ok(paths.into_iter().map(PathBuf::from).collect())
+                        } else {
+                            Err(anyhow::anyhow!(error))
+                        });
+                    }
+                }
+            }
             Ok(Some(HelperCmd::Configure { .. })) => {}
             Ok(Some(HelperCmd::Shutdown)) | Ok(None) | Err(_) => break,
         }
@@ -202,7 +425,8 @@ pub(crate) struct UserSessionClipboardClient {
     session_id: u32,
     child_pid: u32,
     h_process: HANDLE,
-    stdin_wr: Option<BufWriter<File>>,
+    stdin_wr: Arc<Mutex<Option<BufWriter<File>>>>,
+    lazy_provider: Arc<Mutex<Option<Arc<dyn LazyClipboardProvider>>>>,
     ack_rx: mpsc::Receiver<Result<(), String>>,
     alive: Arc<AtomicBool>,
 }
@@ -211,6 +435,7 @@ impl UserSessionClipboardClient {
     pub fn spawn(
         staging_root: &Path,
         allow_files: bool,
+        lazy_provider: Arc<Mutex<Option<Arc<dyn LazyClipboardProvider>>>>,
         mut on_local_item: impl FnMut(ClipboardItem) -> bool + Send + 'static,
     ) -> anyhow::Result<Self> {
         let session_id = unsafe { active_interactive_session_id() }
@@ -324,16 +549,28 @@ impl UserSessionClipboardClient {
                 anyhow::bail!("failed writing Configure to clipboard-helper: {err}");
             }
 
+            let stdin_wr_shared = Arc::new(Mutex::new(Some(stdin_wr)));
+            let stdin_for_rx = Arc::clone(&stdin_wr_shared);
+            let prov_for_rx = Arc::clone(&lazy_provider);
             let alive = Arc::new(AtomicBool::new(true));
             let alive_rd = alive.clone();
             let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
             let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>();
+            let active_streams: Arc<Mutex<HashMap<u64, Arc<Mutex<Box<dyn LazyFileRangeReader>>>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
             thread::Builder::new()
                 .name("aether-clip-helper-rx".into())
                 .spawn(move || {
                     let mut reader = BufReader::new(stdout_rd);
                     let mut ready_slot = Some(ready_tx);
+                    let send_reply = |wr: &Arc<Mutex<Option<BufWriter<File>>>>, cmd: &HelperCmd| {
+                        if let Ok(mut g) = wr.lock() {
+                            if let Some(ref mut w) = *g {
+                                let _ = write_cmd(w, cmd);
+                            }
+                        }
+                    };
                     loop {
                         match read_event(&mut reader) {
                             Ok(Some(HelperEvent::Ready { pid })) => {
@@ -374,6 +611,158 @@ impl UserSessionClipboardClient {
                                     break;
                                 }
                             }
+                            Ok(Some(HelperEvent::PullImageReq { req_id, offer_id })) => {
+                                let prov_opt = prov_for_rx.lock().ok().and_then(|g| g.clone());
+                                let wr = Arc::clone(&stdin_for_rx);
+                                thread::spawn(move || {
+                                    let reply = match prov_opt {
+                                        Some(p) => match p.pull_image(offer_id) {
+                                            Ok((width, height, png_bytes)) => {
+                                                HelperCmd::PullImageReply {
+                                                    req_id,
+                                                    ok: true,
+                                                    width,
+                                                    height,
+                                                    png_bytes,
+                                                    error: String::new(),
+                                                }
+                                            }
+                                            Err(err) => HelperCmd::PullImageReply {
+                                                req_id,
+                                                ok: false,
+                                                width: 0,
+                                                height: 0,
+                                                png_bytes: Vec::new(),
+                                                error: err.to_string(),
+                                            },
+                                        },
+                                        None => HelperCmd::PullImageReply {
+                                            req_id,
+                                            ok: false,
+                                            width: 0,
+                                            height: 0,
+                                            png_bytes: Vec::new(),
+                                            error: "lazy provider unavailable".into(),
+                                        },
+                                    };
+                                    if let Ok(mut g) = wr.lock() {
+                                        if let Some(ref mut w) = *g {
+                                            let _ = write_cmd(w, &reply);
+                                        }
+                                    }
+                                });
+                            }
+                            Ok(Some(HelperEvent::PullFileRangeReq {
+                                req_id,
+                                stream_id,
+                                offer_id,
+                                entry_index,
+                                file_size,
+                                offset,
+                                len,
+                            })) => {
+                                let prov_opt = prov_for_rx.lock().ok().and_then(|g| g.clone());
+                                let wr = Arc::clone(&stdin_for_rx);
+                                let streams = Arc::clone(&active_streams);
+                                thread::spawn(move || {
+                                    let reader_arc = {
+                                        let existing = streams
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.get(&stream_id).cloned());
+                                        match existing {
+                                            Some(r) => Ok(r),
+                                            None => match prov_opt {
+                                                Some(p) => p
+                                                    .open_file_range_reader(
+                                                        offer_id,
+                                                        entry_index,
+                                                        file_size,
+                                                    )
+                                                    .map(|r| {
+                                                        let arc = Arc::new(Mutex::new(r));
+                                                        if let Ok(mut g) = streams.lock() {
+                                                            g.insert(stream_id, Arc::clone(&arc));
+                                                        }
+                                                        arc
+                                                    }),
+                                                None => Err(anyhow::anyhow!(
+                                                    "lazy provider unavailable"
+                                                )),
+                                            },
+                                        }
+                                    };
+                                    let reply = match reader_arc.and_then(|r| {
+                                        r.lock()
+                                            .map_err(|_| anyhow::anyhow!("reader lock poisoned"))?
+                                            .read_range(offset, len)
+                                    }) {
+                                        Ok(data) => HelperCmd::PullFileRangeReply {
+                                            req_id,
+                                            ok: true,
+                                            data,
+                                            error: String::new(),
+                                        },
+                                        Err(err) => {
+                                            if let Ok(mut g) = streams.lock() {
+                                                g.remove(&stream_id);
+                                            }
+                                            HelperCmd::PullFileRangeReply {
+                                                req_id,
+                                                ok: false,
+                                                data: Vec::new(),
+                                                error: err.to_string(),
+                                            }
+                                        }
+                                    };
+                                    if let Ok(mut g) = wr.lock() {
+                                        if let Some(ref mut w) = *g {
+                                            let _ = write_cmd(w, &reply);
+                                        }
+                                    }
+                                });
+                            }
+                            Ok(Some(HelperEvent::CloseFileRange { stream_id })) => {
+                                if let Ok(mut g) = active_streams.lock() {
+                                    g.remove(&stream_id);
+                                }
+                            }
+                            Ok(Some(HelperEvent::PullFilesReq { req_id, offer_id })) => {
+                                let prov_opt = prov_for_rx.lock().ok().and_then(|g| g.clone());
+                                let wr = Arc::clone(&stdin_for_rx);
+                                thread::spawn(move || {
+                                    let reply = match prov_opt {
+                                        Some(p) => match p.pull_files_to_cache(offer_id) {
+                                            Ok(paths) => HelperCmd::PullFilesReply {
+                                                req_id,
+                                                ok: true,
+                                                paths: paths
+                                                    .into_iter()
+                                                    .map(|p| p.to_string_lossy().into_owned())
+                                                    .collect(),
+                                                error: String::new(),
+                                            },
+                                            Err(err) => HelperCmd::PullFilesReply {
+                                                req_id,
+                                                ok: false,
+                                                paths: Vec::new(),
+                                                error: err.to_string(),
+                                            },
+                                        },
+                                        None => HelperCmd::PullFilesReply {
+                                            req_id,
+                                            ok: false,
+                                            paths: Vec::new(),
+                                            error: "lazy provider unavailable".into(),
+                                        },
+                                    };
+                                    if let Ok(mut g) = wr.lock() {
+                                        if let Some(ref mut w) = *g {
+                                            let _ = write_cmd(w, &reply);
+                                        }
+                                    }
+                                });
+                            }
                             Ok(Some(HelperEvent::Log { is_warn, message })) => {
                                 if is_warn {
                                     tracing::warn!("[clipboard-helper] {message}");
@@ -383,6 +772,10 @@ impl UserSessionClipboardClient {
                             }
                             Ok(None) | Err(_) => break,
                         }
+                    }
+                    let _ = send_reply;
+                    if let Ok(mut g) = active_streams.lock() {
+                        g.clear();
                     }
                     alive_rd.store(false, Ordering::Release);
                 })?;
@@ -396,13 +789,16 @@ impl UserSessionClipboardClient {
                         session_id,
                         child_pid,
                         h_process: pi.hProcess,
-                        stdin_wr: Some(stdin_wr),
+                        stdin_wr: stdin_wr_shared,
+                        lazy_provider,
                         ack_rx,
                         alive,
                     })
                 }
                 Err(_) => {
-                    drop(stdin_wr);
+                    if let Ok(mut g) = stdin_wr_shared.lock() {
+                        *g = None;
+                    }
                     let _ = TerminateProcess(pi.hProcess, 1);
                     let _ = CloseHandle(pi.hProcess);
                     anyhow::bail!("clipboard-helper timed out waiting for Ready (session={session_id})");
@@ -419,11 +815,23 @@ impl UserSessionClipboardClient {
         self.session_id
     }
 
+    pub fn set_lazy_provider(&self, provider: Option<Arc<dyn LazyClipboardProvider>>) {
+        if let Ok(mut g) = self.lazy_provider.lock() {
+            *g = provider;
+        }
+    }
+
     pub fn send_cmd(&mut self, cmd: &HelperCmd, wait_ack: bool) -> anyhow::Result<()> {
-        let Some(ref mut w) = self.stdin_wr else {
-            anyhow::bail!("clipboard-helper stdin closed");
-        };
-        write_cmd(w, cmd)?;
+        {
+            let mut guard = self
+                .stdin_wr
+                .lock()
+                .map_err(|_| anyhow::anyhow!("clipboard-helper stdin lock poisoned"))?;
+            let Some(ref mut w) = *guard else {
+                anyhow::bail!("clipboard-helper stdin closed");
+            };
+            write_cmd(w, cmd)?;
+        }
         if wait_ack {
             match self.ack_rx.recv_timeout(Duration::from_millis(1500)) {
                 Ok(Ok(())) => Ok(()),
@@ -443,10 +851,11 @@ impl Drop for UserSessionClipboardClient {
             self.session_id,
             self.child_pid
         );
-        if let Some(mut w) = self.stdin_wr.take() {
-            let _ = write_cmd(&mut w, &HelperCmd::Shutdown);
-            let _ = w.flush();
-            drop(w);
+        if let Ok(mut g) = self.stdin_wr.lock() {
+            if let Some(mut w) = g.take() {
+                let _ = write_cmd(&mut w, &HelperCmd::Shutdown);
+                let _ = w.flush();
+            }
         }
         unsafe {
             let wait = WaitForSingleObject(self.h_process, 250);

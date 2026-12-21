@@ -2,18 +2,29 @@ use crate::presenter_helpers::*;
 use aether_capture::{CapturedDesktopFrame, DesktopCapturer};
 use aether_vdd::{SessionDisplay, VddController, VddResolution};
 use aether_codec::{clamp_max_dims_for_tier, CodecTier, ScreenEncoder, DEFAULT_MAX_OUTPUT};
-use aether_input::{clipboard_staging_root, ClipboardBridge, ClipboardItem, InputInjector};
+use aether_input::{
+    clipboard_staging_root, ClipboardBridge, ClipboardItem, InputInjector, LazyClipboardProvider,
+    LazyFileRangeReader,
+};
 use aether_media::{
     packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier,
     ShardRetransmitCache, WindowedMin,
 };
-use aether_net::{udp_fastpath::UdpFastPathRoute, HostSession, IncomingDatagram, ViewerSession};
+use aether_net::{
+    clipboard_lazy::{
+        pull_clipboard_files_to_cache, pull_clipboard_image, serve_clipboard_pull_file_range,
+        serve_clipboard_pull_files, serve_clipboard_pull_image, LocalClipboardOfferStore,
+        RemoteFileRangeStream,
+    },
+    udp_fastpath::UdpFastPathRoute,
+    HostSession, IncomingDatagram, QuicConnection, ViewerSession,
+};
 use aether_proto::{
-    normalize_cursor_coord, ControlMessage, CursorPosDatagram, FileTransferFrame, InputEvent,
-    InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame, TerminalStreamMsg,
-    CAP_AUDIO_STREAM, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION,
-    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_INTRA_REFRESH,
-    CAP_P2P_UDP_PUNCH,
+    normalize_cursor_coord, ClipboardOfferMeta, ControlMessage, CursorPosDatagram,
+    FileTransferFrame, InputEvent, InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame,
+    TerminalStreamMsg, CAP_AUDIO_STREAM, CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA,
+    CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_DRAG_DROP_FILES, CAP_FILE_RESUME,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
     CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
 };
@@ -83,6 +94,61 @@ struct SharedEncoderState {
 
 /// Channel used to surface short host-side notices (e.g. received files) in the launcher UI.
 pub type HostNotice = tokio::sync::mpsc::UnboundedSender<String>;
+
+struct HostLazyRangeReader {
+    rt: tokio::runtime::Handle,
+    stream: RemoteFileRangeStream,
+}
+
+impl LazyFileRangeReader for HostLazyRangeReader {
+    fn read_range(&mut self, offset: u64, len: u32) -> anyhow::Result<Vec<u8>> {
+        self.rt.block_on(self.stream.read_range(offset, len))
+    }
+}
+
+struct HostRemoteLazyProvider {
+    conn: QuicConnection,
+    rt: tokio::runtime::Handle,
+    staging_root: std::path::PathBuf,
+}
+
+impl LazyClipboardProvider for HostRemoteLazyProvider {
+    fn pull_image(&self, offer_id: u64) -> anyhow::Result<(u32, u32, Vec<u8>)> {
+        self.rt.block_on(pull_clipboard_image(&self.conn, offer_id))
+    }
+
+    fn open_file_range_reader(
+        &self,
+        offer_id: u64,
+        entry_index: u32,
+        _file_size: u64,
+    ) -> anyhow::Result<Box<dyn LazyFileRangeReader>> {
+        let stream = self.rt.block_on(RemoteFileRangeStream::open(
+            &self.conn,
+            offer_id,
+            entry_index,
+        ))?;
+        Ok(Box::new(HostLazyRangeReader {
+            rt: self.rt.clone(),
+            stream,
+        }))
+    }
+
+    fn pull_files_to_cache(&self, offer_id: u64) -> anyhow::Result<Vec<std::path::PathBuf>> {
+        let cancel = AtomicBool::new(false);
+        let res = self.rt.block_on(pull_clipboard_files_to_cache(
+            &self.conn,
+            offer_id,
+            &self.staging_root,
+            &cancel,
+            |_, _| {},
+        ))?;
+        match res {
+            Some((paths, _)) => Ok(paths),
+            None => anyhow::bail!("clipboard file pull cancelled"),
+        }
+    }
+}
 
 /// RAII guard activating Windows 1 ms multimedia timer resolution (`timeBeginPeriod(1)`) while a
 /// Host streaming session is active so capture/pacing sleeps never stall on Windows' 15.625 ms quantum.
@@ -684,22 +750,40 @@ pub async fn serve_authenticated_peer(
         (stop_fp, handle)
     };
 
-    // 0. Two-way rich clipboard sync (UTF-8 text on BiStream #0 + PNG images & CF_HDROP files on
-    //    dedicated low-priority BiStreams so bulk transfers never stall Pong/ACKs/video).
+    // 0. Two-way lazy rich clipboard sync:
+    //    - Text syncs immediately over BiStream #0.
+    //    - Images & files NEVER push payload bytes on local copy (`Ctrl+C`): only lightweight
+    //      metadata (`ClipboardOfferAnnounce`) is sent when `CAP_CLIPBOARD_LAZY` is granted, and
+    //      actual bytes are served lazily on demand via `ClipboardPullImage`, `ClipboardPullFiles`,
+    //      or `ClipboardPullFileRange` (Windows OLE `IStream` up to 8 GiB / 4096 items).
     let clip_sync_allowed = (granted_caps & CAP_CLIPBOARD_SYNC) != 0;
     let clip_media_allowed = clip_sync_allowed && (granted_caps & CAP_CLIPBOARD_MEDIA) != 0;
     let clip_files_allowed = clip_media_allowed && (granted_caps & CAP_FILE_TRANSFER) != 0;
+    let clip_lazy_allowed = clip_sync_allowed && (granted_caps & CAP_CLIPBOARD_LAZY) != 0;
+    let clip_sync_enabled = Arc::new(AtomicBool::new(true));
+    let clip_sync_fwd = clip_sync_enabled.clone();
+    let clip_sync_ctrl = clip_sync_enabled.clone();
+    let clip_sync_input = clip_sync_enabled.clone();
+    let clip_sync_bi = clip_sync_enabled.clone();
+    let host_offer_store = Arc::new(LocalClipboardOfferStore::new());
+    let host_offer_store_fwd = host_offer_store.clone();
+    let host_offer_store_bi = host_offer_store.clone();
     let host_clip_cache = clipboard_staging_root();
+    let host_clip_cache_ctrl = host_clip_cache.clone();
     let (clip_out_tx, mut clip_out_rx) = tokio::sync::mpsc::unbounded_channel::<ClipboardItem>();
     let clipboard = if clip_sync_allowed {
-        match ClipboardBridge::spawn_rich(
+        match ClipboardBridge::spawn_rich_with_controls(
             host_clip_cache.clone(),
             clip_files_allowed,
+            false,
+            None,
+            None,
+            Some(clip_sync_enabled.clone()),
             move |item| clip_out_tx.send(item).is_ok(),
         ) {
             Ok(bridge) => {
                 tracing::info!(
-                    "Host clipboard bridge ready (system={}, files={clip_files_allowed}, media={clip_media_allowed})",
+                    "Host clipboard bridge ready (system={}, files={clip_files_allowed}, media={clip_media_allowed}, lazy={clip_lazy_allowed})",
                     aether_input::is_running_as_system()
                 );
                 Some(bridge)
@@ -720,6 +804,9 @@ pub async fn serve_authenticated_peer(
         let active_gen = Arc::new(AtomicU64::new(0));
         let mut active_transfer: Option<tokio::task::JoinHandle<()>> = None;
         while let Some(item) = clip_out_rx.recv().await {
+            if !clip_sync_fwd.load(Ordering::Acquire) {
+                continue;
+            }
             match item {
                 ClipboardItem::Text(text) => {
                     tracing::info!("host->viewer syncing clipboard text ({} bytes)", text.len());
@@ -758,72 +845,99 @@ pub async fn serve_authenticated_peer(
                     if !clip_media_allowed {
                         continue;
                     }
-                    tracing::info!(
-                        "host->viewer syncing clipboard image ({width}x{height}, {} bytes)",
-                        png_bytes.len()
-                    );
-                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = active_transfer.take();
-                    let conn_img = conn_clip.clone();
-                    let gen_ref = active_gen.clone();
-                    active_transfer = Some(tokio::spawn(async move {
-                        if let Err(err) = aether_net::send_clipboard_image(
-                            &conn_img, width, height, &png_bytes, &gen_ref, my_gen,
+                    if clip_lazy_allowed {
+                        let png_len = png_bytes.len();
+                        let (offer_id, meta) =
+                            host_offer_store_fwd.register_image(width, height, png_bytes);
+                        tracing::info!(
+                            "host->viewer announcing lazy clipboard image ({width}x{height}, {png_len} bytes, offer={offer_id}; 0 bytes transferred)"
+                        );
+                        let msg = ControlMessage::ClipboardOfferAnnounce { offer_id, meta };
+                        if aether_net::write_control_msg_locked_bounded(
+                            &ctrl_tx_clip,
+                            &msg,
+                            Duration::from_millis(1200),
+                            Duration::from_millis(2500),
                         )
                         .await
+                        .is_err()
                         {
-                            tracing::warn!("host->viewer clipboard image send failed: {err:#}");
+                            break;
                         }
-                    }));
+                    } else {
+                        // Legacy `< v0.2.163` Viewer fallback without `CAP_CLIPBOARD_LAZY`.
+                        tracing::info!(
+                            "host->viewer syncing legacy clipboard image ({width}x{height}, {} bytes)",
+                            png_bytes.len()
+                        );
+                        let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = active_transfer.take();
+                        let conn_img = conn_clip.clone();
+                        let gen_ref = active_gen.clone();
+                        active_transfer = Some(tokio::spawn(async move {
+                            if let Err(err) = aether_net::send_clipboard_image(
+                                &conn_img, width, height, &png_bytes, &gen_ref, my_gen,
+                            )
+                            .await
+                            {
+                                tracing::warn!("host->viewer clipboard image send failed: {err:#}");
+                            }
+                        }));
+                    }
                 }
                 ClipboardItem::Files(paths) => {
                     if !clip_files_allowed {
                         continue;
                     }
-                    tracing::info!(
-                        "host->viewer syncing clipboard files ({} top-level item(s))",
-                        paths.len()
-                    );
-                    let my_gen = active_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = active_transfer.take();
-                    let conn_f = conn_clip.clone();
-                    let gen_ref = active_gen.clone();
-                    let ctrl_notice = ctrl_tx_clip.clone();
-                    active_transfer = Some(tokio::spawn(async move {
-                        let mut announced_start = false;
-                        let ctrl_prog = ctrl_notice.clone();
-                        let res = aether_net::send_clipboard_files(
-                            &conn_f,
-                            &paths,
-                            &gen_ref,
-                            my_gen,
-                            move |_sent, total| {
-                                if !announced_start && total >= 1024 * 1024 {
-                                    announced_start = true;
-                                    let tx_ref = ctrl_prog.clone();
-                                    let mb = (total as f64) / (1024.0 * 1024.0);
-                                    tokio::spawn(async move {
-                                        let notice = ControlMessage::HostNotice {
-                                            text: format!(
-                                                "正在同步远端剪贴板文件 ({mb:.1} MB)..."
-                                            ),
-                                        };
-                                        let _ = aether_net::write_control_msg_locked_bounded(
-                                            &tx_ref,
-                                            &notice,
-                                            Duration::from_millis(1200),
-                                            Duration::from_millis(2500),
-                                        )
-                                        .await;
-                                    });
-                                }
-                            },
-                        )
-                        .await;
-                        if let Err(err) = res {
-                            tracing::warn!("host->viewer clipboard files send failed: {err:#}");
+                    // NEVER eagerly read or upload copied file bytes on `Ctrl+C`!
+                    // Only stat-index metadata and send a ~1 KB `ClipboardOfferAnnounce`.
+                    if !clip_lazy_allowed {
+                        tracing::debug!(
+                            "skipping unsolicited file upload for legacy viewer without CAP_CLIPBOARD_LAZY ({} root(s))",
+                            paths.len()
+                        );
+                        continue;
+                    }
+                    let store = host_offer_store_fwd.clone();
+                    let reg_res = tokio::task::spawn_blocking(move || {
+                        store.register_files_from_roots(&paths)
+                    })
+                    .await;
+                    match reg_res {
+                        Ok(Ok(Some((offer_id, meta)))) => {
+                            tracing::info!(
+                                "host->viewer announcing lazy clipboard files (offer={offer_id}; 0 bytes transferred)"
+                            );
+                            let msg = ControlMessage::ClipboardOfferAnnounce { offer_id, meta };
+                            if aether_net::write_control_msg_locked_bounded(
+                                &ctrl_tx_clip,
+                                &msg,
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }));
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            let msg = ControlMessage::HostNotice {
+                                text: err.to_string(),
+                            };
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &ctrl_tx_clip,
+                                &msg,
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!("lazy clipboard file stat task failed: {err}");
+                        }
+                    }
                 }
             }
         }
@@ -1497,10 +1611,45 @@ pub async fn serve_authenticated_peer(
                     cfg_ctrl.lock().pending_vdd_dpi = Some(dpi_percent);
                     wake_ctrl.notify();
                 }
+                ControlMessage::SetClipboardPolicy { enabled } => {
+                    tracing::info!("viewer updated clipboard sync policy: enabled={enabled}");
+                    clip_sync_ctrl.store(enabled, Ordering::Release);
+                    if !enabled {
+                        if let Some(bridge) = &clipboard {
+                            bridge.clear_remote_lazy_clipboard();
+                        }
+                    }
+                }
                 ControlMessage::ClipboardText { text } => {
                     tracing::info!("host<-viewer received clipboard text ({} bytes)", text.len());
-                    if let Some(bridge) = &clipboard {
-                        bridge.apply_remote(text);
+                    if clip_sync_ctrl.load(Ordering::Acquire) {
+                        if let Some(bridge) = &clipboard {
+                            bridge.apply_remote(text);
+                        }
+                    }
+                }
+                ControlMessage::ClipboardOfferAnnounce { offer_id, meta } => {
+                    tracing::info!(
+                        "host<-viewer received lazy clipboard offer (offer={offer_id})"
+                    );
+                    if clip_sync_ctrl.load(Ordering::Acquire) && clip_media_allowed {
+                        if let Some(bridge) = &clipboard {
+                            let provider: Arc<dyn LazyClipboardProvider> =
+                                Arc::new(HostRemoteLazyProvider {
+                                    conn: conn_ctrl.clone(),
+                                    rt: tokio::runtime::Handle::current(),
+                                    staging_root: host_clip_cache_ctrl.clone(),
+                                });
+                            match meta {
+                                ClipboardOfferMeta::Image { .. } => {
+                                    bridge.register_remote_lazy_image(offer_id, provider);
+                                }
+                                ClipboardOfferMeta::Files { entries, .. } if clip_files_allowed => {
+                                    bridge.register_remote_lazy_files(offer_id, entries, provider);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 ControlMessage::SendCtrlAltDel => {
@@ -2011,30 +2160,24 @@ pub async fn serve_authenticated_peer(
                     }
                     _ => {}
                 }
-                let trigger_clip_recheck = matches!(
-                    ev,
-                    InputEvent::KeyScanCode {
-                        scan_code,
-                        pressed: false,
-                        ..
-                    } if matches!(scan_code & 0xFF, 0x2E | 0x2D | 0x52 | 0x37 | 0x1F)
-                ) || matches!(
-                    ev,
-                    InputEvent::MouseButton {
-                        button: aether_proto::MouseButtonKind::Left,
-                        pressed: false,
-                        ..
-                    }
-                );
+                // Only nudge clipboard recheck after copy/cut/screenshot key releases (C/X/Ins/PrtScr/S),
+                // never on ordinary mouse clicks (which previously fired 3x rechecks on every left-up!).
+                let trigger_clip_recheck = clip_sync_input.load(Ordering::Acquire)
+                    && matches!(
+                        ev,
+                        InputEvent::KeyScanCode {
+                            scan_code,
+                            pressed: false,
+                            ..
+                        } if matches!(scan_code & 0xFF, 0x2E | 0x2D | 0x52 | 0x37 | 0x1F)
+                    );
                 inject_checked(&ev, injector, last_warn);
                 if trigger_clip_recheck {
                     if let Some(ref cb) = clipboard_for_input {
                         let cb_recheck = cb.clone();
                         rt_input.spawn(async move {
-                            for delay_ms in [55u64, 150u64, 300u64] {
-                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                cb_recheck.recheck_now();
-                            }
+                            tokio::time::sleep(Duration::from_millis(90)).await;
+                            cb_recheck.recheck_now();
                         });
                     }
                 }
@@ -2174,11 +2317,14 @@ pub async fn serve_authenticated_peer(
             let mon = mon_files.clone();
             let rect = rect_files.clone();
             let term_sem = terminal_sem.clone();
+            let offer_store_req = host_offer_store_bi.clone();
+            let clip_sync_req = clip_sync_bi.clone();
             let view_only_now = view_only_files.load(Ordering::Acquire);
             let interactive_now = input_enabled && !view_only_now;
+            let clip_enabled_now = clip_sync_req.load(Ordering::Acquire);
             let policy = aether_net::PeerStreamPolicy {
                 files_allowed,
-                clipboard_allowed: clip_media_allowed,
+                clipboard_allowed: clip_media_allowed && clip_enabled_now,
                 allow_browse_pull: true,
                 allow_terminal: terminal_cap && !view_only_now,
                 drag_drop_allowed,
@@ -2195,6 +2341,66 @@ pub async fn serve_authenticated_peer(
                 )
                 .await
                 {
+                    Ok(aether_net::PeerBiStreamDispatch::ClipboardPullImage {
+                        tx,
+                        rx,
+                        offer_id,
+                    }) => {
+                        let allowed = clip_media_allowed && clip_sync_req.load(Ordering::Acquire);
+                        if let Err(err) = serve_clipboard_pull_image(
+                            tx,
+                            rx,
+                            &offer_store_req,
+                            offer_id,
+                            allowed,
+                        )
+                        .await
+                        {
+                            tracing::debug!("host serve_clipboard_pull_image ended: {err:#}");
+                        }
+                    }
+                    Ok(aether_net::PeerBiStreamDispatch::ClipboardPullFiles {
+                        tx,
+                        rx,
+                        offer_id,
+                    }) => {
+                        let allowed = clip_files_allowed && clip_sync_req.load(Ordering::Acquire);
+                        if let Err(err) = serve_clipboard_pull_files(
+                            tx,
+                            rx,
+                            &offer_store_req,
+                            offer_id,
+                            allowed,
+                        )
+                        .await
+                        {
+                            tracing::debug!("host serve_clipboard_pull_files ended: {err:#}");
+                        }
+                    }
+                    Ok(aether_net::PeerBiStreamDispatch::ClipboardPullFileRange {
+                        tx,
+                        rx,
+                        offer_id,
+                        entry_index,
+                        offset,
+                        len,
+                    }) => {
+                        let allowed = clip_files_allowed && clip_sync_req.load(Ordering::Acquire);
+                        if let Err(err) = serve_clipboard_pull_file_range(
+                            tx,
+                            rx,
+                            &offer_store_req,
+                            offer_id,
+                            entry_index,
+                            offset,
+                            len,
+                            allowed,
+                        )
+                        .await
+                        {
+                            tracing::debug!("host serve_clipboard_pull_file_range ended: {err:#}");
+                        }
+                    }
                     Ok(aether_net::PeerBiStreamDispatch::Terminal {
                         mut tx,
                         rx,
@@ -2250,15 +2456,17 @@ pub async fn serve_authenticated_peer(
                             png_bytes,
                         },
                     )) => {
-                        tracing::info!(
-                            "received remote clipboard image ({width}x{height}, {} bytes)",
-                            png_bytes.len()
-                        );
-                        if let Some(bridge) = cb {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                bridge.apply_remote_image_png(png_bytes);
-                            })
-                            .await;
+                        if clip_sync_req.load(Ordering::Acquire) {
+                            tracing::info!(
+                                "received remote clipboard image ({width}x{height}, {} bytes)",
+                                png_bytes.len()
+                            );
+                            if let Some(bridge) = cb {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bridge.apply_remote_image_png(png_bytes);
+                                })
+                                .await;
+                            }
                         }
                     }
                     Ok(aether_net::PeerBiStreamDispatch::Transfer(
@@ -2267,15 +2475,17 @@ pub async fn serve_authenticated_peer(
                             total_bytes,
                         },
                     )) => {
-                        tracing::info!(
-                            "received remote clipboard files ({} top-level item(s), {total_bytes} bytes)",
-                            top_level_paths.len()
-                        );
-                        if let Some(bridge) = cb {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                bridge.apply_remote_files(top_level_paths);
-                            })
-                            .await;
+                        if clip_sync_req.load(Ordering::Acquire) {
+                            tracing::info!(
+                                "received remote clipboard files ({} top-level item(s), {total_bytes} bytes)",
+                                top_level_paths.len()
+                            );
+                            if let Some(bridge) = cb {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    bridge.apply_remote_files(top_level_paths);
+                                })
+                                .await;
+                            }
                         }
                     }
                     Ok(aether_net::PeerBiStreamDispatch::Transfer(

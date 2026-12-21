@@ -1400,6 +1400,7 @@ pub enum ViewportAction {
     SetVddDpi(u16),
     ToggleAudioMute,
     ToggleClipboardSync,
+    PullRemoteClipboardFiles,
     ToggleViewOnly,
     TogglePrivacyScreen,
     ToggleBlockLocalInput,
@@ -1467,6 +1468,9 @@ pub enum ViewportEvent {
         width: u32,
         height: u32,
     },
+    /// Updates the optional non-intrusive control-center chip for pulling lazily-announced remote
+    /// clipboard files into local `CF_HDROP` / `file-url` (WeChat/QQ/unprivileged macOS fallback).
+    SetRemoteClipboardHint(Option<String>),
     UpdateTitleStats(String),
     /// Updates docked top-bar latency/FPS pill, structured Status Details popover, and OS window title.
     UpdateHudTelemetry {
@@ -4351,11 +4355,24 @@ impl ViewportApp {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.clipboard_sync_enabled =
                         !gpu.overlay_state.clipboard_sync_enabled;
+                    if !gpu.overlay_state.clipboard_sync_enabled {
+                        gpu.overlay_state.remote_clipboard_hint = None;
+                    }
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }
                 if let Some(tx) = &self.action_tx {
                     let _ = tx.send(ViewportAction::ToggleClipboardSync);
+                }
+            }
+            C::PullRemoteClipboardFiles => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::PullRemoteClipboardFiles);
                 }
             }
             C::ToggleViewOnly => {
@@ -5101,6 +5118,13 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
             ViewportEvent::SetOverlayStatus(banner) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.reconnect_banner = banner;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+            }
+            ViewportEvent::SetRemoteClipboardHint(hint) => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.remote_clipboard_hint = hint;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
                 }

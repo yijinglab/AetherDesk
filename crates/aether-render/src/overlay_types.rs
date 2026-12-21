@@ -173,6 +173,7 @@ pub enum OverlayClick {
     ToggleRelativeMouse,
     ToggleSysKeyGrab,
     ToggleClipboardSync,
+    PullRemoteClipboardFiles,
     ToggleViewOnly,
     TogglePrivacyScreen,
     ToggleBlockLocalInput,
@@ -256,6 +257,9 @@ pub struct OverlayState {
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
     pub clipboard_sync_enabled: bool,
+    /// Optional non-intrusive hint chip for pulling lazily-announced remote clipboard files into
+    /// local `CF_HDROP` / `file-url` (for WeChat/QQ/browser or unprivileged macOS/X11 fallback).
+    pub remote_clipboard_hint: Option<String>,
     pub view_only: bool,
     pub privacy_screen: bool,
     pub block_local_input: bool,
@@ -335,6 +339,7 @@ impl Default for OverlayState {
             relative_mouse: false,
             sys_key_grab: true,
             clipboard_sync_enabled: true,
+            remote_clipboard_hint: None,
             view_only: false,
             privacy_screen: false,
             block_local_input: false,

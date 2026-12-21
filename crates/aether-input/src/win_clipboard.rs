@@ -17,16 +17,19 @@
 
 use crate::{
     clipboard::{
-        decode_png_to_rgba, encode_rgba_to_png, files_fingerprint, is_under_staging_root,
-        preflight_file_selection, rgba_fingerprint, ClipboardFingerprint, ClipboardItem,
+        decode_png_to_rgba, encode_rgba_to_png, files_metadata_fingerprint, is_under_staging_root,
+        preflight_lazy_file_selection, rgba_fingerprint, ClipboardFingerprint, ClipboardItem,
+        LazyClipboardProvider,
     },
     dib_codec::{
         build_cf_dib, build_cf_dibv5, build_cf_hdrop_payload, parse_bmp_file_to_rgba,
         parse_dib_to_rgba, select_clipboard_kind, ClipboardFormatChoice,
     },
+    win_ole_clipboard::WinOleClipboardHost,
 };
 use aether_proto::{
-    MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+    LazyClipboardFileMeta, MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES,
 };
 use std::{
     cell::Cell,
@@ -34,7 +37,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Once,
+        Arc, Once,
     },
     thread,
     time::{Duration, Instant},
@@ -55,7 +58,7 @@ use windows::{
             },
         },
         System::{
-            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+            Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
             DataExchange::{
                 AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
                 GetClipboardData, GetClipboardOwner, OpenClipboard, RegisterClipboardFormatW,
@@ -621,6 +624,7 @@ pub(crate) struct WinClipboardEngine {
     fmt_xml_spreadsheet: u32,
     fmt_csv: u32,
     fmt_rtf: u32,
+    ole_host: WinOleClipboardHost,
 }
 
 impl WinClipboardEngine {
@@ -696,7 +700,7 @@ impl WinClipboardEngine {
                 }
             }
 
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let ole_host = WinOleClipboardHost::init_sta();
 
             let (hwnd, listener_registered) = Self::create_owner_hwnd()?;
             if !listener_registered {
@@ -729,6 +733,7 @@ impl WinClipboardEngine {
                 fmt_xml_spreadsheet: register_format("XML Spreadsheet"),
                 fmt_csv: register_format("CSV"),
                 fmt_rtf: register_format("Rich Text Format"),
+                ole_host,
             })
         }
     }
@@ -827,9 +832,41 @@ impl WinClipboardEngine {
         }
     }
 
+    pub fn is_ole_active(&mut self) -> bool {
+        self.ole_host.is_current_clipboard_owner()
+    }
+
+    pub fn clear_lazy_clipboard(&mut self) {
+        self.ole_host.clear_if_owned();
+    }
+
+    pub fn set_lazy_image(
+        &mut self,
+        offer_id: u64,
+        provider: Arc<dyn LazyClipboardProvider>,
+    ) -> anyhow::Result<()> {
+        let _ = self.ensure_on_active_input_desktop();
+        self.pump_events();
+        self.ole_host
+            .set_lazy_image(self.bridge_id, offer_id, provider)
+    }
+
+    pub fn set_lazy_files(
+        &mut self,
+        offer_id: u64,
+        entries: Vec<LazyClipboardFileMeta>,
+        provider: Arc<dyn LazyClipboardProvider>,
+    ) -> anyhow::Result<()> {
+        let _ = self.ensure_on_active_input_desktop();
+        self.pump_events();
+        self.ole_host
+            .set_lazy_files(self.bridge_id, offer_id, entries, provider)
+    }
+
     pub fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
         let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
+        self.ole_host.clear_if_owned();
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.push(0);
         let bytes: &[u8] =
@@ -854,6 +891,7 @@ impl WinClipboardEngine {
     ) -> anyhow::Result<()> {
         let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
+        self.ole_host.clear_if_owned();
         // Pre-build DIB payloads outside `OpenClipboard` so the OS clipboard lock is held < 1 ms.
         let dibv5 = build_cf_dibv5(width, height, rgba)?;
         let dib40 = build_cf_dib(width, height, rgba)?;
@@ -878,6 +916,7 @@ impl WinClipboardEngine {
     pub fn set_file_list(&mut self, valid_paths: &[PathBuf]) -> anyhow::Result<()> {
         let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
+        self.ole_host.clear_if_owned();
         let hdrop_bytes = build_cf_hdrop_payload(valid_paths)?;
         let drop_effect_copy = (DROPEFFECT_COPY.0).to_le_bytes();
 
@@ -925,6 +964,9 @@ impl WinClipboardEngine {
     ) -> WinClipboardRead {
         let _ = self.ensure_on_active_input_desktop();
         self.pump_events();
+        if !ignore_self_owner && self.ole_host.is_current_clipboard_owner() {
+            return WinClipboardRead::OwnedBySelf;
+        }
         if !ignore_self_owner && !self.hwnd.0.is_null() {
             if let Ok(owner) = unsafe { GetClipboardOwner() } {
                 if owner == self.hwnd {
@@ -1129,7 +1171,8 @@ impl WinClipboardEngine {
         match choice {
             None => WinClipboardRead::Empty,
             Some(ClipboardFormatChoice::Files) => {
-                let fp = ClipboardFingerprint::Files(files_fingerprint(&existing_files));
+                // Stat-only fingerprint: NEVER read file contents on `Ctrl+C`!
+                let fp = ClipboardFingerprint::Files(files_metadata_fingerprint(&existing_files));
                 let secondary_root = crate::clipboard::secondary_windows_staging_root();
                 let secondary_canon = secondary_root
                     .as_deref()
@@ -1144,7 +1187,7 @@ impl WinClipboardEngine {
                 {
                     return WinClipboardRead::Captured(fp, None);
                 }
-                let item = match preflight_file_selection(&existing_files) {
+                let item = match preflight_lazy_file_selection(&existing_files) {
                     Ok((0, _)) => None,
                     Ok(_) => Some(ClipboardItem::Files(existing_files)),
                     Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
@@ -1266,6 +1309,7 @@ impl WinClipboardEngine {
 
 impl Drop for WinClipboardEngine {
     fn drop(&mut self) {
+        self.ole_host.clear_if_owned();
         unsafe {
             self.destroy_owner_hwnd();
         }

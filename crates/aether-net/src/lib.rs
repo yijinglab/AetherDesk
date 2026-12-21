@@ -1,3 +1,4 @@
+pub mod clipboard_lazy;
 pub mod dir_browse;
 pub mod file_transfer_v2;
 pub mod lan_discovery;
@@ -15,7 +16,7 @@ use aether_proto::{
     CursorPosDatagram, FileTransferFrame, InputEvent, SequencedInputFrame,
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
-    CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
+    CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
     CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE,
     CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC, CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION,
@@ -2752,7 +2753,8 @@ impl AetherNode {
                     | CAP_FILE_RESUME
                     | CAP_INTRA_REFRESH
                     | CAP_AV1_CODEC
-                    | CAP_VIDEO_PAUSE,
+                    | CAP_VIDEO_PAUSE
+                    | CAP_CLIPBOARD_LAZY,
             },
         )
         .await?;
@@ -3248,7 +3250,8 @@ impl AetherNode {
                         | CAP_FILE_RESUME
                         | CAP_INTRA_REFRESH
                         | CAP_AV1_CODEC
-                        | CAP_VIDEO_PAUSE);
+                        | CAP_VIDEO_PAUSE
+                        | CAP_CLIPBOARD_LAZY);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -3426,7 +3429,8 @@ impl AetherNode {
                         | CAP_FILE_RESUME
                         | CAP_INTRA_REFRESH
                         | CAP_AV1_CODEC
-                        | CAP_VIDEO_PAUSE);
+                        | CAP_VIDEO_PAUSE
+                        | CAP_CLIPBOARD_LAZY);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3588,7 +3592,8 @@ impl AetherNode {
                     | CAP_FILE_RESUME
                     | CAP_INTRA_REFRESH
                     | CAP_AV1_CODEC
-                    | CAP_VIDEO_PAUSE);
+                    | CAP_VIDEO_PAUSE
+                    | CAP_CLIPBOARD_LAZY);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {
@@ -4465,6 +4470,27 @@ pub enum PeerBiStreamDispatch {
     TerminalListShells {
         tx: SendStream,
     },
+    /// Peer requests PNG bytes for a lazily announced clipboard image (`offer_id`).
+    ClipboardPullImage {
+        tx: SendStream,
+        rx: RecvStream,
+        offer_id: u64,
+    },
+    /// Peer requests a lazily announced file batch (`offer_id`) for `CF_HDROP` / `file-url` staging.
+    ClipboardPullFiles {
+        tx: SendStream,
+        rx: RecvStream,
+        offer_id: u64,
+    },
+    /// Peer opens a reusable byte-range stream for Windows OLE `CFSTR_FILECONTENTS` `IStream`.
+    ClipboardPullFileRange {
+        tx: SendStream,
+        rx: RecvStream,
+        offer_id: u64,
+        entry_index: u32,
+        offset: u64,
+        len: u32,
+    },
 }
 
 /// Metadata returned by the Host after opening an interactive remote PTY terminal stream.
@@ -4589,7 +4615,7 @@ pub async fn list_remote_terminal_shells(
     }
 }
 
-static CLIPBOARD_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
+pub(crate) static CLIPBOARD_BATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Awaits one async clipboard-transfer step up to `timeout` while polling `active_gen != my_gen`
 /// every 120 ms so a superseded transfer cancels cleanly with `tx.reset(2)` even while waiting on
@@ -4752,13 +4778,13 @@ pub async fn send_clipboard_image(
     }
 }
 
-struct PreparedClipboardManifest {
-    entries: Vec<(ClipboardFileEntry, Option<PathBuf>)>,
-    total_bytes: u64,
-    top_level_count: usize,
+pub(crate) struct PreparedClipboardManifest {
+    pub(crate) entries: Vec<(ClipboardFileEntry, Option<PathBuf>)>,
+    pub(crate) total_bytes: u64,
+    pub(crate) top_level_count: usize,
 }
 
-fn build_file_batch_manifest_blocking(
+pub(crate) fn build_file_batch_manifest_blocking(
     roots: Vec<PathBuf>,
     max_items: usize,
     max_bytes: u64,
@@ -5129,7 +5155,7 @@ pub(crate) async fn open_host_file_for_read(path: &Path) -> anyhow::Result<tokio
     Ok(tokio::fs::File::from_std(std_file))
 }
 
-async fn open_clipboard_source_file(path: &Path) -> std::io::Result<tokio::fs::File> {
+pub(crate) async fn open_clipboard_source_file(path: &Path) -> std::io::Result<tokio::fs::File> {
     #[cfg(target_os = "windows")]
     {
         let owned = path.to_path_buf();
@@ -5468,7 +5494,7 @@ fn prune_stale_drop_batches(clipboard_cache_dir: &Path, max_age: Duration, keep_
     }
 }
 
-fn prune_old_clipboard_batches(clipboard_cache_dir: &Path, keep_recent: usize) {
+pub(crate) fn prune_old_clipboard_batches(clipboard_cache_dir: &Path, keep_recent: usize) {
     let Ok(rd) = std::fs::read_dir(clipboard_cache_dir) else {
         return;
     };
@@ -6070,9 +6096,12 @@ pub async fn handle_peer_bistream(
     {
         PeerBiStreamDispatch::Transfer(outcome) => Ok(outcome),
         PeerBiStreamDispatch::Terminal { mut tx, .. }
-        | PeerBiStreamDispatch::TerminalListShells { mut tx } => {
+        | PeerBiStreamDispatch::TerminalListShells { mut tx }
+        | PeerBiStreamDispatch::ClipboardPullImage { mut tx, .. }
+        | PeerBiStreamDispatch::ClipboardPullFiles { mut tx, .. }
+        | PeerBiStreamDispatch::ClipboardPullFileRange { mut tx, .. } => {
             let _ = tx.finish();
-            anyhow::bail!("unexpected terminal stream on non-terminal endpoint")
+            anyhow::bail!("unexpected terminal/lazy-clipboard stream on legacy endpoint")
         }
     }
 }
@@ -6355,6 +6384,25 @@ pub async fn handle_peer_bistream_with_policy(
             let _ = tx.set_priority(0);
             Ok(PeerBiStreamDispatch::TerminalListShells { tx })
         }
+        FileTransferFrame::ClipboardPullImage { offer_id } => {
+            Ok(PeerBiStreamDispatch::ClipboardPullImage { tx, rx, offer_id })
+        }
+        FileTransferFrame::ClipboardPullFiles { offer_id } => {
+            Ok(PeerBiStreamDispatch::ClipboardPullFiles { tx, rx, offer_id })
+        }
+        FileTransferFrame::ClipboardPullFileRange {
+            offer_id,
+            entry_index,
+            offset,
+            len,
+        } => Ok(PeerBiStreamDispatch::ClipboardPullFileRange {
+            tx,
+            rx,
+            offer_id,
+            entry_index,
+            offset,
+            len,
+        }),
         _ => anyhow::bail!("unexpected initial frame on dynamic BiStream"),
     }
 }

@@ -5129,6 +5129,11 @@ fn draw_control_popover(
     } else {
         0
     };
+    let clip_pull_extra = if state.clipboard_sync_enabled && state.remote_clipboard_hint.is_some() {
+        rh + sc(6, s)
+    } else {
+        0
+    };
     let raw_ph = sc(14, s)
         + sc(36, s) // Header + divider
         + fs_extra
@@ -5137,7 +5142,7 @@ fn draw_control_popover(
         + (sec_h + seg_h + sc(10, s)) // Scale 4-segment control
         + (seg_h + sc(10, s)) // Inline FPS segmented control
         + sc(11, s) // Hairline divider
-        + (toggle_h * 8 + sc(3, s) * 7 + vdd_sub_extra + sc(8, s)) // 8 Toggle switch rows + optional VDD specs
+        + (toggle_h * 8 + sc(3, s) * 7 + vdd_sub_extra + clip_pull_extra + sc(8, s)) // 8 Toggle switch rows + optional VDD specs + optional lazy clipboard pull chip
         + sc(11, s) // Hairline divider
         + (sec_h + rh * 3 + sc(6, s) * 2) // System shortcut ghost chips + diagnostic export
         + sc(14, s);
@@ -6062,7 +6067,7 @@ fn draw_control_popover(
         inner_w,
         toggle_h,
         "共享剪贴板",
-        Some("双向同步"),
+        Some("按需同步"),
         state.clipboard_sync_enabled,
         f_md,
         f_kbd,
@@ -6070,6 +6075,32 @@ fn draw_control_popover(
         OverlayClick::ToggleClipboardSync,
     );
     cy += toggle_h + sc(3, s);
+
+    if state.clipboard_sync_enabled {
+        if let Some(ref hint) = state.remote_clipboard_hint {
+            draw_ghost_chip(
+                buf,
+                te,
+                &mut state.hits,
+                w,
+                h,
+                s,
+                px + pad,
+                cy,
+                inner_w,
+                rh,
+                hint,
+                Some("粘贴至微信/本机"),
+                f_sm,
+                f_kbd,
+                true,
+                false,
+                hover,
+                OverlayClick::PullRemoteClipboardFiles,
+            );
+            cy += rh + sc(6, s);
+        }
+    }
 
     draw_toggle_row(
         buf,

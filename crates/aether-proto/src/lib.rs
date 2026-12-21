@@ -102,6 +102,10 @@ pub const CAP_FILE_RESUME: u32 = 1 << 22;
 /// Indicates peer support for `ControlMessage::SetVideoPaused` dynamic video pause/resume
 /// while the Viewer is minimized, on an inactive background tab, or occluded by a full-window terminal.
 pub const CAP_VIDEO_PAUSE: u32 = 1 << 23;
+/// Indicates peer support for lazy/on-demand clipboard synchronization (`SetClipboardPolicy`,
+/// `ClipboardOfferAnnounce`, `ClipboardPullImage`, `ClipboardPullFiles`, `ClipboardPullFileRange`)
+/// so copying files or images never transfers payload bytes until pasted or explicitly pulled.
+pub const CAP_CLIPBOARD_LAZY: u32 = 1 << 24;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -727,6 +731,19 @@ pub enum ControlMessage {
     SetVideoPaused {
         paused: bool,
     },
+    /// Synchronizes bidirectional clipboard sharing enablement (`"共享剪贴板"`) so the Host genuinely
+    /// pauses OS clipboard capture/announcements when disabled. Sent only when `CAP_CLIPBOARD_LAZY`
+    /// is granted; appended last to preserve earlier bincode discriminants.
+    SetClipboardPolicy {
+        enabled: bool,
+    },
+    /// Announces lightweight metadata for a newly copied image or file/folder batch without reading
+    /// file contents or uploading heavy bytes. Receiver pulls bytes lazily on paste (`Ctrl+V` /
+    /// `Cmd+V` / Windows OLE `IStream` / explicit pull). Sent only when `CAP_CLIPBOARD_LAZY` is granted.
+    ClipboardOfferAnnounce {
+        offer_id: u64,
+        meta: ClipboardOfferMeta,
+    },
 }
 
 impl ControlMessage {
@@ -1160,10 +1177,45 @@ pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum pixel count (`width * height`) allowed for a clipboard image (64 MP, ~8K UHD+).
 pub const MAX_CLIPBOARD_IMAGE_PIXELS: u64 = 64_000_000;
-/// Maximum number of files/directories synchronized in a single `Ctrl+C` clipboard batch.
+/// Maximum number of files/directories synchronized in a single `CF_HDROP` staged clipboard batch.
 pub const MAX_CLIPBOARD_FILE_BATCH_ITEMS: usize = 128;
-/// Maximum total bytes synchronized automatically in a single `Ctrl+C` file clipboard batch (512 MiB).
+/// Maximum total bytes synchronized in a single `CF_HDROP` staged clipboard batch (512 MiB).
 pub const MAX_CLIPBOARD_FILE_BATCH_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum number of files/directories announced for on-demand streaming (`OLE IStream`) clipboard copy.
+pub const MAX_CLIPBOARD_LAZY_FILE_BATCH_ITEMS: usize = 4096;
+/// Maximum total bytes announced for on-demand streaming (`OLE IStream`) clipboard copy (8 GiB).
+pub const MAX_CLIPBOARD_LAZY_FILE_BATCH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Maximum bytes requested in a single `FileTransferFrame::ClipboardPullFileRange` chunk (512 KiB).
+pub const MAX_CLIPBOARD_FILE_RANGE_BYTES: u32 = 512 * 1024;
+
+/// Stat-only metadata for a single file or directory in a lazily announced clipboard offer
+/// (zero file-content reads or hashing on `Ctrl+C`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LazyClipboardFileMeta {
+    /// Sanitized forward-slash relative path under the offer root
+    /// (e.g. `"report.pdf"` or `"ProjectA/src/main.rs"`).
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub file_size: u64,
+    pub modified_unix: u64,
+}
+
+/// Lightweight control-plane announcement of lazily available clipboard media/files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardOfferMeta {
+    /// Lossless clipboard image whose PNG bytes stay on the source peer until pulled.
+    Image {
+        width: u32,
+        height: u32,
+        est_bytes: u64,
+    },
+    /// Stat-only file/folder manifest whose bytes stay on the source peer until pulled or streamed.
+    Files {
+        entries: Vec<LazyClipboardFileMeta>,
+        total_bytes: u64,
+        top_level_count: u32,
+    },
+}
 
 /// Metadata for a single file or empty directory in a synchronized `CF_HDROP` clipboard batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1312,6 +1364,33 @@ pub enum FileTransferFrame {
         ok: bool,
         available_shells: Vec<(String, String)>,
         os_name: String,
+        error: Option<String>,
+    },
+    /// Pulls lossless PNG bytes for a lazily announced clipboard image (`offer_id`).
+    /// Source replies with `ClipboardImageOffer` -> `Chunk`s -> puller replies `Complete`.
+    /// Appended last for wire compatibility; requires `CAP_CLIPBOARD_LAZY`.
+    ClipboardPullImage {
+        offer_id: u64,
+    },
+    /// Pulls an entire lazily announced file batch (`offer_id`) for `CF_HDROP` / `file-url` staging
+    /// or cross-device Host-to-Host relay. Source replies with `ClipboardFilesOffer` -> `Chunk`s -> `Complete`.
+    /// Appended last for wire compatibility; requires `CAP_CLIPBOARD_LAZY`.
+    ClipboardPullFiles {
+        offer_id: u64,
+    },
+    /// Streams a byte range `[offset, offset + len)` of `entry_index` from a lazily announced file
+    /// batch (`offer_id`) over a reusable BiStream (powers Windows OLE `CFSTR_FILECONTENTS` `IStream`
+    /// zero-staging copy up to 8 GiB / 4096 items). Appended last for wire compatibility.
+    ClipboardPullFileRange {
+        offer_id: u64,
+        entry_index: u32,
+        offset: u64,
+        len: u32,
+    },
+    /// Response chunk for `ClipboardPullFileRange` (`data.len() < requested` indicates EOF).
+    ClipboardFileRangeData {
+        ok: bool,
+        data: Vec<u8>,
         error: Option<String>,
     },
 }
@@ -2254,6 +2333,73 @@ mod tests {
                 assert!(reason.contains("HEVC"));
             }
             other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_clipboard_lazy_protocol_roundtrip() {
+        let pol = ControlMessage::SetClipboardPolicy { enabled: false };
+        let pol_framed = pol.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&pol_framed[4..]).unwrap() {
+            ControlMessage::SetClipboardPolicy { enabled } => assert!(!enabled),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let ann = ControlMessage::ClipboardOfferAnnounce {
+            offer_id: 42,
+            meta: ClipboardOfferMeta::Files {
+                entries: vec![
+                    LazyClipboardFileMeta {
+                        rel_path: "Folder".into(),
+                        is_dir: true,
+                        file_size: 0,
+                        modified_unix: 1_700_000_000,
+                    },
+                    LazyClipboardFileMeta {
+                        rel_path: "Folder/demo.bin".into(),
+                        is_dir: false,
+                        file_size: 123_456_789,
+                        modified_unix: 1_700_000_123,
+                    },
+                ],
+                total_bytes: 123_456_789,
+                top_level_count: 1,
+            },
+        };
+        let ann_framed = ann.encode_framed().unwrap();
+        match ControlMessage::decode_payload(&ann_framed[4..]).unwrap() {
+            ControlMessage::ClipboardOfferAnnounce { offer_id, meta } => {
+                assert_eq!(offer_id, 42);
+                assert!(matches!(
+                    meta,
+                    ClipboardOfferMeta::Files {
+                        total_bytes: 123_456_789,
+                        top_level_count: 1,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        for frame in [
+            FileTransferFrame::ClipboardPullImage { offer_id: 7 },
+            FileTransferFrame::ClipboardPullFiles { offer_id: 9 },
+            FileTransferFrame::ClipboardPullFileRange {
+                offer_id: 9,
+                entry_index: 1,
+                offset: 65536,
+                len: 262144,
+            },
+            FileTransferFrame::ClipboardFileRangeData {
+                ok: true,
+                data: vec![1, 2, 3, 4],
+                error: None,
+            },
+        ] {
+            let encoded = frame.encode_framed().unwrap();
+            let decoded = FileTransferFrame::decode_payload(&encoded[4..]).unwrap();
+            assert_eq!(format!("{decoded:?}"), format!("{frame:?}"));
         }
     }
 

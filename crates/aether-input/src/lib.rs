@@ -5,8 +5,14 @@ pub mod dib_codec;
 mod win_clip_helper;
 #[cfg(target_os = "windows")]
 mod win_clipboard;
+#[cfg(target_os = "windows")]
+mod win_ole_clipboard;
+#[cfg(target_os = "macos")]
+pub mod mac_clipboard;
 #[cfg(target_os = "macos")]
 mod mac_input;
+#[cfg(target_os = "linux")]
+mod linux_clipboard;
 #[cfg(target_os = "linux")]
 mod linux_input;
 
@@ -50,8 +56,9 @@ pub fn check_linux_input_readiness() -> (bool, String) {
 }
 
 pub use clipboard::{
-    cleanup_stale_clipboard_batches, clipboard_staging_root, is_windows_system_profile_path,
-    ClipboardBridge, ClipboardItem,
+    cleanup_stale_clipboard_batches, clipboard_staging_root, files_metadata_fingerprint,
+    is_windows_system_profile_path, ClipboardBridge, ClipboardItem, LazyClipboardProvider,
+    LazyFileRangeReader,
 };
 use aether_proto::{InputEvent, MouseButtonKind};
 

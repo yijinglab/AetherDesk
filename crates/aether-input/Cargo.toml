@@ -19,6 +19,7 @@ windows.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true
+objc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.4", default-features = false, features = ["image-data", "wayland-data-control"] }

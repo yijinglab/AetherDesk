@@ -3,8 +3,9 @@
 //! copy-paste (`Ctrl+C` -> remote `Ctrl+V`).
 
 use aether_proto::{
-    MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
-    MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+    LazyClipboardFileMeta, MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS,
+    MAX_CLIPBOARD_IMAGE_PIXELS, MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_CLIPBOARD_LAZY_FILE_BATCH_BYTES,
+    MAX_CLIPBOARD_LAZY_FILE_BATCH_ITEMS, MAX_CLIPBOARD_TEXT_BYTES,
 };
 use std::{
     collections::VecDeque,
@@ -43,10 +44,37 @@ pub enum ClipboardItem {
     OversizedNotice(String),
 }
 
+/// Sequential / random-access byte-range reader backing Windows OLE `CFSTR_FILECONTENTS` `IStream`
+/// lazy file copy (up to 8 GiB / 4096 entries with zero staging copy). Dropping cancels the stream.
+pub trait LazyFileRangeReader: Send + 'static {
+    fn read_range(&mut self, offset: u64, len: u32) -> anyhow::Result<Vec<u8>>;
+}
+
+/// On-demand remote clipboard payload fetcher invoked ONLY when a local application actually pastes
+/// (Windows OLE `IDataObject`/`IStream`, macOS `NSPasteboardItemDataProvider`/`Cmd+V`, Linux
+/// Wayland `zwlr_data_control_v1`).
+pub trait LazyClipboardProvider: Send + Sync + 'static {
+    fn pull_image(&self, offer_id: u64) -> anyhow::Result<(u32, u32, Vec<u8>)>;
+    fn open_file_range_reader(
+        &self,
+        offer_id: u64,
+        entry_index: u32,
+        file_size: u64,
+    ) -> anyhow::Result<Box<dyn LazyFileRangeReader>>;
+    fn pull_files_to_cache(&self, offer_id: u64) -> anyhow::Result<Vec<PathBuf>>;
+}
+
 enum ClipboardWorkerCmd {
     ApplyText(String, Option<mpsc::SyncSender<()>>),
     ApplyImagePng(Vec<u8>, Option<mpsc::SyncSender<()>>),
     ApplyFiles(Vec<PathBuf>, Option<mpsc::SyncSender<()>>),
+    RegisterLazyImage(u64, Arc<dyn LazyClipboardProvider>),
+    RegisterLazyFiles(
+        u64,
+        Vec<LazyClipboardFileMeta>,
+        Arc<dyn LazyClipboardProvider>,
+    ),
+    ClearLazyClipboard,
     RecheckNow,
 }
 
@@ -422,8 +450,83 @@ pub(crate) fn is_under_staging_root(
         && path.components().any(|c| c.as_os_str() == "AetherDesk")
 }
 
-/// Fast pre-flight walk checking whether a copied `CF_HDROP` selection fits within automatic
-/// clipboard sync limits (`<= 128` entries and `<= 512 MiB`). Skips symlinks to prevent cycles.
+fn hash_metadata_file_node(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    rel_name: &str,
+    depth: usize,
+    budget: &mut usize,
+) {
+    if depth > 24 || *budget == 0 {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    *budget = budget.saturating_sub(1);
+    hasher.update(rel_name.as_bytes());
+    hasher.update(&[0xFE, u8::from(ft.is_dir())]);
+    if ft.is_file() {
+        hasher.update(&meta.len().to_le_bytes());
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        hasher.update(&mtime_ms.to_le_bytes());
+    } else if ft.is_dir() {
+        let Ok(rd) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                (name, e.path())
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (child_name, child_path) in children {
+            if *budget == 0 {
+                break;
+            }
+            let child_rel = format!("{rel_name}/{child_name}");
+            hash_metadata_file_node(hasher, &child_path, &child_rel, depth + 1, budget);
+        }
+    }
+}
+
+/// Stat-only fingerprint over a copied file/folder selection (`rel_name, is_dir, file_size, mtime`).
+/// Performs **zero** file-content disk reads so pressing `Ctrl+C` on multi-GB files completes in < 1 ms.
+pub fn files_metadata_fingerprint(paths: &[PathBuf]) -> [u8; 32] {
+    let mut roots: Vec<(String, PathBuf)> = paths
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_else(|| p.to_string_lossy().to_ascii_lowercase());
+            (name, p.clone())
+        })
+        .collect();
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    let mut budget = MAX_CLIPBOARD_LAZY_FILE_BATCH_ITEMS.max(256);
+    for (name, path) in roots {
+        hash_metadata_file_node(&mut hasher, &path, &name, 0, &mut budget);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Fast pre-flight walk checking whether a copied `CF_HDROP` selection fits within staged
+/// `CF_HDROP` clipboard sync limits (`<= 128` entries and `<= 512 MiB`). Skips symlinks to prevent cycles.
+#[allow(dead_code)]
 pub(crate) fn preflight_file_selection(roots: &[PathBuf]) -> Result<(usize, u64), String> {
     let mut items = 0usize;
     let mut bytes = 0u64;
@@ -453,6 +556,50 @@ pub(crate) fn preflight_file_selection(roots: &[PathBuf]) -> Result<(usize, u64)
                 return Err(format!(
                     "剪贴板文件总大小超过 {}MB 自动同步上限，请直接拖入窗口或用[文件]传输(支持8GB)",
                     MAX_CLIPBOARD_FILE_BATCH_BYTES >> 20
+                ));
+            }
+        } else if ft.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&cur) {
+                for child in rd.flatten() {
+                    stack.push((child.path(), depth + 1));
+                }
+            }
+        }
+    }
+    Ok((items, bytes))
+}
+
+/// Stat-only pre-flight walk for lazy/on-demand clipboard file announcements (`<= 4096` items and
+/// `<= 8 GiB`, depth `<= 24`). Performs zero file-content reads.
+pub(crate) fn preflight_lazy_file_selection(roots: &[PathBuf]) -> Result<(usize, u64), String> {
+    let mut items = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().cloned().map(|p| (p, 0)).collect();
+
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 24 {
+            return Err("剪贴板文件夹层级超过 24 层，请压缩后复制或用[文件]传输".to_string());
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        items += 1;
+        if items > MAX_CLIPBOARD_LAZY_FILE_BATCH_ITEMS {
+            return Err(format!(
+                "剪贴板所选文件超过 {} 项按需同步上限，请打包或用[文件]菜单传输",
+                MAX_CLIPBOARD_LAZY_FILE_BATCH_ITEMS
+            ));
+        }
+        if ft.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            if bytes > MAX_CLIPBOARD_LAZY_FILE_BATCH_BYTES {
+                return Err(format!(
+                    "剪贴板文件总大小超过 {}GB 上限，请使用[文件]传输",
+                    MAX_CLIPBOARD_LAZY_FILE_BATCH_BYTES >> 30
                 ));
             }
         } else if ft.is_dir() {
@@ -562,7 +709,7 @@ fn snapshot_clipboard_state_non_win(
                     })
                     .collect();
                 if !existing.is_empty() {
-                    let fp = ClipboardFingerprint::Files(files_fingerprint(&existing));
+                    let fp = ClipboardFingerprint::Files(files_metadata_fingerprint(&existing));
                     let from_other_bridge =
                         other_non_win_remote_writer_seq(bridge_id, &fp).is_some();
                     if !from_other_bridge
@@ -572,7 +719,7 @@ fn snapshot_clipboard_state_non_win(
                     {
                         return Some((fp, None));
                     }
-                    let item = match preflight_file_selection(&existing) {
+                    let item = match preflight_lazy_file_selection(&existing) {
                         Ok((0, _)) => None,
                         Ok(_) => Some(ClipboardItem::Files(existing)),
                         Err(notice) => Some(ClipboardItem::OversizedNotice(notice)),
@@ -756,12 +903,13 @@ impl ClipboardBridge {
         #[cfg(target_os = "windows")]
         {
             if crate::is_running_as_system() {
-                let _ = (&session_active, &sync_enabled);
+                let _ = &session_active;
                 Self::spawn_windows_system_supervisor_worker(
                     staging_root,
                     canon_staging_root,
                     allow_files,
                     push_initial_clipboard,
+                    sync_enabled,
                     cmd_rx,
                     ready_tx,
                     on_local_change,
@@ -855,6 +1003,7 @@ impl ClipboardBridge {
         canon_staging_root: Option<PathBuf>,
         allow_files: bool,
         push_initial_clipboard: bool,
+        sync_enabled: Option<Arc<AtomicBool>>,
         cmd_rx: mpsc::Receiver<ClipboardWorkerCmd>,
         ready_tx: mpsc::Sender<anyhow::Result<()>>,
         on_local_change: impl FnMut(ClipboardItem) -> bool + Send + 'static,
@@ -869,29 +1018,52 @@ impl ClipboardBridge {
         thread::Builder::new()
             .name("aether-clipboard-sys".into())
             .spawn(move || {
+                let is_sync_enabled_arc = sync_enabled.clone();
+                let is_sync_enabled = move || {
+                    is_sync_enabled_arc
+                        .as_ref()
+                        .is_none_or(|f| f.load(Ordering::Acquire))
+                };
                 let callback: Arc<Mutex<Box<dyn FnMut(ClipboardItem) -> bool + Send>>> =
                     Arc::new(Mutex::new(Box::new(on_local_change)));
+                let lazy_provider_slot: Arc<Mutex<Option<Arc<dyn LazyClipboardProvider>>>> =
+                    Arc::new(Mutex::new(None));
 
                 let try_spawn_helper =
-                    |cb_arc: &Arc<Mutex<Box<dyn FnMut(ClipboardItem) -> bool + Send>>>| {
+                    |cb_arc: &Arc<Mutex<Box<dyn FnMut(ClipboardItem) -> bool + Send>>>,
+                     prov_slot: &Arc<Mutex<Option<Arc<dyn LazyClipboardProvider>>>>,
+                     sync_flag: &Option<Arc<AtomicBool>>| {
                         let cb_clone = cb_arc.clone();
-                        UserSessionClipboardClient::spawn(&staging_root, allow_files, move |item| {
-                            cb_clone
-                                .lock()
-                                .map(|mut f| (f)(item))
-                                .unwrap_or(false)
-                        })
+                        let sync_clone = sync_flag.clone();
+                        UserSessionClipboardClient::spawn(
+                            &staging_root,
+                            allow_files,
+                            Arc::clone(prov_slot),
+                            move |item| {
+                                if sync_clone
+                                    .as_ref()
+                                    .is_some_and(|f| !f.load(Ordering::Acquire))
+                                {
+                                    return true;
+                                }
+                                cb_clone
+                                    .lock()
+                                    .map(|mut f| (f)(item))
+                                    .unwrap_or(false)
+                            },
+                        )
                     };
 
-                let mut helper: Option<UserSessionClipboardClient> = match try_spawn_helper(&callback) {
-                    Ok(h) => Some(h),
-                    Err(err) => {
-                        tracing::warn!(
-                            "user-session clipboard helper unavailable at startup ({err:#}); using direct SYSTEM fallback"
-                        );
-                        None
-                    }
-                };
+                let mut helper: Option<UserSessionClipboardClient> =
+                    match try_spawn_helper(&callback, &lazy_provider_slot, &sync_enabled) {
+                        Ok(h) => Some(h),
+                        Err(err) => {
+                            tracing::warn!(
+                                "user-session clipboard helper unavailable at startup ({err:#}); using direct SYSTEM fallback"
+                            );
+                            None
+                        }
+                    };
                 let mut fallback_engine = if helper.is_none() {
                     WinClipboardEngine::new().ok()
                 } else {
@@ -932,7 +1104,7 @@ impl ClipboardBridge {
                     }
                     if helper.is_none() && last_helper_retry.elapsed() >= Duration::from_secs(3) {
                         last_helper_retry = Instant::now();
-                        match try_spawn_helper(&callback) {
+                        match try_spawn_helper(&callback, &lazy_provider_slot, &sync_enabled) {
                             Ok(h) => {
                                 fallback_engine = None;
                                 helper = Some(h);
@@ -950,7 +1122,12 @@ impl ClipboardBridge {
                         eng.pump_events();
                     }
 
-                    let force_recheck = match cmd_rx.recv_timeout(POLL_INTERVAL) {
+                    let wait_ms = if fallback_engine.as_mut().is_some_and(|e| e.is_ole_active()) {
+                        Duration::from_millis(15)
+                    } else {
+                        POLL_INTERVAL
+                    };
+                    let force_recheck = match cmd_rx.recv_timeout(wait_ms) {
                         Ok(ClipboardWorkerCmd::ApplyText(remote_text, done)) => {
                             let sync_ack = done.is_some();
                             let applied_via_helper = if let Some(ref mut h) = helper {
@@ -1082,8 +1259,9 @@ impl ClipboardBridge {
                                         fallback_engine = WinClipboardEngine::new().ok();
                                     }
                                     if let Some(ref mut eng) = fallback_engine {
-                                        let fp =
-                                            ClipboardFingerprint::Files(files_fingerprint(&valid));
+                                        let fp = ClipboardFingerprint::Files(
+                                            files_metadata_fingerprint(&valid),
+                                        );
                                         if eng.set_file_list(&valid).is_ok() {
                                             remote_shield.record(fp.clone());
                                             last_fp = Some(fp);
@@ -1096,6 +1274,70 @@ impl ClipboardBridge {
                             }
                             if let Some(ack) = done {
                                 let _ = ack.send(());
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyImage(offer_id, provider)) => {
+                            if is_sync_enabled() {
+                                if let Ok(mut g) = lazy_provider_slot.lock() {
+                                    *g = Some(Arc::clone(&provider));
+                                }
+                                let sent = if let Some(ref mut h) = helper {
+                                    h.set_lazy_provider(Some(Arc::clone(&provider)));
+                                    h.send_cmd(&HelperCmd::RegisterLazyImage { offer_id }, false)
+                                        .is_ok()
+                                } else {
+                                    false
+                                };
+                                if !sent {
+                                    if fallback_engine.is_none() {
+                                        fallback_engine = WinClipboardEngine::new().ok();
+                                    }
+                                    if let Some(ref mut eng) = fallback_engine {
+                                        let _ = eng.set_lazy_image(offer_id, provider);
+                                        last_seq = clipboard_sequence_number();
+                                        let _ = eng.take_clipboard_update_event();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyFiles(offer_id, entries, provider)) => {
+                            if is_sync_enabled() {
+                                if let Ok(mut g) = lazy_provider_slot.lock() {
+                                    *g = Some(Arc::clone(&provider));
+                                }
+                                let sent = if let Some(ref mut h) = helper {
+                                    h.set_lazy_provider(Some(Arc::clone(&provider)));
+                                    h.send_cmd(
+                                        &HelperCmd::RegisterLazyFiles {
+                                            offer_id,
+                                            entries: entries.clone(),
+                                        },
+                                        false,
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if !sent {
+                                    if fallback_engine.is_none() {
+                                        fallback_engine = WinClipboardEngine::new().ok();
+                                    }
+                                    if let Some(ref mut eng) = fallback_engine {
+                                        let _ = eng.set_lazy_files(offer_id, entries, provider);
+                                        last_seq = clipboard_sequence_number();
+                                        let _ = eng.take_clipboard_update_event();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::ClearLazyClipboard) => {
+                            if let Some(ref mut h) = helper {
+                                let _ = h.send_cmd(&HelperCmd::ClearLazyClipboard, false);
+                            } else if let Some(ref mut eng) = fallback_engine {
+                                eng.clear_lazy_clipboard();
                             }
                             continue;
                         }
@@ -1113,7 +1355,7 @@ impl ClipboardBridge {
                     };
 
                     // Only poll direct SYSTEM fallback when user-session helper is unavailable.
-                    if helper.is_some() {
+                    if helper.is_some() || !is_sync_enabled() {
                         continue;
                     }
                     let Some(ref mut eng) = fallback_engine else {
@@ -1267,7 +1509,9 @@ impl ClipboardBridge {
 
                 loop {
                     engine.pump_events();
-                    let wait_timeout = if pending_seq_settle.is_some() {
+                    let wait_timeout = if engine.is_ole_active() {
+                        Duration::from_millis(15)
+                    } else if pending_seq_settle.is_some() {
                         Duration::from_millis(20)
                     } else {
                         POLL_INTERVAL
@@ -1354,7 +1598,9 @@ impl ClipboardBridge {
                                 let valid: Vec<PathBuf> =
                                     paths.into_iter().filter(|p| p.exists()).collect();
                                 if !valid.is_empty() {
-                                    let fp = ClipboardFingerprint::Files(files_fingerprint(&valid));
+                                    let fp = ClipboardFingerprint::Files(
+                                        files_metadata_fingerprint(&valid),
+                                    );
                                     match engine.set_file_list(&valid) {
                                         Ok(()) => {
                                             tracing::info!(
@@ -1380,6 +1626,61 @@ impl ClipboardBridge {
                             if let Some(ack) = done {
                                 let _ = ack.send(());
                             }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyImage(offer_id, provider)) => {
+                            if is_sync_enabled() {
+                                match engine.set_lazy_image(offer_id, provider) {
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            "registered Windows OLE lazy clipboard image (offer={offer_id})"
+                                        );
+                                        last_fp = None;
+                                        last_local_emit_at = None;
+                                        unsent_baseline = false;
+                                        pending_seq_settle = None;
+                                        last_seq = clipboard_sequence_number();
+                                        let _ = engine.take_clipboard_update_event();
+                                        last_snapshot_at = Instant::now();
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "failed to register Windows OLE lazy image: {err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyFiles(offer_id, entries, provider)) => {
+                            if is_sync_enabled() {
+                                let cnt = entries.len();
+                                match engine.set_lazy_files(offer_id, entries, provider) {
+                                    Ok(()) => {
+                                        tracing::info!(
+                                            "registered Windows OLE virtual file clipboard ({cnt} entries, offer={offer_id})"
+                                        );
+                                        last_fp = None;
+                                        last_local_emit_at = None;
+                                        unsent_baseline = false;
+                                        pending_seq_settle = None;
+                                        last_seq = clipboard_sequence_number();
+                                        let _ = engine.take_clipboard_update_event();
+                                        last_snapshot_at = Instant::now();
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "failed to register Windows OLE lazy files: {err:#}"
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(ClipboardWorkerCmd::ClearLazyClipboard) => {
+                            engine.clear_lazy_clipboard();
+                            last_seq = clipboard_sequence_number();
+                            let _ = engine.take_clipboard_update_event();
                             continue;
                         }
                         Ok(ClipboardWorkerCmd::RecheckNow) => true,
@@ -1577,6 +1878,13 @@ impl ClipboardBridge {
                 let mut was_sync_enabled = is_sync_enabled();
                 let mut was_session_active = is_session_active();
                 let mut last_seen_other_seq: u64 = 0;
+                #[cfg(target_os = "macos")]
+                let mut last_mac_change_count: i64 =
+                    crate::mac_clipboard::macos_pasteboard_change_count();
+                #[cfg(target_os = "macos")]
+                let mut mac_owning_lazy = false;
+                #[cfg(target_os = "linux")]
+                let wl_lazy = crate::linux_clipboard::LinuxWaylandLazyClipboard::try_spawn();
 
                 let initial = snapshot_clipboard_state_non_win(
                     &mut clipboard,
@@ -1632,6 +1940,12 @@ impl ClipboardBridge {
                                     }
                                 };
                                 if applied {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        last_mac_change_count =
+                                            crate::mac_clipboard::macos_pasteboard_change_count();
+                                        mac_owning_lazy = false;
+                                    }
                                     let _ = record_non_win_remote_writer(bridge_id, &fp);
                                     remote_shield.record(fp.clone());
                                     last_fp = Some(fp);
@@ -1665,6 +1979,12 @@ impl ClipboardBridge {
                                         }
                                     };
                                     if applied {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            last_mac_change_count =
+                                                crate::mac_clipboard::macos_pasteboard_change_count();
+                                            mac_owning_lazy = false;
+                                        }
                                         let _ = record_non_win_remote_writer(bridge_id, &fp);
                                         remote_shield.record(fp.clone());
                                         last_fp = Some(fp);
@@ -1681,12 +2001,19 @@ impl ClipboardBridge {
                                 let valid: Vec<PathBuf> =
                                     paths.into_iter().filter(|p| p.exists()).collect();
                                 if !valid.is_empty() {
-                                    let fp =
-                                        ClipboardFingerprint::Files(files_fingerprint(&valid));
+                                    let fp = ClipboardFingerprint::Files(
+                                        files_metadata_fingerprint(&valid),
+                                    );
                                     let applied = clipboard
                                         .as_mut()
                                         .is_some_and(|cb| cb.set().file_list(&valid).is_ok());
                                     if applied {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            last_mac_change_count =
+                                                crate::mac_clipboard::macos_pasteboard_change_count();
+                                            mac_owning_lazy = false;
+                                        }
                                         let _ = record_non_win_remote_writer(bridge_id, &fp);
                                         remote_shield.record(fp.clone());
                                         last_fp = Some(fp);
@@ -1696,6 +2023,78 @@ impl ClipboardBridge {
                             }
                             if let Some(ack) = done {
                                 let _ = ack.send(());
+                            }
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyImage(offer_id, provider)) => {
+                            if is_sync_enabled() {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    match crate::mac_clipboard::set_macos_lazy_image(
+                                        offer_id, provider,
+                                    ) {
+                                        Ok(cc) => {
+                                            last_mac_change_count = cc;
+                                            mac_owning_lazy = true;
+                                            last_fp = None;
+                                            last_local_emit_at = None;
+                                            unsent_baseline = false;
+                                            tracing::info!(
+                                                "registered macOS NSPasteboardItemDataProvider lazy image (offer={offer_id}, cc={cc})"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "macOS lazy image registration failed: {err:#}"
+                                            );
+                                        }
+                                    }
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    if let Some(ref wl) = wl_lazy {
+                                        wl.set_lazy_image(offer_id, provider);
+                                        last_fp = None;
+                                        last_local_emit_at = None;
+                                        unsent_baseline = false;
+                                        tracing::info!(
+                                            "registered Wayland zwlr_data_control lazy image (offer={offer_id})"
+                                        );
+                                    }
+                                }
+                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                {
+                                    let _ = (offer_id, provider);
+                                }
+                            }
+                        }
+                        Ok(ClipboardWorkerCmd::RegisterLazyFiles(offer_id, _entries, provider)) => {
+                            if is_sync_enabled() {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    if let Some(ref wl) = wl_lazy {
+                                        wl.set_lazy_files(offer_id, provider);
+                                        last_fp = None;
+                                        last_local_emit_at = None;
+                                        unsent_baseline = false;
+                                        tracing::info!(
+                                            "registered Wayland zwlr_data_control lazy files (offer={offer_id})"
+                                        );
+                                    }
+                                }
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let _ = (offer_id, provider);
+                                }
+                            }
+                        }
+                        Ok(ClipboardWorkerCmd::ClearLazyClipboard) => {
+                            #[cfg(target_os = "macos")]
+                            {
+                                mac_owning_lazy = false;
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(ref wl) = wl_lazy {
+                                wl.clear();
                             }
                         }
                         recheck @ (Ok(ClipboardWorkerCmd::RecheckNow)
@@ -1728,6 +2127,22 @@ impl ClipboardBridge {
                             was_session_active = true;
                             let explicit_recheck = became_active
                                 || matches!(recheck, Ok(ClipboardWorkerCmd::RecheckNow));
+                            #[cfg(target_os = "linux")]
+                            if wl_lazy.as_ref().is_some_and(|w| w.is_owning()) {
+                                continue;
+                            }
+                            #[cfg(target_os = "macos")]
+                            {
+                                let cur_cc = crate::mac_clipboard::macos_pasteboard_change_count();
+                                if cur_cc == last_mac_change_count {
+                                    if mac_owning_lazy || !explicit_recheck {
+                                        continue;
+                                    }
+                                } else {
+                                    mac_owning_lazy = false;
+                                    last_mac_change_count = cur_cc;
+                                }
+                            }
                             let Some((fp, maybe_item)) = snapshot_clipboard_state_non_win(
                                 &mut clipboard,
                                 bridge_id,
@@ -1843,6 +2258,41 @@ impl ClipboardBridge {
                 let _ = ack_rx.recv_timeout(APPLY_SYNC_TIMEOUT);
             }
         }
+    }
+
+    /// Registers a lazily rendered remote PNG image on the OS clipboard (Windows OLE `IDataObject`,
+    /// macOS `NSPasteboardItemDataProvider`, Linux Wayland `zwlr_data_control_v1`). Zero image
+    /// bytes are transferred until a local application actually pastes.
+    pub fn register_remote_lazy_image(
+        &self,
+        offer_id: u64,
+        provider: Arc<dyn LazyClipboardProvider>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(ClipboardWorkerCmd::RegisterLazyImage(offer_id, provider));
+    }
+
+    /// Registers lazily rendered remote files on the OS clipboard (Windows OLE
+    /// `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS` `IStream`, Linux Wayland `text/uri-list`).
+    /// Zero file bytes are transferred until Explorer / file manager pastes.
+    pub fn register_remote_lazy_files(
+        &self,
+        offer_id: u64,
+        entries: Vec<LazyClipboardFileMeta>,
+        provider: Arc<dyn LazyClipboardProvider>,
+    ) {
+        if !entries.is_empty() {
+            let _ = self.cmd_tx.send(ClipboardWorkerCmd::RegisterLazyFiles(
+                offer_id, entries, provider,
+            ));
+        }
+    }
+
+    /// Clears any active lazy remote placeholder if we still own the OS clipboard (without
+    /// calling `OleFlushClipboard`, preventing forced downloads on disconnect/focus return).
+    pub fn clear_remote_lazy_clipboard(&self) {
+        let _ = self.cmd_tx.send(ClipboardWorkerCmd::ClearLazyClipboard);
     }
 }
 
@@ -2047,5 +2497,27 @@ mod tests {
             Some(now - Duration::from_millis(50)),
             now
         ));
+    }
+
+    #[test]
+    fn test_stat_only_files_metadata_fingerprint_and_lazy_preflight() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aether_clip_stat_fp_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f1 = tmp.join("a.bin");
+        std::fs::write(&f1, vec![1u8; 2048]).unwrap();
+
+        let fp1 = files_metadata_fingerprint(&[f1.clone()]);
+        let fp2 = files_metadata_fingerprint(&[f1.clone()]);
+        assert_eq!(fp1, fp2);
+
+        let (items, bytes) = preflight_lazy_file_selection(&[f1.clone()]).unwrap();
+        assert_eq!(items, 1);
+        assert_eq!(bytes, 2048);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
