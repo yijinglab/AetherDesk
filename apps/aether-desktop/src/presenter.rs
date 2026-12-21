@@ -315,13 +315,13 @@ pub async fn serve_authenticated_peer(
 
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                 let fp_path_stats = aether_net::active_path_stats(&conn_fp);
-                let quic_direct_clean = aether_net::is_fast_direct_path(fp_path_stats.as_ref())
-                    && (fp_path_stats
-                        .as_ref()
-                        .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
-                        || live_loss_fp.load(Ordering::Relaxed) < 50);
-                if quic_direct_clean
-                {
+                let quic_backup_relay_rtt = aether_net::best_relay_path_rtt(&conn_fp);
+                let quic_direct_clean = aether_net::should_prefer_quic_direct(
+                    fp_path_stats.as_ref(),
+                    quic_backup_relay_rtt,
+                    live_loss_fp.load(Ordering::Relaxed),
+                );
+                if quic_direct_clean {
                     if let Some(old_fp) = fp_slot.lock().take() {
                         old_fp.mark_closed();
                     }
@@ -547,15 +547,26 @@ pub async fn serve_authenticated_peer(
                 while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                     punch_tick.tick().await;
                     let cur_path_stats = aether_net::active_path_stats(&conn_fp);
-                    let quic_direct_clean = aether_net::is_fast_direct_path(cur_path_stats.as_ref())
-                        && (cur_path_stats
-                            .as_ref()
-                            .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
-                            || live_loss_fp.load(Ordering::Relaxed) < 50);
-                    if quic_direct_clean && !fp.is_direct_active()
-                    {
+                    let quic_relay_rtt = aether_net::best_relay_path_rtt(&conn_fp);
+                    if fp.relay_addr().is_none() {
+                        let ext_us = quic_relay_rtt
+                            .map(|d| d.as_micros().min(u128::from(u32::MAX)) as u32)
+                            .unwrap_or(0);
+                        fp.set_external_relay_rtt_us(ext_us);
+                    }
+                    let xdp_relay_rtt = {
+                        let us = fp.relay_rtt_us();
+                        (us > 0).then(|| Duration::from_micros(u64::from(us)))
+                    };
+                    let effective_relay_rtt = xdp_relay_rtt.or(quic_relay_rtt);
+                    let quic_direct_clean = aether_net::should_prefer_quic_direct(
+                        cur_path_stats.as_ref(),
+                        effective_relay_rtt,
+                        live_loss_fp.load(Ordering::Relaxed),
+                    );
+                    if quic_direct_clean && !fp.is_direct_active() {
                         tracing::info!(
-                            "low-RTT clean QUIC P2P direct path promoted; parking Tier-4 XDP UDP fast-path"
+                            "low-RTT clean QUIC direct path promoted; parking Tier-4 XDP UDP fast-path"
                         );
                         break;
                     }
@@ -972,11 +983,22 @@ pub async fn serve_authenticated_peer(
                     // inflation behind an idle `:3340/tcp` QUIC socket!).
                     let path_stats = aether_net::active_path_stats(&conn_ctrl);
                     live_loss_ctrl.store(u32::from(loss_rate_permille), Ordering::Relaxed);
-                    let fast_direct = aether_net::is_fast_direct_path(path_stats.as_ref())
-                        && (path_stats
-                            .as_ref()
-                            .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
-                            || loss_rate_permille < 50);
+                    let (fp_route, xdp_relay_rtt) = {
+                        let g = udp_fp_ctrl.lock();
+                        let r = g.as_ref().and_then(|fp| fp.active_route_snapshot());
+                        let rtt = g.as_ref().and_then(|fp| {
+                            let us = fp.relay_rtt_us();
+                            (us > 0).then(|| Duration::from_micros(u64::from(us)))
+                        });
+                        (r, rtt)
+                    };
+                    let effective_relay_rtt =
+                        xdp_relay_rtt.or_else(|| aether_net::best_relay_path_rtt(&conn_ctrl));
+                    let fast_direct = aether_net::should_prefer_quic_direct(
+                        path_stats.as_ref(),
+                        effective_relay_rtt,
+                        u32::from(loss_rate_permille),
+                    );
                     // Under sustained 10%-35% cross-ISP packet loss, emit periodic gradual
                     // Intra-Refresh waves (~1.2s cadence) so reference drift heals smoothly
                     // without 10x IDR bitrate bursts.
@@ -988,10 +1010,6 @@ pub async fn serve_authenticated_peer(
                         last_auto_ir_at = Instant::now();
                         cfg_ctrl.lock().pending_intra_refresh.get_or_insert(10);
                     }
-                    let fp_route = udp_fp_ctrl
-                        .lock()
-                        .as_ref()
-                        .and_then(|fp| fp.active_route_snapshot());
                     let (is_direct, mode_label, xdp_active, fp_rtt_us) = match fp_route {
                         Some(UdpFastPathRoute::DirectP2p {
                             rtt_us,
@@ -1024,7 +1042,12 @@ pub async fn serve_authenticated_peer(
                     } else {
                         measured_rtt_us
                     };
-                    let active_tier = NetworkTier::classify(is_direct, mode_label, xdp_active);
+                    let active_tier = NetworkTier::classify_with_rtt(
+                        is_direct,
+                        mode_label,
+                        xdp_active,
+                        transport_rtt_us,
+                    );
                     // XDP Dead-Link Circuit Breaker: only trip off zero-HoL UDP fast-path when
                     // sustained loss exceeds >=55% for >=4.0s (well above our 25-35% cross-ISP
                     // RS-FEC + multi-round NACK operating envelope) so 25-35% loss NEVER falls
@@ -1735,20 +1758,25 @@ pub async fn serve_authenticated_peer(
                     let shards = nack_cache_rx.lock().take_retransmits(&nack);
                     if !shards.is_empty() {
                         let nack_path = aether_net::active_path_stats(&conn_urgent);
-                        let fast_direct_now = aether_net::is_fast_direct_path(nack_path.as_ref())
-                            && (nack_path
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.mode_label, "LAN" | "VPN-Direct"))
-                                || live_loss_nack.load(Ordering::Relaxed) < 50);
-                        let fp_opt = if !fast_direct_now {
-                            udp_fp_nack
-                                .lock()
-                                .as_ref()
-                                .filter(|fp| fp.is_ready())
-                                .cloned()
-                        } else {
-                            None
-                        };
+                        let fp_candidate = udp_fp_nack
+                            .lock()
+                            .as_ref()
+                            .filter(|fp| fp.is_ready())
+                            .cloned();
+                        let effective_relay_rtt = fp_candidate
+                            .as_ref()
+                            .and_then(|fp| {
+                                let us = fp.relay_rtt_us();
+                                (us > 0).then(|| Duration::from_micros(u64::from(us)))
+                            })
+                            .or_else(|| aether_net::best_relay_path_rtt(&conn_urgent));
+                        let fast_direct_now = aether_net::should_prefer_quic_direct(
+                            nack_path.as_ref(),
+                            effective_relay_rtt,
+                            live_loss_nack.load(Ordering::Relaxed),
+                        );
+                        let fp_opt =
+                            fp_candidate.filter(|fp| fp.is_direct_active() || !fast_direct_now);
                         for shard in shards {
                             let sent_fp = fp_opt
                                 .as_ref()
@@ -4346,29 +4374,36 @@ pub async fn serve_authenticated_peer(
                 let is_lan_path = path_stats
                     .as_ref()
                     .is_some_and(|s| s.is_direct && s.mode_label == "LAN");
-                let is_vpn_direct = path_stats
-                    .as_ref()
-                    .is_some_and(|s| s.is_direct && s.mode_label == "VPN-Direct");
-                let fast_direct_path = aether_net::is_fast_direct_path(path_stats.as_ref())
-                    && (is_lan_path || is_vpn_direct || loss_pm_enc < 50);
                 let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
-                let udp_fp_route = udp_fp_enc
-                    .lock()
-                    .as_ref()
-                    .and_then(|fp| fp.active_route_snapshot());
+                let (udp_fp_route, xdp_relay_rtt) = {
+                    let g = udp_fp_enc.lock();
+                    let r = g.as_ref().and_then(|fp| fp.active_route_snapshot());
+                    let rtt = g.as_ref().and_then(|fp| {
+                        let us = fp.relay_rtt_us();
+                        (us > 0).then(|| Duration::from_micros(u64::from(us)))
+                    });
+                    (r, rtt)
+                };
+                let effective_relay_rtt =
+                    xdp_relay_rtt.or_else(|| aether_net::best_relay_path_rtt(&conn_enc));
+                let fast_direct_path = aether_net::should_prefer_quic_direct(
+                    path_stats.as_ref(),
+                    effective_relay_rtt,
+                    loss_pm_enc,
+                );
                 let udp_fp_direct_low_rtt = matches!(
                     udp_fp_route,
                     Some(UdpFastPathRoute::DirectP2p {
                         rtt_us,
                         mode_label,
                         ..
-                    }) if matches!(mode_label, "LAN" | "VPN-Direct") || rtt_us < 8_000
+                    }) if (mode_label == "LAN" && rtt_us < 25_000) || (rtt_us > 0 && rtt_us < 8_000)
                 );
                 // Keep RFC1918 `LAN` connections (<25 ms, e.g. across Wi-Fi PSM wakeup) on the
                 // full LAN fast-path (384 KiB burst headroom, zero 2-packet WAN keyframe drip-pacing)!
                 let low_rtt_direct = udp_fp_direct_low_rtt
                     || (fast_direct_path
-                        && (path_rtt < Duration::from_millis(8)
+                        && ((path_rtt > Duration::ZERO && path_rtt < Duration::from_millis(8))
                             || (is_lan_path && path_rtt < Duration::from_millis(25))));
                 let udp_fp_ready_now = udp_fp_route
                     .as_ref()

@@ -64,7 +64,7 @@ brotli = "9.1"
 brotli-decompressor = "6.4"
 
 # P2P QUIC transport
-iroh = "1.5"
+iroh = { version = "1.5", features = ["unstable-custom-transports"] }
 
 # SIMD Forward Error Correction, Real-Time H.264, Opus Audio & Lossless Fallback
 reed-solomon-simd = "3.0"

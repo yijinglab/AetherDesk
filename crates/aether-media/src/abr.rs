@@ -22,8 +22,22 @@ pub enum NetworkTier {
 impl NetworkTier {
     /// Classifies the active transport path into one of the five tiers.
     pub fn classify(is_direct: bool, mode_label: &str, xdp_fastpath_active: bool) -> Self {
+        Self::classify_with_rtt(is_direct, mode_label, xdp_fastpath_active, 0)
+    }
+
+    /// RTT-aware tier classification: prevents high-latency overlay VPNs (Tailscale DERP,
+    /// ZeroTier/WireGuard over WAN) from receiving `Tier1Lan` (100 Mbps / 6x IDR burst / 4-frame
+    /// in-flight cap), which causes severe bufferbloat and ACK-window starvation on WAN tunnels.
+    pub fn classify_with_rtt(
+        is_direct: bool,
+        mode_label: &str,
+        xdp_fastpath_active: bool,
+        rtt_us: u32,
+    ) -> Self {
         match (is_direct, mode_label, xdp_fastpath_active) {
-            (true, "LAN" | "VPN-Direct", _) => Self::Tier1Lan,
+            (true, "LAN", _) if rtt_us == 0 || rtt_us < 25_000 => Self::Tier1Lan,
+            (true, "VPN-Direct", _) if rtt_us == 0 || rtt_us < 12_000 => Self::Tier1Lan,
+            (true, "LAN" | "VPN-Direct", _) => Self::Tier3Ipv4P2p,
             (true, "P2P-v6", _) => Self::Tier2Ipv6Direct,
             (true, _, _) => Self::Tier3Ipv4P2p,
             (false, _, true) => Self::Tier4XdpRelay,
@@ -1283,6 +1297,18 @@ mod tests {
     fn test_five_tier_classification_and_ceilings() {
         assert_eq!(NetworkTier::classify(true, "LAN", false), NetworkTier::Tier1Lan);
         assert_eq!(NetworkTier::classify(true, "VPN-Direct", false), NetworkTier::Tier1Lan);
+        assert_eq!(
+            NetworkTier::classify_with_rtt(true, "VPN-Direct", false, 8_000),
+            NetworkTier::Tier1Lan
+        );
+        assert_eq!(
+            NetworkTier::classify_with_rtt(true, "VPN-Direct", false, 45_000),
+            NetworkTier::Tier3Ipv4P2p
+        );
+        assert_eq!(
+            NetworkTier::classify_with_rtt(true, "LAN", false, 60_000),
+            NetworkTier::Tier3Ipv4P2p
+        );
         assert_eq!(NetworkTier::classify(true, "P2P-v6", false), NetworkTier::Tier2Ipv6Direct);
         assert_eq!(NetworkTier::classify(true, "P2P", false), NetworkTier::Tier3Ipv4P2p);
         assert_eq!(NetworkTier::classify(false, "Relay", true), NetworkTier::Tier4XdpRelay);

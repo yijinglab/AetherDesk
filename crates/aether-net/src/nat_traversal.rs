@@ -249,14 +249,17 @@ pub async fn resolve_stun_targets(
 }
 
 /// Returns `true` if `ip` is a routable public IPv4 address (not RFC1918, loopback, link-local,
-/// multicast, unspecified, Clash Fake-IP `198.18.0.0/15`, or Carrier-Grade NAT `100.64.0.0/10`).
+/// multicast, unspecified, Clash Fake-IP `198.18.0.0/15`, overlay VPN `100.64.0.0/10` / Hamachi
+/// `25.0.0.0/8` / Radmin `26.0.0.0/8`).
 pub fn is_public_routable_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let is_private = o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168);
     let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    let is_overlay_vpn = o[0] == 25 || o[0] == 26;
     let is_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
     !is_private
         && !is_cgnat
+        && !is_overlay_vpn
         && !is_fake_ip
         && !ip.is_loopback()
         && !ip.is_link_local()
@@ -535,7 +538,7 @@ pub fn harvest_local_interface_ips(extra: &[IpAddr]) -> Vec<IpAddr> {
         IpAddr::V4(v4) if is_private_rfc1918_v4(*v4) => 2u8,
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            if o[0] == 100 && (64..=127).contains(&o[1]) {
+            if (o[0] == 100 && (64..=127).contains(&o[1])) || o[0] == 25 || o[0] == 26 {
                 3u8
             } else {
                 5u8

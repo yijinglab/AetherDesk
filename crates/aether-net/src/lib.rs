@@ -31,8 +31,12 @@ use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
     endpoint::{
-        presets, AckFrequencyConfig, Connection, Controller, ControllerFactory, ControllerMetrics,
-        Incoming, QuicTransportConfig, RecvStream, RttEstimator, SendStream, VarInt,
+        presets,
+        transports::{
+            FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
+        },
+        AckFrequencyConfig, Connection, Controller, ControllerFactory, ControllerMetrics, Incoming,
+        QuicTransportConfig, RecvStream, RttEstimator, SendStream, VarInt,
     },
     tls::CaTlsConfig,
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -149,10 +153,12 @@ fn is_ula_v6(v6: &std::net::Ipv6Addr) -> bool {
     (v6.segments()[0] & 0xfe00) == 0xfc00
 }
 
-/// Virtual-LAN / Tailscale / Headscale / EasyTier CGNAT-range overlay IPv4 (`100.64.0.0/10`).
+/// Virtual-LAN / mesh VPN overlay IPv4 ranges whose underlying transport may traverse third-party
+/// relays (`100.64.0.0/10` Tailscale / Headscale / EasyTier / NetBird, `25.0.0.0/8` Hamachi,
+/// `26.0.0.0/8` Radmin VPN) and therefore MUST be latency-evaluated against our Relay.
 fn is_overlay_vpn_v4(v4: &std::net::Ipv4Addr) -> bool {
     let oct = v4.octets();
-    oct[0] == 100 && (64..=127).contains(&oct[1])
+    (oct[0] == 100 && (64..=127).contains(&oct[1])) || oct[0] == 25 || oct[0] == 26
 }
 
 /// Tailscale unique-local IPv6 mesh prefix (`fd7a:115c:a1e0::/48`).
@@ -250,6 +256,8 @@ pub fn public_candidate_summary(addrs: impl IntoIterator<Item = SocketAddr>) -> 
                 let o = ip.octets();
                 if o[0] == 100 && (64..=127).contains(&o[1]) {
                     cgnat = true;
+                } else if o[0] == 25 || o[0] == 26 {
+                    // Virtual mesh VPN ranges (Hamachi 25/8, Radmin VPN 26/8) are not internet-public.
                 } else if !is_private_v4(&ip)
                     && !ip.is_loopback()
                     && !ip.is_link_local()
@@ -338,16 +346,210 @@ fn extract_http_url_from_debug(raw: &str) -> Option<String> {
     Some(tail[..end].to_string())
 }
 
-/// Returns `true` only when `stats` is a genuinely low-latency direct IP path (`LAN` / `VPN-Direct`,
-/// or public P2P with measured RTT `< 95 ms`). Prevents `iroh`'s `BiasedRttPathSelector` (which
-/// unconditionally prefers *any* direct IP path over Relay, even a `500 ms+` cross-ISP / CGNAT
-/// path cached for 60s in `RemoteStateActor`) from tearing down a `20–55 ms` Tier-4 XDP UDP relay!
+/// Minimum biased-RTT improvement required before switching QUIC away from the currently active
+/// path, preventing route flapping under minor WAN jitter.
+const QUIC_PATH_SWITCH_HYSTERESIS_NS: i128 = 5_000_000; // 5 ms
+
+/// Computes a unified latency-aware score (in nanoseconds, lower is better) comparing Direct IP
+/// paths (LAN / overlay VPN / P2P) and Relay on the same scale.
+///
+/// Unlike `iroh`'s default `BiasedRttPathSelector` (which puts Relay in an unconditional `Backup`
+/// tier so turning on Tailscale/ZeroTier/WireGuard immediately hijacks a 25 ms Relay onto a
+/// 150 ms+ DERP/VPN tunnel):
+/// - Overlay VPNs (`VPN-Direct`: Tailscale/Headscale/EasyTier/Hamachi/Radmin) and elevated-RTT
+///   RFC1918 subnets (`>= 15 ms`, e.g. ZeroTier/WireGuard/OpenVPN over WAN) receive `0 ms` bias,
+///   so combined with 5 ms hysteresis they ONLY displace an active Relay when measured RTT is at
+///   least 5 ms lower than Relay.
+/// - True physical low-RTT LAN (`< 15 ms`) receives `-8 ms` preference.
+/// - Native global IPv6 P2P (`-6 ms`) and native public IPv4 P2P (`-5 ms`) beat equal-RTT TCP
+///   Relays while still yielding cleanly to a significantly lower-latency Relay on poor cross-ISP
+///   peering.
+pub(crate) fn quic_path_score_ns(
+    is_direct: bool,
+    remote_ip: Option<&SocketAddr>,
+    rtt: Duration,
+) -> i128 {
+    let base_ns = rtt.as_nanos() as i128;
+    if !is_direct {
+        return base_ns;
+    }
+    let Some(sock) = remote_ip else {
+        return base_ns;
+    };
+    let bias_ms: i128 = match direct_path_label(sock) {
+        "LAN" if rtt > Duration::ZERO && rtt < Duration::from_millis(15) => -8,
+        "LAN" if rtt.is_zero() && sock.ip().is_loopback() => -8,
+        "LAN" => {
+            if rtt.is_zero() {
+                50
+            } else {
+                0
+            }
+        }
+        "VPN-Direct" => {
+            if rtt.is_zero() {
+                50
+            } else {
+                0
+            }
+        }
+        "P2P-v6" => {
+            if rtt.is_zero() {
+                50
+            } else {
+                -6
+            }
+        }
+        _ => {
+            if rtt.is_zero() {
+                50
+            } else {
+                -5
+            }
+        }
+    };
+    base_ns.saturating_add(bias_ms * 1_000_000)
+}
+
+/// Pure path-choice evaluator mirroring [`AetherLatencyPathSelector::select`] for unit testing.
+/// Returns `Some(best_idx)` when switching (or initializing), or `None` to keep `current_idx`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn choose_quic_path_index(
+    candidates: &[(bool, Option<SocketAddr>, Duration)],
+    current_idx: Option<usize>,
+) -> Option<usize> {
+    let mut best: Option<(usize, i128)> = None;
+    let mut current_score: Option<i128> = None;
+
+    for (idx, &(is_direct, remote_ip, rtt)) in candidates.iter().enumerate() {
+        let score = quic_path_score_ns(is_direct, remote_ip.as_ref(), rtt);
+        if Some(idx) == current_idx && current_score.is_none_or(|c| score < c) {
+            current_score = Some(score);
+        }
+        if best.as_ref().is_none_or(|&(_, b)| score < b) {
+            best = Some((idx, score));
+        }
+    }
+
+    let (best_idx, best_score) = best?;
+    let Some(cur_score) = current_score else {
+        return Some(best_idx);
+    };
+    if best_score + QUIC_PATH_SWITCH_HYSTERESIS_NS <= cur_score {
+        Some(best_idx)
+    } else {
+        None
+    }
+}
+
+/// Latency-aware `iroh` QUIC [`PathSelector`] preventing high-RTT overlay VPNs (Tailscale,
+/// ZeroTier, WireGuard, EasyTier, Hamachi, Radmin) or poor cross-ISP P2P routes from blindly
+/// displacing a lower-latency Relay path.
+#[derive(Debug, Default)]
+struct AetherLatencyPathSelector;
+
+impl PathSelector for AetherLatencyPathSelector {
+    fn select(&self, ctx: &PathSelectionContext<'_>) -> PathSelection {
+        let current = ctx.current();
+        let mut best: Option<(PathSelectionData<'_>, i128)> = None;
+        let mut current_score: Option<i128> = None;
+
+        for psd in ctx.paths() {
+            let network_path = psd.network_path();
+            let Some(stats) = psd.stats() else {
+                continue;
+            };
+            let (is_direct, remote_ip) = match network_path {
+                FourTuple::Ip { remote, .. } => (true, Some(*remote)),
+                FourTuple::Relay { .. } => (false, None),
+                _ => (false, None),
+            };
+            let score = quic_path_score_ns(is_direct, remote_ip.as_ref(), stats.rtt);
+
+            if Some(network_path) == current && current_score.is_none_or(|c| score < c) {
+                current_score = Some(score);
+            }
+            if best.as_ref().is_none_or(|(_, b)| score < *b) {
+                best = Some((psd, score));
+            }
+        }
+
+        let mut selection = PathSelection::none();
+        let Some((best_psd, best_score)) = best else {
+            return selection;
+        };
+        let Some(cur_score) = current_score else {
+            selection.set(&best_psd);
+            return selection;
+        };
+        if best_score + QUIC_PATH_SWITCH_HYSTERESIS_NS <= cur_score {
+            selection.set(&best_psd);
+        }
+        selection
+    }
+}
+
+/// Returns `true` only when `stats` is a genuinely low-latency direct IP path:
+/// - `"LAN"`: measured RTT `< 35 ms` (keeps real local LAN fast while filtering high-RTT RFC1918
+///   ZeroTier/WireGuard tunnels);
+/// - `"VPN-Direct"` (Tailscale / Headscale / EasyTier / Hamachi / Radmin): MUST have measured RTT
+///   `> 0` and `< 45 ms` (never blindly treats a slow DERP/mesh VPN tunnel as fast!);
+/// - `"P2P"` / `"P2P-v6"`: measured RTT `> 0` and `< 95 ms`.
 pub fn is_fast_direct_path(stats: Option<&ActivePathStats>) -> bool {
     stats.is_some_and(|s| {
-        s.is_direct
-            && (matches!(s.mode_label, "LAN" | "VPN-Direct")
-                || (s.rtt > Duration::ZERO && s.rtt < Duration::from_millis(95)))
+        if !s.is_direct {
+            return false;
+        }
+        match s.mode_label {
+            "LAN" => s.rtt < Duration::from_millis(35),
+            "VPN-Direct" => s.rtt > Duration::ZERO && s.rtt < Duration::from_millis(45),
+            _ => s.rtt > Duration::ZERO && s.rtt < Duration::from_millis(95),
+        }
     })
+}
+
+/// Returns the lowest measured RTT among any open Relay paths on `conn`, used to compare direct
+/// IP / VPN paths against the live Relay baseline even when QUIC temporarily selected an IP path.
+pub fn best_relay_path_rtt(conn: &Connection) -> Option<Duration> {
+    let paths = conn.paths();
+    paths
+        .iter()
+        .filter(|p| !p.is_ip() && p.rtt() > Duration::ZERO)
+        .map(|p| p.rtt())
+        .min()
+}
+
+/// Evaluates whether an active QUIC direct IP path (`stats`) genuinely outperforms an available
+/// Relay (`relay_rtt`, from live XDP UDP relay or QUIC backup relay) and is clean enough to park
+/// or skip the Tier-4 XDP UDP fast-path relay.
+pub fn should_prefer_quic_direct(
+    stats: Option<&ActivePathStats>,
+    relay_rtt: Option<Duration>,
+    loss_permille: u32,
+) -> bool {
+    let Some(s) = stats else {
+        return false;
+    };
+    if !is_fast_direct_path(Some(s)) {
+        return false;
+    }
+    let is_true_lan = s.mode_label == "LAN" && s.rtt < Duration::from_millis(15);
+    if !is_true_lan && loss_permille >= 50 {
+        return false;
+    }
+    if let Some(r_rtt) = relay_rtt.filter(|r| !r.is_zero()) {
+        let is_overlay_or_wan_priv =
+            s.mode_label == "VPN-Direct" || (s.mode_label == "LAN" && s.rtt >= Duration::from_millis(15));
+        if is_overlay_or_wan_priv {
+            // Overlay VPN / high-RTT virtual RFC1918 mesh must be genuinely faster than Relay
+            // (>= 3 ms margin) to displace it.
+            return s.rtt + Duration::from_millis(3) <= r_rtt;
+        }
+        // Native LAN / P2P / P2P-v6: tolerate up to +2 ms jitter on tie (zero relay cost),
+        // but never let a slower cross-ISP P2P route displace a faster Relay.
+        return s.rtt <= r_rtt + Duration::from_millis(2);
+    }
+    true
 }
 
 /// Extracts the active relay HTTP(S) base URL when `conn` is currently using a relay path.
@@ -1584,7 +1786,8 @@ impl AetherNode {
             .secret_key(secret_key)
             .transport_config(transport_cfg)
             .alpns(vec![AETHER_ALPN.to_vec()])
-            .ca_tls_config(build_ca_tls_config(&pinned_qad_certs));
+            .ca_tls_config(build_ca_tls_config(&pinned_qad_certs))
+            .path_selector(Arc::new(AetherLatencyPathSelector));
 
         let mut initial_relays = Vec::new();
         let mut initial_auto_relay = None;
@@ -2035,10 +2238,16 @@ impl AetherNode {
         local
     }
 
-    /// Dials direct local / virtual-LAN candidates in two fast tiers before touching a relay:
-    /// Tier 1 races same-subnet physical LAN candidates (600ms); Tier 2 races shared Tailscale /
-    /// ZeroTier / WireGuard overlay candidates (650ms). Returns `None` quickly if unreachable.
+    /// Dials direct local / virtual-LAN candidates before touching a relay:
+    /// - Tier 1 races same-subnet physical LAN candidates (`260ms`). When a relay URL is available
+    ///   and the connected path shows elevated RTT (`>= 25 ms`, e.g. ZeroTier/WireGuard sharing an
+    ///   RFC1918 subnet over WAN), we close it and fall through to Happy Eyeballs so our latency
+    ///   `PathSelector` can compare it head-to-head against the relay.
+    /// - Tier 2 (overlay VPNs such as Tailscale / ZeroTier / WireGuard / EasyTier / Radmin) ONLY
+    ///   bypasses the relay when NO relay URL exists (pure offline VPN); when a relay is present,
+    ///   Happy Eyeballs dials both overlay VPN and Relay concurrently and selects the lower RTT!
     async fn try_same_lan_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+        let has_relay = target.relay_urls().next().is_some();
         let local = self.local_ip_addrs().await;
         let lan: Vec<SocketAddr> = target
             .ip_addrs()
@@ -2056,7 +2265,27 @@ impl AetherNode {
             )
             .await
             {
-                Ok(Ok(conn)) => return Some(conn),
+                Ok(Ok(conn)) => {
+                    if has_relay {
+                        if let Some(st) = active_path_stats(&conn) {
+                            if st.rtt >= Duration::from_millis(25) {
+                                tracing::info!(
+                                    "same-subnet direct dial {} {} has elevated RTT ({:.1}ms, likely overlay VPN); falling through to Happy Eyeballs to compare with relay",
+                                    st.mode_label,
+                                    st.peer_addr,
+                                    st.rtt.as_secs_f64() * 1000.0
+                                );
+                                conn.close(0u32.into(), b"high_rtt_compare_relay");
+                            } else {
+                                return Some(conn);
+                            }
+                        } else {
+                            return Some(conn);
+                        }
+                    } else {
+                        return Some(conn);
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::info!("same-LAN direct dial to {lan:?} failed ({err:#})");
                 }
@@ -2066,8 +2295,14 @@ impl AetherNode {
             }
         }
 
-        // Also include cross-subnet private RFC1918 LAN candidates (e.g. wired `192.168.1.x` <->
-        // Wi-Fi sub-router `192.168.78.x`) alongside overlay VPNs before falling back to Relay!
+        // When a relay rendezvous URL is available, NEVER bypass it with an overlay-VPN-only
+        // connection: Happy Eyeballs dials both overlay VPN IPs and the Relay together so
+        // `AetherLatencyPathSelector` compares measured RTTs and picks whichever is faster.
+        if has_relay {
+            return None;
+        }
+
+        // Offline / relayless fallback: also try cross-subnet private RFC1918 & overlay VPN meshes.
         let local_has_private_v4 = local
             .iter()
             .any(|l| matches!(l.ip(), IpAddr::V4(v4) if is_private_v4(&v4)));
@@ -2095,18 +2330,18 @@ impl AetherNode {
         .await
         {
             Ok(Ok(conn)) => {
-                tracing::info!("virtual-LAN/VPN direct dial to {overlay:?} succeeded");
+                tracing::info!("offline virtual-LAN/VPN direct dial to {overlay:?} succeeded");
                 Some(conn)
             }
             Ok(Err(err)) => {
                 tracing::info!(
-                    "virtual-LAN/VPN direct dial to {overlay:?} failed ({err:#}); using relay/P2P"
+                    "offline virtual-LAN/VPN direct dial to {overlay:?} failed ({err:#}); using P2P"
                 );
                 None
             }
             Err(_) => {
                 tracing::info!(
-                    "virtual-LAN/VPN direct dial to {overlay:?} timed out; using relay/P2P"
+                    "offline virtual-LAN/VPN direct dial to {overlay:?} timed out; using P2P"
                 );
                 None
             }
@@ -2115,7 +2350,10 @@ impl AetherNode {
 
     /// Tier 2 Happy Eyeballs fast-track: dials global unicast IPv6 (`2000::/3`) candidates
     /// directly with a 300 ms head-start window, bypassing carrier NAT444 without touching relays.
+    /// If a relay URL is available and the IPv6 path exhibits elevated RTT (`>= 35 ms`), falls
+    /// through to Happy Eyeballs so IPv6 is compared head-to-head against the relay.
     async fn try_global_ipv6_direct(&self, target: &EndpointAddr) -> Option<Connection> {
+        let has_relay = target.relay_urls().next().is_some();
         let local_has_v6 = self.local_ip_addrs().await.iter().any(is_global_v6);
         if !local_has_v6 {
             return None;
@@ -2139,6 +2377,19 @@ impl AetherNode {
         .await
         {
             Ok(Ok(conn)) => {
+                if has_relay {
+                    if let Some(st) = active_path_stats(&conn) {
+                        if st.rtt >= Duration::from_millis(35) {
+                            tracing::info!(
+                                "Tier-2 global IPv6 direct dial {} has elevated RTT ({:.1}ms); falling through to Happy Eyeballs to compare with relay",
+                                st.peer_addr,
+                                st.rtt.as_secs_f64() * 1000.0
+                            );
+                            conn.close(0u32.into(), b"high_rtt_compare_relay");
+                            return None;
+                        }
+                    }
+                }
                 tracing::info!("Tier-2 global IPv6 direct dial to {v6_targets:?} succeeded");
                 Some(conn)
             }
@@ -6760,6 +7011,8 @@ mod tests {
     fn test_direct_path_label_classifies_lan_p2p_and_ipv6() {
         assert_eq!(direct_path_label(&"192.168.1.5:1".parse().unwrap()), "LAN");
         assert_eq!(direct_path_label(&"100.80.1.2:1".parse().unwrap()), "VPN-Direct");
+        assert_eq!(direct_path_label(&"25.10.20.30:1".parse().unwrap()), "VPN-Direct");
+        assert_eq!(direct_path_label(&"26.10.20.30:1".parse().unwrap()), "VPN-Direct");
         assert_eq!(
             direct_path_label(&"[fd7a:115c:a1e0:ab12::1]:1".parse().unwrap()),
             "VPN-Direct"
@@ -8108,10 +8361,198 @@ mod realtime_cc_tests {
             mode_label: "Relay",
             peer_addr: "http://47.107.85.52:3340/".into(),
         };
+        let slow_vpn = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(150),
+            mode_label: "VPN-Direct",
+            peer_addr: "100.80.1.9:51820".into(),
+        };
+        let medium_vpn = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(32),
+            mode_label: "VPN-Direct",
+            peer_addr: "100.80.1.9:51820".into(),
+        };
+        let fast_vpn = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(16),
+            mode_label: "VPN-Direct",
+            peer_addr: "100.80.1.9:51820".into(),
+        };
+        let slow_zerotier_rfc1918 = ActivePathStats {
+            is_direct: true,
+            rtt: Duration::from_millis(75),
+            mode_label: "LAN",
+            peer_addr: "10.147.0.8:51820".into(),
+        };
         assert!(is_fast_direct_path(Some(&lan)));
         assert!(is_fast_direct_path(Some(&good_p2p)));
         assert!(!is_fast_direct_path(Some(&bloated_p2p)));
         assert!(!is_fast_direct_path(Some(&relay)));
+        assert!(!is_fast_direct_path(Some(&slow_vpn)));
+        assert!(is_fast_direct_path(Some(&medium_vpn)));
+        assert!(is_fast_direct_path(Some(&fast_vpn)));
+        assert!(!is_fast_direct_path(Some(&slow_zerotier_rfc1918)));
+
+        // Relay-vs-Direct arbitration: 32 ms Tailscale MUST NOT displace a 22 ms XDP Relay!
+        assert!(!should_prefer_quic_direct(
+            Some(&medium_vpn),
+            Some(Duration::from_millis(22)),
+            0
+        ));
+        assert!(!should_prefer_quic_direct(
+            Some(&slow_vpn),
+            Some(Duration::from_millis(22)),
+            0
+        ));
+        // 16 ms Tailscale genuinely beats a 45 ms Relay (16 + 3 <= 45)
+        assert!(should_prefer_quic_direct(
+            Some(&fast_vpn),
+            Some(Duration::from_millis(45)),
+            0
+        ));
+        // 38 ms P2P does NOT displace a 22 ms Relay, but beats a 45 ms Relay
+        assert!(!should_prefer_quic_direct(
+            Some(&good_p2p),
+            Some(Duration::from_millis(22)),
+            0
+        ));
+        assert!(should_prefer_quic_direct(
+            Some(&good_p2p),
+            Some(Duration::from_millis(45)),
+            0
+        ));
+        // Real 2 ms LAN always beats a 22 ms Relay
+        assert!(should_prefer_quic_direct(
+            Some(&lan),
+            Some(Duration::from_millis(22)),
+            0
+        ));
+    }
+
+    #[test]
+    fn latency_path_selector_prefers_lower_rtt_between_relay_and_virtual_vpn() {
+        let ts_ip: SocketAddr = "100.80.1.9:51820".parse().unwrap();
+        let radmin_ip: SocketAddr = "26.1.2.3:51820".parse().unwrap();
+        let zt_ip: SocketAddr = "10.147.0.5:51820".parse().unwrap();
+        let lan_ip: SocketAddr = "192.168.1.20:51820".parse().unwrap();
+        let p2p_ip: SocketAddr = "203.0.113.10:51820".parse().unwrap();
+
+        // 1. User enables Tailscale mid-session (160 ms DERP or 30 ms VPN) while on 25 ms Relay:
+        //    MUST keep Relay (None = no switch).
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(ts_ip), Duration::from_millis(160)),
+                ],
+                Some(0)
+            ),
+            None
+        );
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(ts_ip), Duration::from_millis(30)),
+                ],
+                Some(0)
+            ),
+            None
+        );
+        // Within 5 ms hysteresis (22 ms VPN vs 25 ms Relay): keep Relay, avoid flapping.
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(ts_ip), Duration::from_millis(22)),
+                ],
+                Some(0)
+            ),
+            None
+        );
+
+        // 2. Tailscale achieves direct 18 ms WireGuard while Relay is 60 ms -> switch to VPN!
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(60)),
+                    (true, Some(ts_ip), Duration::from_millis(18)),
+                ],
+                Some(0)
+            ),
+            Some(1)
+        );
+
+        // 3. ZeroTier RFC1918 (85 ms) and Radmin VPN (120 ms) MUST NOT displace 25 ms Relay.
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(zt_ip), Duration::from_millis(85)),
+                    (true, Some(radmin_ip), Duration::from_millis(120)),
+                ],
+                Some(0)
+            ),
+            None
+        );
+
+        // 4. Real 1 ms physical LAN and 24 ms native P2P DO upgrade from 25 ms Relay.
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(lan_ip), Duration::from_millis(1)),
+                ],
+                Some(0)
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(p2p_ip), Duration::from_millis(24)),
+                ],
+                Some(0)
+            ),
+            Some(1)
+        );
+        // High-RTT cross-ISP P2P (60 ms) MUST NOT displace 25 ms Relay.
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(p2p_ip), Duration::from_millis(60)),
+                ],
+                Some(0)
+            ),
+            None
+        );
+
+        // 5. Active Tailscale degrades from 18 ms to 45 ms while Relay is 25 ms -> switch back!
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (false, None, Duration::from_millis(25)),
+                    (true, Some(ts_ip), Duration::from_millis(45)),
+                ],
+                Some(1)
+            ),
+            Some(0)
+        );
+
+        // 6. Initial selection (no current path) picks lower-RTT Relay over 150 ms Tailscale.
+        assert_eq!(
+            choose_quic_path_index(
+                &[
+                    (true, Some(ts_ip), Duration::from_millis(150)),
+                    (false, None, Duration::from_millis(25)),
+                ],
+                None
+            ),
+            Some(1)
+        );
     }
 
     #[tokio::test]

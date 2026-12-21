@@ -5252,22 +5252,39 @@ async fn run_viewer_streams(
         let mut last_video_rx_watch = Instant::now();
 
         let emit_hud = |fps: u32, rx_mbps_cached: &mut f64| {
-            let loss_pct = (loss_fb.load(Ordering::Relaxed) as f32) / 10.0;
+            let loss_pm = loss_fb.load(Ordering::Relaxed);
+            let loss_pct = (loss_pm as f32) / 10.0;
             let path = aether_net::active_path_stats(&conn_hud);
-            let fp_route = udp_fp_hud
-                .read()
-                .as_ref()
-                .and_then(|fp| fp.active_route_snapshot());
+            let quic_relay_rtt = aether_net::best_relay_path_rtt(&conn_hud);
+            let (fp_route, xdp_relay_rtt) = {
+                let g = udp_fp_hud.read();
+                if let Some(fp) = g.as_ref() {
+                    if fp.relay_addr().is_none() {
+                        let ext_us = quic_relay_rtt
+                            .map(|d| d.as_micros().min(u128::from(u32::MAX)) as u32)
+                            .unwrap_or(0);
+                        fp.set_external_relay_rtt_us(ext_us);
+                    }
+                    let r = fp.active_route_snapshot();
+                    let rtt = {
+                        let us = fp.relay_rtt_us();
+                        (us > 0).then(|| Duration::from_micros(u64::from(us)))
+                    };
+                    (r, rtt)
+                } else {
+                    (None, None)
+                }
+            };
+            let effective_relay_rtt = xdp_relay_rtt.or(quic_relay_rtt);
+            let quic_direct_preferred =
+                aether_net::should_prefer_quic_direct(path.as_ref(), effective_relay_rtt, loss_pm);
             let fp_is_direct = matches!(fp_route, Some(UdpFastPathRoute::DirectP2p { .. }));
-            if aether_net::is_fast_direct_path(path.as_ref())
-                && !fp_is_direct
-                && udp_fp_hud.read().is_some()
-            {
+            if quic_direct_preferred && !fp_is_direct && udp_fp_hud.read().is_some() {
                 if let Some(old_fp) = udp_fp_hud.write().take() {
                     old_fp.mark_closed();
                 }
             }
-            let xdp_fp_ready = !aether_net::is_fast_direct_path(path.as_ref())
+            let xdp_fp_ready = !quic_direct_preferred
                 && matches!(fp_route, Some(UdpFastPathRoute::Relay { .. }));
             let ping_rtt_us = rtt_fb.load(Ordering::Relaxed);
             let quic_rtt_us = match path.as_ref() {
@@ -5285,7 +5302,11 @@ async fn run_viewer_streams(
             };
             let rtt_us = match &fp_route {
                 Some(UdpFastPathRoute::DirectP2p { rtt_us, .. }) if *rtt_us > 0 => *rtt_us,
-                Some(UdpFastPathRoute::Relay { rtt_us, .. }) if *rtt_us > 0 && !aether_net::is_fast_direct_path(path.as_ref()) => *rtt_us,
+                Some(UdpFastPathRoute::Relay { rtt_us, .. })
+                    if *rtt_us > 0 && !quic_direct_preferred =>
+                {
+                    *rtt_us
+                }
                 _ => quic_rtt_us,
             };
             let rtt_ms = f64::from(rtt_us) / 1000.0;

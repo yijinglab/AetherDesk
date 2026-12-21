@@ -76,6 +76,10 @@ const INTERNAL_RELAY_PONG: u8 = 0xFA;
 
 const DIRECT_ROUTE_SILENCE_MS: u64 = 1_600;
 const RELAY_ROUTE_SILENCE_MS: u64 = 4_000;
+const INITIAL_RELAY_RTT_GRACE_MS: u64 = 1_500;
+const STANDBY_PROBE_INTERVAL_MS: u64 = 2_000;
+const STANDBY_DIRECT_TTL_MS: u64 = 60_000;
+const DIRECT_SLOWER_DEMOTE_STREAK: u32 = 3;
 /// Stage-1 fast Carrier PBA Birthday pool (low conntrack footprint; catches 512-port PBA in <200ms).
 const BIRTHDAY_STAGE1_AUX_SOCKETS: usize = 48;
 /// Stage-2 expanded Birthday pool (+144 -> 192 total live pinholes; lifts full 64k random NAT4
@@ -785,6 +789,97 @@ struct DirectRoute {
     mode_label: &'static str,
     rtt_us: AtomicU32,
     last_rx_ms: AtomicU64,
+    slower_than_relay_streak: AtomicU32,
+}
+
+struct StandbyDirect {
+    peer_addr: SocketAddr,
+    socket: Arc<UdpSocket>,
+    last_ack_ms: u64,
+    last_probe_ms: u64,
+    last_rtt_us: u32,
+}
+
+/// Evaluates whether a newly probed direct UDP candidate (`mode_label`, `direct_rtt_us`) should
+/// be promoted over an available Relay (`relay_rtt_us`, either XDP UDP relay or external QUIC
+/// relay RTT hint).
+///
+/// Key invariants:
+/// - Overlay VPNs (`VPN-Direct`: Tailscale / Headscale / EasyTier / Hamachi / Radmin) and
+///   elevated-RTT RFC1918 paths (`>= 15 ms`, e.g. ZeroTier / WireGuard over WAN) MUST be strictly
+///   faster than Relay (`direct_rtt_us + 3 ms <= relay_rtt_us`) — NEVER blindly switch from a
+///   lower-latency Relay onto a higher-latency virtual VPN!
+/// - Native low-RTT LAN (`< 15 ms`) and native public P2P (`P2P` / `P2P-v6`) tolerate up to +2 ms
+///   jitter against XDP Relay (avoiding relay bandwidth cost on ties) while still yielding cleanly
+///   to a meaningfully faster Relay.
+/// - When no live Relay is available (`!has_live_relay && relay_rtt_us == 0`), any reachable
+///   direct route `< 250 ms` is accepted so connectivity is preserved.
+pub(crate) fn should_promote_direct_over_relay(
+    mode_label: &'static str,
+    direct_rtt_us: u32,
+    relay_rtt_us: u32,
+    has_live_relay: bool,
+    awaiting_initial_relay_rtt: bool,
+) -> bool {
+    let is_overlay_or_wan_priv =
+        mode_label == "VPN-Direct" || (mode_label == "LAN" && direct_rtt_us >= 15_000);
+
+    if !has_live_relay {
+        if relay_rtt_us > 0 {
+            if is_overlay_or_wan_priv {
+                return direct_rtt_us < 120_000
+                    && direct_rtt_us.saturating_add(3_000) <= relay_rtt_us;
+            }
+            // Native LAN / P2P vs QUIC-over-TCP Relay: allow slight +5 ms margin against TCP relay,
+            // while still blocking genuinely high-latency cross-ISP P2P from beating a fast relay.
+            return direct_rtt_us < 120_000
+                && direct_rtt_us <= relay_rtt_us.saturating_add(5_000);
+        }
+        return direct_rtt_us < 250_000;
+    }
+
+    if relay_rtt_us == 0 {
+        if awaiting_initial_relay_rtt {
+            // Wait briefly for the first Relay Pong before promoting overlay VPN or >=15 ms paths;
+            // true sub-15 ms physical LAN can promote immediately.
+            return mode_label == "LAN" && direct_rtt_us < 15_000;
+        }
+        return match mode_label {
+            "LAN" => direct_rtt_us < 35_000,
+            "VPN-Direct" => direct_rtt_us < 40_000,
+            _ => direct_rtt_us < 95_000,
+        };
+    }
+
+    if is_overlay_or_wan_priv {
+        direct_rtt_us < 120_000 && direct_rtt_us.saturating_add(3_000) <= relay_rtt_us
+    } else {
+        direct_rtt_us < 95_000 && direct_rtt_us <= relay_rtt_us.saturating_add(2_000)
+    }
+}
+
+/// Evaluates whether an already-active Direct/VPN UDP route should stay active over an available
+/// Relay (with asymmetric hysteresis above [`should_promote_direct_over_relay`] to prevent flapping).
+/// Returning `false` for consecutive probes triggers hitless 0-ms demotion back to Relay.
+pub(crate) fn should_keep_direct_over_relay(
+    mode_label: &'static str,
+    direct_rtt_us: u32,
+    relay_rtt_us: u32,
+    has_live_relay: bool,
+) -> bool {
+    if (!has_live_relay && relay_rtt_us == 0) || relay_rtt_us == 0 {
+        return true;
+    }
+    if direct_rtt_us >= 150_000 && relay_rtt_us < 120_000 {
+        return false;
+    }
+    let is_overlay_or_wan_priv =
+        mode_label == "VPN-Direct" || (mode_label == "LAN" && direct_rtt_us >= 15_000);
+    if is_overlay_or_wan_priv {
+        direct_rtt_us < relay_rtt_us.saturating_add(6_000)
+    } else {
+        direct_rtt_us < relay_rtt_us.saturating_add(10_000)
+    }
 }
 
 type AuxInbound = (Vec<u8>, SocketAddr, Arc<UdpSocket>);
@@ -813,11 +908,14 @@ pub struct UdpFastPath {
     relay_ever_ready: AtomicBool,
     epoch: Instant,
     last_relay_rx_ms: AtomicU64,
+    relay_ready_since_ms: AtomicU64,
     relay_parked_until_ms: AtomicU64,
     closed: AtomicBool,
     relay_rtt_us: AtomicU32,
+    external_relay_rtt_us: AtomicU32,
     relay_ping_tick: AtomicU64,
     active_direct: RwLock<Option<Arc<DirectRoute>>>,
+    standby_direct: Mutex<Option<StandbyDirect>>,
     repunch_needed: AtomicBool,
     /// Pending outbound STUN `(tx_id -> expected server addr)` used to reject spoofed STUN packets.
     pending_stun_tx: Mutex<HashMap<[u8; 12], SocketAddr>>,
@@ -930,11 +1028,14 @@ impl UdpFastPath {
             relay_ever_ready: AtomicBool::new(false),
             epoch: Instant::now(),
             last_relay_rx_ms: AtomicU64::new(0),
+            relay_ready_since_ms: AtomicU64::new(0),
             relay_parked_until_ms: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             relay_rtt_us: AtomicU32::new(0),
+            external_relay_rtt_us: AtomicU32::new(0),
             relay_ping_tick: AtomicU64::new(0),
             active_direct: RwLock::new(None),
+            standby_direct: Mutex::new(None),
             repunch_needed: AtomicBool::new(false),
             pending_stun_tx: Mutex::new(HashMap::with_capacity(16)),
             stun_obs: Mutex::new(Vec::with_capacity(8)),
@@ -969,6 +1070,25 @@ impl UdpFastPath {
 
     pub fn relay_addr(&self) -> Option<SocketAddr> {
         self.relay_addr
+    }
+
+    /// Returns the smoothed live XDP UDP relay RTT in microseconds (`0` when relay is not ready
+    /// or not yet measured).
+    #[inline]
+    pub fn relay_rtt_us(&self) -> u32 {
+        if self.is_relay_ready() {
+            self.relay_rtt_us.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// Supplies the live QUIC Relay RTT hint (in microseconds) when `UdpFastPath` runs in
+    /// direct-punch-only mode (`relay_addr.is_none()`), ensuring a slow Tailscale/ZeroTier/VPN
+    /// direct candidate still cannot displace a lower-latency QUIC Relay.
+    #[inline]
+    pub fn set_external_relay_rtt_us(&self, rtt_us: u32) {
+        self.external_relay_rtt_us.store(rtt_us, Ordering::Relaxed);
     }
 
     pub fn v4_local_port(&self) -> u16 {
@@ -1244,13 +1364,40 @@ impl UdpFastPath {
 
         let relay_sent = if self.relay_addr.is_some() {
             let tick = self.relay_ping_tick.fetch_add(1, Ordering::Relaxed);
-            if tick % 3 == 1 && self.is_relay_ready() {
+            if self.is_relay_ready()
+                && (tick % 3 == 1 || self.relay_rtt_us.load(Ordering::Relaxed) == 0)
+            {
                 self.send_relay_ping();
             }
             self.send_relay_punch()
         } else {
             false
         };
+
+        // Gently re-probe a rejected/demoted standby direct/VPN candidate every 2s so if its
+        // latency later drops below Relay (e.g. Tailscale upgrading from DERP to WireGuard Direct)
+        // we seamlessly promote without user intervention. Expire silent standbys after 60s.
+        if !direct_alive {
+            let probe_target = {
+                let mut sb_guard = self.standby_direct.lock();
+                if let Some(sb) = sb_guard.as_mut() {
+                    if now_ms.saturating_sub(sb.last_ack_ms) >= STANDBY_DIRECT_TTL_MS {
+                        *sb_guard = None;
+                        None
+                    } else if now_ms.saturating_sub(sb.last_probe_ms) >= STANDBY_PROBE_INTERVAL_MS {
+                        sb.last_probe_ms = now_ms;
+                        Some((sb.peer_addr, Arc::clone(&sb.socket)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((addr, sock)) = probe_target {
+                let _ = self.send_direct_probe_req(&sock, addr, OsRng.next_u64());
+            }
+        }
 
         direct_alive || relay_sent || self.relay_addr.is_none()
     }
@@ -1283,12 +1430,59 @@ impl UdpFastPath {
     }
 
     fn route_cost_us(mode_label: &'static str, rtt_us: u32) -> i64 {
-        let bonus: i64 = match mode_label {
-            "LAN" | "VPN-Direct" => -3_000,
+        let bias: i64 = match mode_label {
+            "LAN" if rtt_us < 15_000 => -3_000,
             "P2P-v6" => -1_000,
+            // Slight tiebreaker penalty for overlay VPN encapsulation so native LAN/P2P wins ties.
+            "VPN-Direct" => 3_000,
             _ => 0,
         };
-        i64::from(rtt_us) + bonus
+        i64::from(rtt_us) + bias
+    }
+
+    fn is_primary_socket(&self, via_sock: &Arc<UdpSocket>) -> bool {
+        Arc::ptr_eq(via_sock, &self.v4_socket)
+            || self
+                .v6_socket
+                .as_ref()
+                .is_some_and(|s6| Arc::ptr_eq(via_sock, s6))
+    }
+
+    fn record_standby_direct(
+        &self,
+        peer_addr: SocketAddr,
+        via_sock: &Arc<UdpSocket>,
+        rtt_us: u32,
+        now_ms: u64,
+    ) {
+        // Only retain long-lived primary sockets as standby candidates (unpromoted Birthday aux
+        // sockets expire after `BIRTHDAY_AUX_TTL`).
+        if !self.is_primary_socket(via_sock) {
+            return;
+        }
+        let mut guard = self.standby_direct.lock();
+        let replace = match guard.as_ref() {
+            None => true,
+            Some(cur) => {
+                cur.peer_addr == peer_addr
+                    || now_ms.saturating_sub(cur.last_ack_ms) >= 10_000
+                    || rtt_us < cur.last_rtt_us
+            }
+        };
+        if replace {
+            let last_probe_ms = guard
+                .as_ref()
+                .filter(|c| c.peer_addr == peer_addr)
+                .map(|c| c.last_probe_ms)
+                .unwrap_or(now_ms);
+            *guard = Some(StandbyDirect {
+                peer_addr,
+                socket: Arc::clone(via_sock),
+                last_ack_ms: now_ms,
+                last_probe_ms,
+                last_rtt_us: rtt_us,
+            });
+        }
     }
 
     fn maybe_promote_direct(
@@ -1299,23 +1493,90 @@ impl UdpFastPath {
         now_ms: u64,
     ) {
         let mode_label = crate::direct_path_label(&peer_addr);
-        let relay_rtt = self.relay_rtt_us.load(Ordering::Relaxed);
-        let healthy = match mode_label {
-            "LAN" | "VPN-Direct" => rtt_us < 40_000,
-            _ if self.relay_addr.is_none() => rtt_us < 250_000,
-            _ => rtt_us < 95_000 && (relay_rtt == 0 || rtt_us <= relay_rtt.saturating_add(10_000)),
+        let has_live_relay = self.is_relay_ready();
+        let effective_relay_rtt = if has_live_relay {
+            self.relay_rtt_us.load(Ordering::Relaxed)
+        } else if self.relay_addr.is_none() {
+            self.external_relay_rtt_us.load(Ordering::Relaxed)
+        } else {
+            0
         };
-        if !healthy {
-            return;
-        }
+        let awaiting_initial_relay_rtt = has_live_relay
+            && effective_relay_rtt == 0
+            && now_ms.saturating_sub(self.relay_ready_since_ms.load(Ordering::Relaxed))
+                < INITIAL_RELAY_RTT_GRACE_MS;
 
+        // 1. If this probe ACK belongs to the currently active direct route, smooth its RTT and
+        //    dynamically demote back to Relay if Direct/VPN sustained worse latency than Relay!
         let mut guard = self.active_direct.write();
         if let Some(cur) = guard.as_ref() {
             if cur.peer_addr == peer_addr && Arc::ptr_eq(&cur.socket, via_sock) {
-                cur.rtt_us.store(rtt_us, Ordering::Relaxed);
+                let prev_rtt = cur.rtt_us.load(Ordering::Relaxed);
+                let smoothed_rtt = if prev_rtt == 0 {
+                    rtt_us
+                } else {
+                    ((u64::from(prev_rtt) * 3 + u64::from(rtt_us)) / 4) as u32
+                };
+                cur.rtt_us.store(smoothed_rtt, Ordering::Relaxed);
                 cur.last_rx_ms.store(now_ms, Ordering::Relaxed);
+
+                if should_keep_direct_over_relay(
+                    cur.mode_label,
+                    smoothed_rtt,
+                    effective_relay_rtt,
+                    has_live_relay,
+                ) {
+                    cur.slower_than_relay_streak.store(0, Ordering::Relaxed);
+                    return;
+                }
+                let streak = cur.slower_than_relay_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                if streak >= DIRECT_SLOWER_DEMOTE_STREAK {
+                    if let Some(demoted) = guard.take() {
+                        drop(guard);
+                        self.record_standby_direct(
+                            demoted.peer_addr,
+                            &demoted.socket,
+                            smoothed_rtt,
+                            now_ms,
+                        );
+                        tracing::info!(
+                            "Direct/VPN UDP path {} ({}) degraded ({:.1} ms RTT) above Relay ({:.1} ms RTT); demoting back to lower-latency Relay",
+                            demoted.peer_addr,
+                            demoted.mode_label,
+                            f64::from(smoothed_rtt) / 1000.0,
+                            f64::from(effective_relay_rtt) / 1000.0,
+                        );
+                    }
+                }
                 return;
             }
+        }
+
+        // 2. Evaluate candidate promotion against the live Relay baseline.
+        let healthy = should_promote_direct_over_relay(
+            mode_label,
+            rtt_us,
+            effective_relay_rtt,
+            has_live_relay,
+            awaiting_initial_relay_rtt,
+        );
+        if !healthy {
+            drop(guard);
+            if awaiting_initial_relay_rtt {
+                self.send_relay_ping();
+            }
+            self.record_standby_direct(peer_addr, via_sock, rtt_us, now_ms);
+            tracing::debug!(
+                "Keeping lower-latency Relay ({:.1} ms) over {} candidate {} ({:.1} ms)",
+                f64::from(effective_relay_rtt) / 1000.0,
+                mode_label,
+                peer_addr,
+                f64::from(rtt_us) / 1000.0,
+            );
+            return;
+        }
+
+        if let Some(cur) = guard.as_ref() {
             let cur_alive = now_ms.saturating_sub(cur.last_rx_ms.load(Ordering::Relaxed))
                 < DIRECT_ROUTE_SILENCE_MS;
             if cur_alive {
@@ -1333,9 +1594,11 @@ impl UdpFastPath {
             mode_label,
             rtt_us: AtomicU32::new(rtt_us),
             last_rx_ms: AtomicU64::new(now_ms),
+            slower_than_relay_streak: AtomicU32::new(0),
         });
         *guard = Some(promoted);
         drop(guard);
+        *self.standby_direct.lock() = None;
 
         self.ready.store(true, Ordering::Release);
         self.ever_ready.store(true, Ordering::Release);
@@ -1460,6 +1723,7 @@ impl UdpFastPath {
                 let _ = self.send_relay_punch();
             }
             if first_relay {
+                self.relay_ready_since_ms.store(now_ms, Ordering::Relaxed);
                 self.send_relay_ping();
             }
             if pt_len == 1 && pt[0] == INTERNAL_PUNCH_TAG {
@@ -1482,7 +1746,7 @@ impl UdpFastPath {
                 let rtt = now_us.saturating_sub(echo_ts).min(u64::from(u32::MAX)) as u32;
                 if rtt > 0 {
                     let prev = self.relay_rtt_us.load(Ordering::Relaxed);
-                    let smoothed = if prev > 0 && rtt > prev.saturating_mul(4) && rtt > 120_000 {
+                    let smoothed = if prev > 0 {
                         ((u64::from(prev) * 3 + u64::from(rtt)) / 4) as u32
                     } else {
                         rtt
@@ -2790,5 +3054,147 @@ mod tests {
 
         r_cone.abort();
         r_sym.abort();
+    }
+
+    #[test]
+    fn test_udp_fastpath_vpn_vs_relay_latency_policy() {
+        // Tailscale/VPN slower than Relay (or equal/within 3ms) MUST NOT promote over Relay.
+        assert!(!should_promote_direct_over_relay(
+            "VPN-Direct",
+            160_000,
+            25_000,
+            true,
+            false
+        ));
+        assert!(!should_promote_direct_over_relay(
+            "VPN-Direct",
+            32_000,
+            25_000,
+            true,
+            false
+        ));
+        assert!(!should_promote_direct_over_relay(
+            "VPN-Direct",
+            24_000,
+            25_000,
+            true,
+            false
+        ));
+        // Tailscale/VPN genuinely faster than Relay (18 ms + 3 ms <= 45 ms) DOES promote.
+        assert!(should_promote_direct_over_relay(
+            "VPN-Direct",
+            18_000,
+            45_000,
+            true,
+            false
+        ));
+
+        // Elevated-RTT RFC1918 (e.g. ZeroTier 10.147.x.x at 65 ms) MUST NOT beat 22 ms Relay.
+        assert!(!should_promote_direct_over_relay(
+            "LAN",
+            65_000,
+            22_000,
+            true,
+            false
+        ));
+        // True <15 ms physical LAN (1.5 ms) DOES promote immediately even during initial grace.
+        assert!(should_promote_direct_over_relay(
+            "LAN",
+            1_500,
+            0,
+            true,
+            true
+        ));
+        // Overlay VPN MUST wait for initial Relay Pong while in grace period (relay_rtt == 0).
+        assert!(!should_promote_direct_over_relay(
+            "VPN-Direct",
+            20_000,
+            0,
+            true,
+            true
+        ));
+        // Direct-only mode with external QUIC Relay RTT hint (30 ms): reject 150 ms VPN, accept 15 ms.
+        assert!(!should_promote_direct_over_relay(
+            "VPN-Direct",
+            150_000,
+            30_000,
+            false,
+            false
+        ));
+        assert!(should_promote_direct_over_relay(
+            "VPN-Direct",
+            15_000,
+            30_000,
+            false,
+            false
+        ));
+
+        // Keep/demote hysteresis: active VPN stays up at 29 ms vs 25 ms Relay, demotes at >= 31 ms.
+        assert!(should_keep_direct_over_relay(
+            "VPN-Direct",
+            29_000,
+            25_000,
+            true
+        ));
+        assert!(!should_keep_direct_over_relay(
+            "VPN-Direct",
+            31_000,
+            25_000,
+            true
+        ));
+        // Without a live relay or baseline RTT, never drop the active direct route.
+        assert!(should_keep_direct_over_relay("VPN-Direct", 180_000, 0, false));
+    }
+
+    #[tokio::test]
+    async fn test_udp_fastpath_rejects_slow_vpn_and_demotes_degraded_vpn_to_relay() {
+        let secret = [0x66u8; 16];
+        let e2ee = generate_e2ee_key();
+        let relay: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let ts_peer: SocketAddr = "100.80.1.9:51820".parse().unwrap();
+        let fp = UdpFastPath::bind(relay, 1001, 2002, secret, e2ee)
+            .await
+            .unwrap();
+
+        let now_ms = fp.epoch.elapsed().as_millis() as u64;
+        fp.relay_ever_ready.store(true, Ordering::Release);
+        fp.last_relay_rx_ms.store(now_ms, Ordering::Relaxed);
+        fp.relay_rtt_us.store(22_000, Ordering::Relaxed); // 22 ms live XDP Relay
+
+        // 1. High-RTT Tailscale probe (95 ms) MUST NOT hijack 22 ms Relay; saved as standby.
+        fp.maybe_promote_direct(ts_peer, &fp.v4_socket, 95_000, now_ms);
+        assert!(!fp.is_direct_active());
+        assert!(matches!(
+            fp.active_route_snapshot(),
+            Some(UdpFastPathRoute::Relay { rtt_us: 22_000, .. })
+        ));
+        assert!(fp.standby_direct.lock().is_some());
+
+        // 2. Tailscale upgrades to 12 ms WireGuard Direct (< 22 - 3 ms) -> promotes!
+        fp.maybe_promote_direct(ts_peer, &fp.v4_socket, 12_000, now_ms + 10);
+        assert!(fp.is_direct_active());
+        assert!(matches!(
+            fp.active_route_snapshot(),
+            Some(UdpFastPathRoute::DirectP2p {
+                mode_label: "VPN-Direct",
+                ..
+            })
+        ));
+        assert!(fp.standby_direct.lock().is_none());
+
+        // 3. Tailscale degrades to 120 ms DERP -> after sustained probes (EWMA + 3-streak),
+        //    automatically demotes back to 22 ms Relay and records standby for future recovery.
+        for step in 1..=6u64 {
+            fp.maybe_promote_direct(ts_peer, &fp.v4_socket, 120_000, now_ms + 100 * step);
+        }
+        assert!(
+            !fp.is_direct_active(),
+            "degraded 120 ms VPN-Direct must demote back to 22 ms Relay"
+        );
+        assert!(matches!(
+            fp.active_route_snapshot(),
+            Some(UdpFastPathRoute::Relay { rtt_us: 22_000, .. })
+        ));
+        assert!(fp.standby_direct.lock().is_some());
     }
 }
