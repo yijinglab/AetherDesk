@@ -86,6 +86,7 @@ vt100 = "0.15"
 unicode-width = "0.1"
 
 # Windows 10/11 Native Platform Bindings (DXGI / D3D11 / MediaFoundation / SendInput / DPAPI)
+windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Devices_Display",

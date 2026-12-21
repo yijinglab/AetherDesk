@@ -804,7 +804,8 @@ impl ClipboardHub {
             let Some(ref mut latest) = g.latest else {
                 return;
             };
-            if latest.source == OfferSource::RemoteHost { session_id: dst_sid } {
+            if matches!(latest.source, OfferSource::RemoteHost { session_id } if session_id == dst_sid)
+            {
                 return;
             }
             match &latest.content {
@@ -965,11 +966,12 @@ impl ClipboardHub {
             let Some(ref latest) = g.latest else {
                 return false;
             };
-            if latest.source == OfferSource::RemoteHost { session_id: target_sid }
+            if matches!(latest.source, OfferSource::RemoteHost { session_id } if session_id == target_sid)
                 || latest.materialized_on.contains(&target_sid)
             {
                 return false;
             }
+            let hub_gen = latest.hub_gen;
             match &latest.content {
                 GlobalOfferContent::Text(_) => return false,
                 GlobalOfferContent::Image {
@@ -978,6 +980,9 @@ impl ClipboardHub {
                     height,
                     ..
                 } => {
+                    let offer_id = *offer_id;
+                    let width = *width;
+                    let height = *height;
                     let src_conn = match latest.source {
                         OfferSource::LocalViewer => None,
                         OfferSource::RemoteHost { session_id } => {
@@ -993,10 +998,10 @@ impl ClipboardHub {
                         prev.store(true, Ordering::Release);
                     }
                     PastePlan::Image {
-                        hub_gen: latest.hub_gen,
-                        offer_id: *offer_id,
-                        width: *width,
-                        height: *height,
+                        hub_gen,
+                        offer_id,
+                        width,
+                        height,
                         src_conn,
                         dst_ep,
                         cancel,
@@ -1011,15 +1016,18 @@ impl ClipboardHub {
                     if (dst_ep.granted_caps & CAP_FILE_TRANSFER) == 0 {
                         return false;
                     }
+                    let offer_id = *offer_id;
+                    let total_bytes = *total_bytes;
                     // Batches larger than the 512 MiB / 128-item `CF_HDROP` staging cap rely on
                     // the Host's Windows OLE `CFSTR_FILECONTENTS` placeholder (already announced on
                     // focus!), so pass `Ctrl+V` straight through to Host Explorer for 8 GiB streaming!
                     if entries.len() > MAX_CLIPBOARD_FILE_BATCH_ITEMS
-                        || *total_bytes > MAX_CLIPBOARD_FILE_BATCH_BYTES
+                        || total_bytes > MAX_CLIPBOARD_FILE_BATCH_BYTES
                     {
                         if (dst_ep.granted_caps & CAP_CLIPBOARD_LAZY) != 0 {
                             return false;
                         }
+                        drop(g);
                         self.show_active_hud_note(
                             "文件超过 512MB/128项 剪贴板缓存上限，请拖入窗口或用[文件]传输".into(),
                         );
@@ -1040,9 +1048,9 @@ impl ClipboardHub {
                         prev.store(true, Ordering::Release);
                     }
                     PastePlan::Files {
-                        hub_gen: latest.hub_gen,
-                        offer_id: *offer_id,
-                        total_bytes: *total_bytes,
+                        hub_gen,
+                        offer_id,
+                        total_bytes,
                         src_conn,
                         dst_ep,
                         cancel,
