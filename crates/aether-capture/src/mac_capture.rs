@@ -131,7 +131,6 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    static kCGColorSpaceSRGB: CFTypeRef;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> CGDirectDisplayID;
@@ -422,6 +421,29 @@ pub struct MacDisplayInfo {
     pub bounds: CGRect,
 }
 
+/// Hardware-safe stream output ceiling matching `aether_codec::MAX_STREAM_DIMS` (H.264 L5.1 / HEVC
+/// hardware compatibility across Intel & Apple Silicon VideoToolbox and cross-platform decoders).
+const MAX_MAC_CAPTURE_DIMS: (u32, u32) = (4096, 2304);
+
+unsafe fn query_display_geometry(id: CGDirectDisplayID) -> (u32, u32, CGRect) {
+    let bounds = CGDisplayBounds(id);
+    let mode = CGDisplayCopyDisplayMode(id);
+    let (pw, ph) = if !mode.is_null() {
+        let w = CGDisplayModeGetPixelWidth(mode) as u32;
+        let h = CGDisplayModeGetPixelHeight(mode) as u32;
+        CGDisplayModeRelease(mode);
+        (w, h)
+    } else {
+        (
+            CGDisplayPixelsWide(id) as u32,
+            CGDisplayPixelsHigh(id) as u32,
+        )
+    };
+    let pixel_w = pw.max(bounds.size.width.round().max(640.0) as u32) & !1;
+    let pixel_h = ph.max(bounds.size.height.round().max(480.0) as u32) & !1;
+    (pixel_w, pixel_h, bounds)
+}
+
 pub fn list_displays() -> Vec<MacDisplayInfo> {
     unsafe {
         let mut ids = [0u32; 16];
@@ -434,21 +456,7 @@ pub fn list_displays() -> Vec<MacDisplayInfo> {
         }
         let mut out = Vec::with_capacity(count as usize);
         for (i, &id) in ids[..count as usize].iter().enumerate() {
-            let bounds = CGDisplayBounds(id);
-            let mode = CGDisplayCopyDisplayMode(id);
-            let (pw, ph) = if !mode.is_null() {
-                let w = CGDisplayModeGetPixelWidth(mode) as u32;
-                let h = CGDisplayModeGetPixelHeight(mode) as u32;
-                CGDisplayModeRelease(mode);
-                (w, h)
-            } else {
-                (
-                    CGDisplayPixelsWide(id) as u32,
-                    CGDisplayPixelsHigh(id) as u32,
-                )
-            };
-            let pixel_w = pw.max(bounds.size.width.round().max(640.0) as u32) & !1;
-            let pixel_h = ph.max(bounds.size.height.round().max(480.0) as u32) & !1;
+            let (pixel_w, pixel_h, bounds) = query_display_geometry(id);
             out.push(MacDisplayInfo {
                 id,
                 index: i as u32,
@@ -1200,24 +1208,59 @@ fn compute_scaled_capture_dims(
 ) -> (u32, u32) {
     let nw = native_w.max(320) & !1;
     let nh = native_h.max(200) & !1;
-    if max_w == 0 || max_h == 0 || (nw <= max_w && nh <= max_h) {
+    let lim_w = if max_w == 0 {
+        MAX_MAC_CAPTURE_DIMS.0
+    } else {
+        max_w.min(MAX_MAC_CAPTURE_DIMS.0)
+    };
+    let lim_h = if max_h == 0 {
+        MAX_MAC_CAPTURE_DIMS.1
+    } else {
+        max_h.min(MAX_MAC_CAPTURE_DIMS.1)
+    };
+    if nw <= lim_w && nh <= lim_h {
         return (nw, nh);
     }
-    let scale = (f64::from(max_w) / f64::from(nw)).min(f64::from(max_h) / f64::from(nh));
-    let mut w = ((f64::from(nw) * scale).floor() as u32).clamp(320, max_w);
-    let mut h = ((f64::from(nh) * scale).floor() as u32).clamp(200, max_h);
-    // Align downscaled dimensions to 32px HEVC CTUs when possible (matching `aether_codec::fit_within`).
-    if w >= 64 {
-        w &= !31;
+    let scale = (f64::from(lim_w) / f64::from(nw)).min(f64::from(lim_h) / f64::from(nh));
+    let raw_w = ((f64::from(nw) * scale + 1e-6).floor() as u32).clamp(320, lim_w);
+    let raw_h = ((f64::from(nh) * scale + 1e-6).floor() as u32).clamp(200, lim_h);
+    // Preserve exact standard & Retina aspect dimensions (e.g. 1920x1200, 2560x1600, 2880x1800,
+    // 3024x1964, 3456x2234, 4096x2304) without cutting 1200 -> 1184; align arbitrary downscaled
+    // widths/heights cleanly to 16px macroblocks (matching VideoToolbox H.264/HEVC cleanly).
+    let w = if matches!(
+        raw_w,
+        1280 | 1440 | 1680 | 1728 | 1920 | 2560 | 2880 | 3024 | 3360 | 3456 | 3840 | 4096
+    ) {
+        raw_w
+    } else if raw_w >= 64 {
+        raw_w & !15
     } else {
-        w &= !1;
-    }
-    if h >= 64 {
-        h &= !31;
+        raw_w & !1
+    };
+    let h = if matches!(
+        raw_h,
+        720 | 800
+            | 900
+            | 1050
+            | 1080
+            | 1116
+            | 1200
+            | 1440
+            | 1600
+            | 1800
+            | 1964
+            | 2100
+            | 2160
+            | 2234
+            | 2304
+    ) {
+        raw_h
+    } else if raw_h >= 64 {
+        raw_h & !15
     } else {
-        h &= !1;
-    }
-    (w.max(320), h.max(200))
+        raw_h & !1
+    };
+    (w.max(320) & !1, h.max(200) & !1)
 }
 
 unsafe fn build_sc_stream_configuration(
@@ -1234,6 +1277,21 @@ unsafe fn build_sc_stream_configuration(
     }
     let _: () = msg_send![cfg, setWidth: cap_w as usize];
     let _: () = msg_send![cfg, setHeight: cap_h as usize];
+    // Explicitly request crisp Retina full-pixel sampling (SCCaptureResolutionBest = 1 on macOS 14+)
+    // and clean aspect-preserving GPU scaling so WindowServer never falls back to blurry 1x points.
+    let has_scales: BOOL = msg_send![cfg, respondsToSelector: sel!(setScalesToFit:)];
+    if has_scales == YES {
+        let _: () = msg_send![cfg, setScalesToFit: YES];
+    }
+    let has_aspect: BOOL = msg_send![cfg, respondsToSelector: sel!(setPreservesAspectRatio:)];
+    if has_aspect == YES {
+        let _: () = msg_send![cfg, setPreservesAspectRatio: YES];
+    }
+    let has_cap_res: BOOL = msg_send![cfg, respondsToSelector: sel!(setCaptureResolution:)];
+    if has_cap_res == YES {
+        const SC_CAPTURE_RESOLUTION_BEST: isize = 1;
+        let _: () = msg_send![cfg, setCaptureResolution: SC_CAPTURE_RESOLUTION_BEST];
+    }
     if use_nv12 {
         let _: () = msg_send![cfg, setPixelFormat: K_CV_PIXEL_FORMAT_420V];
         let has_cm: BOOL = msg_send![cfg, respondsToSelector: sel!(setColorMatrix:)];
@@ -1243,10 +1301,8 @@ unsafe fn build_sc_stream_configuration(
     } else {
         let _: () = msg_send![cfg, setPixelFormat: K_CV_PIXEL_FORMAT_BGRA];
     }
-    let has_cs: BOOL = msg_send![cfg, respondsToSelector: sel!(setColorSpaceName:)];
-    if has_cs == YES {
-        let _: () = msg_send![cfg, setColorSpaceName: kCGColorSpaceSRGB];
-    }
+    // Preserve native display color primaries (Display P3 on Retina Macs / sRGB on standard displays)
+    // so downstream VideoToolbox CICP signaling accurately tags Display P3 vs BT.709.
     let _: () = msg_send![cfg, setShowsCursor: NO];
     // Queue depth 6 on Intel Macs avoids saturating WindowServer's compositor pool while keeping
     // headroom for up to 2 in-flight VideoToolbox frames; Apple Silicon uses 8.
@@ -1374,9 +1430,48 @@ fn start_sc_video_stream_for_display(
             anyhow::bail!("SCContentFilter initWithDisplay failed");
         }
 
+        let has_pps: BOOL = msg_send![filter, respondsToSelector: sel!(pointPixelScale)];
+        let has_cr: BOOL = msg_send![filter, respondsToSelector: sel!(contentRect)];
+        let point_pixel_scale: f32 = if has_pps == YES {
+            msg_send![filter, pointPixelScale]
+        } else {
+            1.0
+        };
+        let (eff_cap_w, eff_cap_h) = if has_pps == YES && has_cr == YES && point_pixel_scale >= 1.5
+        {
+            let cr: CGRect = msg_send![filter, contentRect];
+            let logical_w = cr.size.width.round().max(0.0) as u32;
+            let logical_h = cr.size.height.round().max(0.0) as u32;
+            let retina_w = (cr.size.width * f64::from(point_pixel_scale)).round() as u32 & !1;
+            let retina_h = (cr.size.height * f64::from(point_pixel_scale)).round() as u32 & !1;
+            // Guard against older/virtual CoreGraphics display modes reporting 1x logical points:
+            // if caller requested full native (`cap_w == display.pixel_w`) and `display.pixel_w`
+            // only matched 1x logical points, upgrade capture to true Retina backing pixels.
+            if cap_w == display.pixel_w
+                && cap_h == display.pixel_h
+                && logical_w > 0
+                && logical_h > 0
+                && cap_w.abs_diff(logical_w) <= 2
+                && cap_h.abs_diff(logical_h) <= 2
+                && retina_w > cap_w
+                && retina_h > cap_h
+            {
+                compute_scaled_capture_dims(
+                    retina_w,
+                    retina_h,
+                    MAX_MAC_CAPTURE_DIMS.0,
+                    MAX_MAC_CAPTURE_DIMS.1,
+                )
+            } else {
+                (cap_w, cap_h)
+            }
+        } else {
+            (cap_w, cap_h)
+        };
+
         // Primary video stream ALWAYS runs with `capturesAudio = NO` so Intel CoreAudio tap clock
         // stalls or dynamic `updateConfiguration:` resizes can NEVER wedge video delivery at 0 FPS.
-        let (cfg, _) = build_sc_stream_configuration(cap_w, cap_h, use_nv12, false)?;
+        let (cfg, _) = build_sc_stream_configuration(eff_cap_w, eff_cap_h, use_nv12, false)?;
 
         let del_cls = sc_output_delegate_class();
         let del_alloc: *mut Object = msg_send![del_cls, alloc];
@@ -1469,10 +1564,13 @@ fn start_sc_video_stream_for_display(
 
         let disp_name = &display.name;
         tracing::info!(
-            "macOS ScreenCaptureKit video stream active on {} ({}x{} px, fmt={})",
+            "macOS ScreenCaptureKit video stream active on {} ({}x{} px, native {}x{}, pointPixelScale={:.2}, fmt={})",
             disp_name,
-            cap_w,
-            cap_h,
+            eff_cap_w,
+            eff_cap_h,
+            display.pixel_w,
+            display.pixel_h,
+            point_pixel_scale,
             if use_nv12 { "420v-NV12" } else { "BGRA" },
         );
 
@@ -1481,8 +1579,8 @@ fn start_sc_video_stream_for_display(
             delegate,
             video_queue,
             use_nv12,
-            cap_w,
-            cap_h,
+            cap_w: eff_cap_w,
+            cap_h: eff_cap_h,
             slot_raw,
             _slot_arc: slot,
         })
@@ -1670,6 +1768,7 @@ pub struct MacCapturer {
     last_cg_hash: Option<u64>,
     reacquire_gen: u64,
     started_at: Instant,
+    last_mode_check_at: Instant,
     last_cursor_pos: Option<(i32, i32)>,
 }
 
@@ -1698,18 +1797,25 @@ impl MacCapturer {
     fn open_display(display: MacDisplayInfo) -> anyhow::Result<Self> {
         let native_w = display.pixel_w;
         let native_h = display.pixel_h;
+        let target_max = MAX_MAC_CAPTURE_DIMS;
+        let (init_cap_w, init_cap_h) =
+            compute_scaled_capture_dims(native_w, native_h, target_max.0, target_max.1);
         let slot = SharedFrameSlot::new();
         let (stream, cg_fallback_active) =
-            match open_sc_video_only(&display, native_w, native_h, slot.clone()) {
+            match open_sc_video_only(&display, init_cap_w, init_cap_h, slot.clone()) {
                 Ok(s) => (Some(s), false),
                 Err(sc_err) => {
                     // Fall back to CoreGraphics display snapshot polling when ScreenCaptureKit fails
                     // on older/hybrid Intel GPUs instead of killing the entire remote session.
-                    if let Some(seed) = capture_display_cg_image(display.id, 1920, 1200) {
+                    if let Some(seed) =
+                        capture_display_cg_image(display.id, target_max.0, target_max.1)
+                    {
                         tracing::warn!(
-                            "macOS ScreenCaptureKit failed ({sc_err:#}); falling back to CoreGraphics display capture ({}x{})",
+                            "macOS ScreenCaptureKit failed ({sc_err:#}); falling back to CoreGraphics display capture ({}x{}, native {}x{})",
                             seed.width,
-                            seed.height
+                            seed.height,
+                            native_w,
+                            native_h
                         );
                         slot.push(seed);
                         (None, true)
@@ -1732,7 +1838,7 @@ impl MacCapturer {
             display,
             native_w,
             native_h,
-            target_max: (native_w, native_h),
+            target_max,
             slot,
             stream,
             audio_stream,
@@ -1747,16 +1853,18 @@ impl MacCapturer {
             last_cg_hash: None,
             reacquire_gen: 1,
             started_at: now,
+            last_mode_check_at: now,
             last_cursor_pos: None,
         })
     }
 
-    /// Dynamically updates `SCStreamConfiguration` output width/height so macOS WindowServer/GPU
-    /// performs downscaling in hardware (0 ms CPU) whenever the Viewer picks a scaled resolution.
-    pub fn set_target_max_dimensions(&mut self, max_w: u32, max_h: u32) {
-        self.target_max = (max_w, max_h);
-        let (want_w, want_h) =
-            compute_scaled_capture_dims(self.native_w, self.native_h, max_w, max_h);
+    fn apply_sc_capture_dimensions(&mut self) {
+        let (want_w, want_h) = compute_scaled_capture_dims(
+            self.native_w,
+            self.native_h,
+            self.target_max.0,
+            self.target_max.1,
+        );
         let Some(active) = self.stream.as_mut() else {
             return;
         };
@@ -1791,18 +1899,72 @@ impl MacCapturer {
         active.cap_w = want_w;
         active.cap_h = want_h;
         tracing::info!(
-            "macOS SCStream GPU hardware capture scaled to {}x{} (native {}x{}, limit {}x{})",
+            "macOS SCStream GPU hardware capture set to {}x{} (native Retina {}x{}, limit {}x{})",
             want_w,
             want_h,
             self.native_w,
             self.native_h,
-            max_w,
-            max_h
+            self.target_max.0,
+            self.target_max.1
         );
     }
 
+    /// Dynamically updates `SCStreamConfiguration` output width/height so macOS WindowServer/GPU
+    /// performs scaling in hardware (0 ms CPU) without ever mutating the display's true Retina
+    /// `native_w x native_h` topology dimensions.
+    pub fn set_target_max_dimensions(&mut self, max_w: u32, max_h: u32) {
+        self.target_max = (
+            if max_w == 0 {
+                MAX_MAC_CAPTURE_DIMS.0
+            } else {
+                max_w.min(MAX_MAC_CAPTURE_DIMS.0)
+            },
+            if max_h == 0 {
+                MAX_MAC_CAPTURE_DIMS.1
+            } else {
+                max_h.min(MAX_MAC_CAPTURE_DIMS.1)
+            },
+        );
+        self.apply_sc_capture_dimensions();
+    }
+
+    /// Detects live macOS Display Settings Retina scaling / resolution changes (`CGDisplayMode`
+    /// pixel dimensions or logical bounds) so `dimensions()` and `SCStream` follow seamlessly.
+    fn poll_display_mode_change(&mut self) {
+        if self.last_mode_check_at.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        self.last_mode_check_at = Instant::now();
+        let (new_w, new_h, new_bounds) = unsafe { query_display_geometry(self.display.id) };
+        let bounds_changed = (new_bounds.origin.x - self.display.bounds.origin.x).abs() > 0.5
+            || (new_bounds.origin.y - self.display.bounds.origin.y).abs() > 0.5
+            || (new_bounds.size.width - self.display.bounds.size.width).abs() > 0.5
+            || (new_bounds.size.height - self.display.bounds.size.height).abs() > 0.5;
+        if new_w != self.native_w || new_h != self.native_h || bounds_changed {
+            tracing::info!(
+                "macOS display {} mode changed: {}x{} -> {}x{} (bounds {:.0}x{:.0})",
+                self.display.name,
+                self.native_w,
+                self.native_h,
+                new_w,
+                new_h,
+                new_bounds.size.width,
+                new_bounds.size.height
+            );
+            self.native_w = new_w;
+            self.native_h = new_h;
+            self.display.pixel_w = new_w;
+            self.display.pixel_h = new_h;
+            self.display.bounds = new_bounds;
+            self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
+            self.apply_sc_capture_dimensions();
+        }
+    }
+
+    /// Always returns the display's true native/Retina backing pixel dimensions (never polluted by
+    /// temporary stream downscaling or CoreGraphics fallback frames).
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.display.pixel_w, self.display.pixel_h)
+        (self.native_w, self.native_h)
     }
 
     pub fn device_name(&self) -> Option<&str> {
@@ -1861,9 +2023,8 @@ impl MacCapturer {
         self.native_w = next.pixel_w;
         self.native_h = next.pixel_h;
         self.display = next;
-        self.display.pixel_w = cap_w;
-        self.display.pixel_h = cap_h;
         self.stream_started_at = Instant::now();
+        self.last_mode_check_at = Instant::now();
         self.seeded_initial_frame = cg_fb;
         self.sc_recoveries = 0;
         self.last_stall_probe_at = Instant::now();
@@ -1922,6 +2083,8 @@ impl MacCapturer {
     }
 
     pub fn poll_next(&mut self, timeout_ms: u32) -> anyhow::Result<CaptureTick> {
+        self.poll_display_mode_change();
+
         // Self-heal if ScreenCaptureKit stalls or stops on Intel Macs (even mid-session after
         // initial frames!):
         // 1) After 250 ms with 0 SCStream frames, seed frame #1 via CoreGraphics immediately.
@@ -1945,15 +2108,13 @@ impl MacCapturer {
                     capture_display_cg_image(self.display.id, self.target_max.0, self.target_max.1)
                 {
                     seed.timestamp_us = self.started_at.elapsed().as_micros() as u64;
-                    if seed.width != self.display.pixel_w || seed.height != self.display.pixel_h {
-                        self.display.pixel_w = seed.width;
-                        self.display.pixel_h = seed.height;
-                    }
                     self.last_cg_hash = Some(fast_bgra_hash(&seed.bgra_bytes));
                     tracing::info!(
-                        "macOS seeded initial frame via CoreGraphics ({}x{}) while SCStream warms up",
+                        "macOS seeded initial frame via CoreGraphics ({}x{}, native {}x{}) while SCStream warms up",
                         seed.width,
-                        seed.height
+                        seed.height,
+                        self.native_w,
+                        self.native_h
                     );
                     let cursor = self.sample_cursor();
                     return Ok(CaptureTick {
@@ -1977,8 +2138,8 @@ impl MacCapturer {
                 && self.last_stall_probe_at.elapsed() >= Duration::from_millis(1600)
             {
                 self.last_stall_probe_at = Instant::now();
-                let probe_max_w = self.target_max.0.min(1920);
-                let probe_max_h = self.target_max.1.min(1200);
+                let probe_max_w = self.target_max.0.min(MAX_MAC_CAPTURE_DIMS.0);
+                let probe_max_h = self.target_max.1.min(MAX_MAC_CAPTURE_DIMS.1);
                 if let Some(mut img) =
                     capture_display_cg_image(self.display.id, probe_max_w, probe_max_h)
                 {
@@ -1995,10 +2156,6 @@ impl MacCapturer {
                             "silent 0 FPS freeze detected (desktop changed while SCStream emitted 0 frames)",
                         );
                         img.timestamp_us = self.started_at.elapsed().as_micros() as u64;
-                        if img.width != self.display.pixel_w || img.height != self.display.pixel_h {
-                            self.display.pixel_w = img.width;
-                            self.display.pixel_h = img.height;
-                        }
                         let cursor = self.sample_cursor();
                         return Ok(CaptureTick {
                             frame: Some(img),
@@ -2016,8 +2173,8 @@ impl MacCapturer {
                 Some(queued)
             } else if self.last_cg_poll_at.elapsed() >= Duration::from_millis(33) {
                 self.last_cg_poll_at = Instant::now();
-                let cg_max_w = self.target_max.0.min(1920);
-                let cg_max_h = self.target_max.1.min(1200);
+                let cg_max_w = self.target_max.0.min(MAX_MAC_CAPTURE_DIMS.0);
+                let cg_max_h = self.target_max.1.min(MAX_MAC_CAPTURE_DIMS.1);
                 if let Some(img) = capture_display_cg_image(self.display.id, cg_max_w, cg_max_h) {
                     let h = fast_bgra_hash(&img.bgra_bytes);
                     if self.last_cg_hash != Some(h) {
@@ -2041,10 +2198,6 @@ impl MacCapturer {
 
         if let Some(ref mut f) = frame {
             f.timestamp_us = self.started_at.elapsed().as_micros() as u64;
-            if f.width != self.display.pixel_w || f.height != self.display.pixel_h {
-                self.display.pixel_w = f.width;
-                self.display.pixel_h = f.height;
-            }
         }
         let cursor = self.sample_cursor();
         Ok(CaptureTick { frame, cursor })
@@ -2069,8 +2222,8 @@ impl MacCapturer {
                 && pt.y < b.origin.y + b.size.height;
             let rel_x = ((pt.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
             let rel_y = ((pt.y - b.origin.y) / b.size.height).clamp(0.0, 1.0);
-            let px_x = (rel_x * f64::from(self.display.pixel_w.saturating_sub(1))).round() as i32;
-            let px_y = (rel_y * f64::from(self.display.pixel_h.saturating_sub(1))).round() as i32;
+            let px_x = (rel_x * f64::from(self.native_w.saturating_sub(1))).round() as i32;
+            let px_y = (rel_y * f64::from(self.native_h.saturating_sub(1))).round() as i32;
 
             if self.last_cursor_pos == Some((px_x, px_y)) {
                 return None;
@@ -2084,5 +2237,28 @@ impl MacCapturer {
                 shape,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_capture_dims_preserve_native_and_never_cut_1200_to_1184() {
+        // Native Retina displays pass through 1:1 under 4K ceiling.
+        assert_eq!(compute_scaled_capture_dims(2560, 1600, 4096, 2304), (2560, 1600));
+        assert_eq!(compute_scaled_capture_dims(2880, 1800, 4096, 2304), (2880, 1800));
+        assert_eq!(compute_scaled_capture_dims(3024, 1964, 4096, 2304), (3024, 1964));
+        assert_eq!(compute_scaled_capture_dims(3360, 2100, 4096, 2304), (3360, 2100));
+        assert_eq!(compute_scaled_capture_dims(3456, 2234, 4096, 2304), (3456, 2234));
+        assert_eq!(compute_scaled_capture_dims(3840, 2160, 4096, 2304), (3840, 2160));
+        // 5K Studio Display scales proportionally to 4096x2304.
+        assert_eq!(compute_scaled_capture_dims(5120, 2880, 4096, 2304), (4096, 2304));
+        // Explicit 1920x1200 downscale on 16:10 Retina preserves exact 1920x1200 (never 1920x1184!).
+        assert_eq!(compute_scaled_capture_dims(2560, 1600, 1920, 1200), (1920, 1200));
+        assert_eq!(compute_scaled_capture_dims(2880, 1800, 1920, 1200), (1920, 1200));
+        // Explicit 1080p preset keeps exact 16:10 ratio.
+        assert_eq!(compute_scaled_capture_dims(2560, 1600, 1920, 1080), (1728, 1080));
     }
 }

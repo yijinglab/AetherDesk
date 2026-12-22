@@ -3574,9 +3574,13 @@ pub async fn serve_authenticated_peer(
                 // desktops (`Default <-> Winlogon` UAC / Lock Screen at identical resolution),
                 // while skipping IDR spikes on periodic 5s same-desktop virtual-display refreshes.
                 if new_dims != last_reacquire_dims || desk_switched {
+                    let dims_changed = new_dims != last_reacquire_dims;
                     last_reacquire_dims = new_dims;
                     cfg_cap.lock().force_keyframe = true;
                     reacquire_settle_until = Some(Instant::now() + Duration::from_millis(80));
+                    if dims_changed {
+                        publish_topology(&capturer, &session_display);
+                    }
                 }
             }
             let cur_rect = capturer.desktop_rect();

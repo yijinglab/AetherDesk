@@ -690,7 +690,27 @@ pub fn fit_within(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
         let raw_w = (f64::from(src_w) * scale + 1e-6).floor() as u32;
         let raw_h = (f64::from(src_h) * scale + 1e-6).floor() as u32;
         let aligned_w = (raw_w & !31).max(64);
-        let aligned_h = if matches!(raw_h, 720 | 1080 | 1200 | 1440 | 1600 | 2160) { raw_h } else { (raw_h & !31).max(64) };
+        let aligned_h = if matches!(
+            raw_h,
+            720 | 800
+                | 900
+                | 1050
+                | 1080
+                | 1116
+                | 1200
+                | 1440
+                | 1600
+                | 1800
+                | 1964
+                | 2100
+                | 2160
+                | 2234
+                | 2304
+        ) {
+            raw_h
+        } else {
+            (raw_h & !31).max(64)
+        };
         (aligned_w, aligned_h)
     } else {
         ((src_w & !1).max(2), (src_h & !1).max(2))
@@ -5243,6 +5263,35 @@ mod tests {
         assert_eq!(w32 % 32, 0, "width {w32} must be 32-aligned");
         assert_eq!(h32 % 32, 0, "height {h32} must be 32-aligned");
         assert_eq!((w32, h32), (2624, 1760));
+    }
+
+    #[test]
+    fn test_fit_within_preserves_apple_retina_resolutions() {
+        // Full Apple Retina display family passes through 1:1 under Native (`MAX_STREAM_DIMS`).
+        for &(rw, rh) in &[
+            (2560u32, 1600u32), // 13.3" MacBook Pro / Air Retina
+            (2880, 1800),       // 13"/15" MacBook Pro scaled Retina 2x
+            (3024, 1964),       // 14" MacBook Pro Liquid Retina XDR
+            (3360, 2100),       // 13"/15" MacBook Pro "More Space" 2x
+            (3456, 2234),       // 16" MacBook Pro Liquid Retina XDR
+            (3840, 2160),       // 4K UHD Retina
+        ] {
+            assert_eq!(
+                fit_within(rw, rh, MAX_STREAM_DIMS.0, MAX_STREAM_DIMS.1),
+                (rw, rh),
+                "Native Retina {rw}x{rh} must pass through untouched"
+            );
+            let native_plan = StreamResolution::Native.plan((rw, rh), Some((1920, 1080)), 60);
+            assert_eq!(native_plan.output, (rw, rh));
+        }
+        // 5K Studio Display / 6K Pro Display XDR scale proportionally to 4096x2304 without distortion.
+        assert_eq!(
+            fit_within(5120, 2880, MAX_STREAM_DIMS.0, MAX_STREAM_DIMS.1),
+            (4096, 2304)
+        );
+        // 16:10 Retina downscaled to 1920x1200 keeps exact 1920x1200 (never 1920x1184).
+        assert_eq!(fit_within(2560, 1600, 1920, 1200), (1920, 1200));
+        assert_eq!(fit_within(2880, 1800, 1920, 1200), (1920, 1200));
     }
 
     #[test]

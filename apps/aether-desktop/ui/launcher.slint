@@ -427,7 +427,7 @@ export component MainWindow inherits Window {
     property <color> emerald-soft: root.dark-mode ? #064e3b : #ecfdf5;
 
     // Application data properties (100% compatible with main.rs)
-    in property <string> app-version: "v0.2.164";
+    in property <string> app-version: "v0.2.165";
     in property <string> local-short-code: "--- --- ---";
     in property <string> local-endpoint-id: "";
     in property <string> local-passcode: "------";
@@ -468,7 +468,7 @@ export component MainWindow inherits Window {
     in-out property <string> relay-url-input: "";
     in-out property <string> relay-token-input: "";
     in-out property <bool> yuv444-enabled: false;
-    in-out property <int> stream-resolution-index: 1;
+    in-out property <int> stream-resolution-index: 0;
     in-out property <int> display-scale-index: 0;
     in-out property <int> stream-fps-index: 0;
     in-out property <int> stream-codec-index: 0;

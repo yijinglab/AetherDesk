@@ -112,6 +112,7 @@ struct ManagedVirtualDisplay {
     display_id: CGDirectDisplayID,
     mode: VddResolution,
     dpi_percent: u32,
+    max_pixels: (u32, u32),
 }
 
 // SAFETY: `ManagedVirtualDisplay` is strictly accessed under the global `ACTIVE_VIRTUAL_DISPLAYS`
@@ -234,18 +235,67 @@ pub fn list_macos_displays() -> Vec<DisplayEntry> {
     }
 }
 
+/// Plans clean `CGVirtualDisplayMode` entries for `CGVirtualDisplaySettings`:
+/// - When `hi_dpi` is active (`dpi_percent >= 150` and target `>= 1920x1080`), emits ONLY logical
+///   point modes whose `2x` backing store fits within `max_pixels` so macOS WindowServer reliably
+///   synthesizes crisp 2x Retina modes (e.g. `1280x800` -> `2560x1600`, `1920x1080` -> `3840x2160`)
+///   without colliding with out-of-range 1x entries.
+/// - When `hi_dpi` is off, emits 1x physical modes within `max_pixels`.
+fn plan_virtual_display_modes(
+    mode: VddResolution,
+    dpi_percent: u32,
+    max_pixels: (u32, u32),
+) -> (bool, Vec<(u32, u32, f64)>) {
+    let hi_dpi = dpi_percent >= 150 && mode.width >= 1920 && mode.height >= 1080;
+    let hz = f64::from(mode.refresh_hz.clamp(24, 120));
+    let mut out: Vec<(u32, u32, f64)> = Vec::new();
+    let mut push_unique = |w: u32, h: u32, r: f64| {
+        let ew = w.max(640) & !1;
+        let eh = h.max(480) & !1;
+        let fits = if hi_dpi {
+            ew.saturating_mul(2) <= max_pixels.0 && eh.saturating_mul(2) <= max_pixels.1
+        } else {
+            ew <= max_pixels.0 && eh <= max_pixels.1
+        };
+        if fits && !out.iter().any(|&(ow, oh, _)| ow == ew && oh == eh) {
+            out.push((ew, eh, r));
+        }
+    };
+
+    if hi_dpi {
+        let log_w = (mode.width / 2).max(640) & !1;
+        let log_h = (mode.height / 2).max(480) & !1;
+        push_unique(log_w, log_h, hz);
+        for &(lw, lh) in &[(1920u32, 1080u32), (1440, 900), (1280, 800), (1280, 720)] {
+            push_unique(lw, lh, 60.0);
+        }
+    } else {
+        push_unique(mode.width, mode.height, hz);
+        for &(cw, ch) in &[
+            (3840u32, 2160u32),
+            (2560, 1600),
+            (2560, 1440),
+            (1920, 1080),
+            (1280, 720),
+        ] {
+            push_unique(cw, ch, 60.0);
+        }
+    }
+    (hi_dpi, out)
+}
+
 unsafe fn apply_settings_to_virtual_display(
     display_obj: *mut Object,
     mode: VddResolution,
     dpi_percent: u32,
+    max_pixels: (u32, u32),
 ) -> Result<(), VddError> {
     let settings_cls = Class::get("CGVirtualDisplaySettings")
         .ok_or_else(|| VddError::DisplayModeFailed("CGVirtualDisplaySettings unavailable".into()))?;
     let mode_cls = Class::get("CGVirtualDisplayMode")
         .ok_or_else(|| VddError::DisplayModeFailed("CGVirtualDisplayMode unavailable".into()))?;
 
-    let hi_dpi = dpi_percent >= 150 && mode.width >= 1920 && mode.height >= 1080;
-    let hz = f64::from(mode.refresh_hz.clamp(24, 120));
+    let (hi_dpi, planned_modes) = plan_virtual_display_modes(mode, dpi_percent, max_pixels);
 
     let modes_arr: *mut Object = msg_send![class!(NSMutableArray), array];
     if modes_arr.is_null() {
@@ -254,28 +304,12 @@ unsafe fn apply_settings_to_virtual_display(
         ));
     }
 
-    let mut push_mode = |w: u32, h: u32, r: f64| {
+    for (w, h, r) in planned_modes {
         let m_alloc: *mut Object = msg_send![mode_cls, alloc];
         let m: *mut Object = msg_send![m_alloc, initWithWidth: w height: h refreshRate: r];
         if !m.is_null() {
             let _: () = msg_send![modes_arr, addObject: m];
             let _: () = msg_send![m, release];
-        }
-    };
-
-    // Primary requested mode first; when HiDPI is enabled, macOS renders at 2x backing pixels
-    // for logical mode `(w/2, h/2)` so passing the logical mode + physical mode gives crisp 2x Retina.
-    if hi_dpi {
-        let log_w = (mode.width / 2).max(640) & !1;
-        let log_h = (mode.height / 2).max(480) & !1;
-        push_mode(log_w, log_h, hz);
-        push_mode(mode.width, mode.height, hz);
-    } else {
-        push_mode(mode.width, mode.height, hz);
-    }
-    for &(cw, ch) in &[(3840u32, 2160u32), (2560, 1440), (1920, 1080), (1280, 720)] {
-        if (cw, ch) != (mode.width, mode.height) {
-            push_mode(cw, ch, 60.0);
         }
     }
 
@@ -349,8 +383,8 @@ pub fn create_virtual_display(mode: VddResolution) -> Result<VddDisplayInfo, Vdd
         let ns_name: *mut Object =
             msg_send![class!(NSString), stringWithUTF8String: title_c.as_ptr()];
         let _: () = msg_send![desc, setName: ns_name];
-        let max_w = mode.width.max(3840);
-        let max_h = mode.height.max(2160);
+        let max_w = mode.width.max(4096);
+        let max_h = mode.height.max(2560);
         let _: () = msg_send![desc, setMaxPixelsWide: max_w];
         let _: () = msg_send![desc, setMaxPixelsHigh: max_h];
         let phys_w = 597.0_f64;
@@ -404,8 +438,15 @@ pub fn create_virtual_display(mode: VddResolution) -> Result<VddDisplayInfo, Vdd
             ));
         }
 
-        let init_dpi = if mode.width >= 3200 { 200 } else { 100 };
-        if let Err(err) = apply_settings_to_virtual_display(display_obj, mode, init_dpi) {
+        // Enable true 2x Retina HiDPI by default for 2K / 2560x1600 / 4K virtual screens.
+        let init_dpi = if mode.width >= 2560 && mode.height >= 1440 {
+            200
+        } else {
+            100
+        };
+        if let Err(err) =
+            apply_settings_to_virtual_display(display_obj, mode, init_dpi, (max_w, max_h))
+        {
             let _: () = msg_send![display_obj, release];
             if !queue.is_null() {
                 dispatch_release(queue);
@@ -437,6 +478,7 @@ pub fn create_virtual_display(mode: VddResolution) -> Result<VddDisplayInfo, Vdd
                     display_id,
                     mode,
                     dpi_percent: init_dpi,
+                    max_pixels: (max_w, max_h),
                 },
             );
 
@@ -486,7 +528,12 @@ pub fn apply_mode(device_name: &str, mode: VddResolution) -> Result<(), VddError
         return Err(VddError::NoVirtualDisplay);
     };
     unsafe {
-        apply_settings_to_virtual_display(entry.display_obj, mode, entry.dpi_percent)?;
+        apply_settings_to_virtual_display(
+            entry.display_obj,
+            mode,
+            entry.dpi_percent,
+            entry.max_pixels,
+        )?;
     }
     entry.mode = mode;
     Ok(())
@@ -502,7 +549,12 @@ pub fn apply_dpi(device_name: &str, target_percent: u32) -> Result<u32, VddError
     };
     let effective = if snapped >= 150 { 200 } else { 100 };
     unsafe {
-        apply_settings_to_virtual_display(entry.display_obj, entry.mode, effective)?;
+        apply_settings_to_virtual_display(
+            entry.display_obj,
+            entry.mode,
+            effective,
+            entry.max_pixels,
+        )?;
     }
     entry.dpi_percent = effective;
     Ok(effective)
@@ -559,5 +611,33 @@ pub fn ensure_physical_display_primary() -> Option<String> {
             }
         }
         Some(format!("DISPLAY-{phys_id}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_display_retina_hidpi_plans_clean_logical_modes() {
+        let mode_2560 = VddResolution::clamped(2560, 1600, 60);
+        let (hi, modes) = plan_virtual_display_modes(mode_2560, 200, (4096, 2560));
+        assert!(hi);
+        // Primary mode must be 1280x800 logical (2x backing = exact 2560x1600 Retina)
+        assert_eq!(modes[0], (1280, 800, 60.0));
+        // Every HiDPI entry's 2x backing size must fit within max_pixels.
+        for &(w, h, _) in &modes {
+            assert!(w * 2 <= 4096 && h * 2 <= 2560);
+        }
+
+        let mode_4k = VddResolution::clamped(3840, 2160, 60);
+        let (hi4k, modes4k) = plan_virtual_display_modes(mode_4k, 200, (4096, 2560));
+        assert!(hi4k);
+        assert_eq!(modes4k[0], (1920, 1080, 60.0));
+
+        let mode_1080 = VddResolution::clamped(1920, 1080, 60);
+        let (hi1080, modes1080) = plan_virtual_display_modes(mode_1080, 100, (4096, 2560));
+        assert!(!hi1080);
+        assert_eq!(modes1080[0], (1920, 1080, 60.0));
     }
 }

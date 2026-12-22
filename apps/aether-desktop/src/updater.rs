@@ -32,11 +32,12 @@ use aether_proto::{is_newer_semver, parse_semver_tag};
 use anyhow::Context;
 use serde::Deserialize;
 use std::{
+    collections::VecDeque,
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const GITHUB_API_LATEST_URL: &str =
@@ -68,6 +69,24 @@ const MIN_VALID_EXE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(not(target_os = "windows"))]
 const MIN_VALID_EXE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VALID_EXE_BYTES: u64 = 128 * 1024 * 1024;
+
+// Download channel speed-guard & mirror failover tuning:
+// - Always start on official GitHub (`GitHub 官方源`).
+// - If real-time download throughput stays `< 200 KB/s` continuously for `>= 3 s`, immediately
+//   abort the slow stream, concurrently speed-probe mirrors, and switch to the fastest mirror.
+const MIN_ACCEPTABLE_DOWNLOAD_SPEED_BPS: u64 = 200 * 1024;
+const SLOW_SPEED_SWITCH_AFTER: Duration = Duration::from_secs(3);
+const SPEED_WINDOW: Duration = Duration::from_secs(1);
+const SPEED_INITIAL_EVAL_DELAY: Duration = Duration::from_millis(500);
+const SPEED_RECOVERY_HOLD: Duration = Duration::from_millis(500);
+const CHUNK_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const HARD_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const GITHUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const MIRROR_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MIRROR_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const MIRROR_PROBE_BYTES: u64 = 256 * 1024;
+const FAST_MIRROR_EARLY_ACCEPT_BPS: u64 = 1024 * 1024;
+const FAST_MIRROR_GRACE_WINDOW: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone)]
 pub struct DeltaUpdatePlan {
@@ -298,12 +317,421 @@ async fn read_bounded_response_bytes(
     Ok(buf)
 }
 
-fn mirror_download_candidates(canonical_url: &str) -> [(&'static str, String); 3] {
+fn mirror_download_candidates(canonical_url: &str) -> [(&'static str, String); 5] {
     [
         ("GitHub 官方源", canonical_url.to_string()),
-        ("国内加速源 1", format!("https://ghfast.top/{canonical_url}")),
-        ("国内加速源 2", format!("https://gh-proxy.com/{canonical_url}")),
+        (
+            "国内加速源 1 (ghfast.top)",
+            format!("https://ghfast.top/{canonical_url}"),
+        ),
+        (
+            "国内加速源 2 (gh-proxy.com)",
+            format!("https://gh-proxy.com/{canonical_url}"),
+        ),
+        (
+            "国内加速源 3 (ghproxy.net)",
+            format!("https://ghproxy.net/{canonical_url}"),
+        ),
+        (
+            "国内加速源 4 (hk.gh-proxy.com)",
+            format!("https://hk.gh-proxy.com/{canonical_url}"),
+        ),
     ]
+}
+
+fn format_speed(bps: u64) -> String {
+    if bps >= 1024 * 1024 {
+        format!("{:.1} MB/s", bps as f64 / (1024.0 * 1024.0))
+    } else if bps > 0 && bps < 10 * 1024 {
+        format!("{:.1} KB/s", bps as f64 / 1024.0)
+    } else {
+        format!("{} KB/s", bps / 1024)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeedGuardAction {
+    Continue { speed_bps: u64 },
+    SwitchChannel { speed_bps: u64, slow_for: Duration },
+}
+
+/// Sliding-window throughput monitor that triggers an immediate channel switch whenever download
+/// speed stays below `min_speed_bps` (200 KB/s) continuously for `sustained_slow` (3 seconds).
+#[derive(Debug)]
+struct DownloadSpeedGuard {
+    started_at: Instant,
+    samples: VecDeque<(Instant, u64)>,
+    window_bytes: u64,
+    total_bytes: u64,
+    ever_fast: bool,
+    slow_since: Option<Instant>,
+    recovery_since: Option<Instant>,
+    min_speed_bps: u64,
+    sustained_slow: Duration,
+}
+
+impl DownloadSpeedGuard {
+    fn new(now: Instant) -> Self {
+        Self::with_thresholds(
+            now,
+            MIN_ACCEPTABLE_DOWNLOAD_SPEED_BPS,
+            SLOW_SPEED_SWITCH_AFTER,
+        )
+    }
+
+    fn with_thresholds(now: Instant, min_speed_bps: u64, sustained_slow: Duration) -> Self {
+        Self {
+            started_at: now,
+            samples: VecDeque::new(),
+            window_bytes: 0,
+            total_bytes: 0,
+            ever_fast: false,
+            slow_since: None,
+            recovery_since: None,
+            min_speed_bps,
+            sustained_slow,
+        }
+    }
+
+    fn record(&mut self, now: Instant, bytes: usize) -> SpeedGuardAction {
+        let bytes_u64 = bytes as u64;
+        if bytes_u64 > 0 {
+            self.samples.push_back((now, bytes_u64));
+            self.window_bytes = self.window_bytes.saturating_add(bytes_u64);
+            self.total_bytes = self.total_bytes.saturating_add(bytes_u64);
+        }
+
+        // Evict samples aged out of the half-open sliding window `(now - SPEED_WINDOW, now]`.
+        while let Some(&(ts, sz)) = self.samples.front() {
+            if now.saturating_duration_since(ts) >= SPEED_WINDOW {
+                self.samples.pop_front();
+                self.window_bytes = self.window_bytes.saturating_sub(sz);
+            } else {
+                break;
+            }
+        }
+
+        let elapsed_since_start = now.saturating_duration_since(self.started_at);
+        let speed_bps = self.compute_speed_bps(elapsed_since_start);
+
+        // During the first 500 ms after HTTP headers, wait for an initial RTT sample before
+        // arming the slow timer (unless enough bytes already arrived to prove the link is fast).
+        if elapsed_since_start < SPEED_INITIAL_EVAL_DELAY {
+            if self.total_bytes >= self.min_speed_bps {
+                self.ever_fast = true;
+            }
+            return SpeedGuardAction::Continue { speed_bps };
+        }
+
+        if speed_bps >= self.min_speed_bps {
+            if self.slow_since.is_some() {
+                let rec_start = *self.recovery_since.get_or_insert(now);
+                if now.saturating_duration_since(rec_start) >= SPEED_RECOVERY_HOLD {
+                    self.slow_since = None;
+                    self.recovery_since = None;
+                    self.ever_fast = true;
+                }
+            } else {
+                self.ever_fast = true;
+            }
+            return SpeedGuardAction::Continue { speed_bps };
+        }
+
+        // Current throughput is below `min_speed_bps`.
+        self.recovery_since = None;
+        let slow_start = *self.slow_since.get_or_insert_with(|| {
+            if !self.ever_fast {
+                // Slow from the very beginning of the transfer: anchor to `started_at` so
+                // persistently slow/stalled channels switch right at 3.0 s.
+                self.started_at
+            } else {
+                now
+            }
+        });
+        let slow_for = now.saturating_duration_since(slow_start);
+        if slow_for >= self.sustained_slow {
+            SpeedGuardAction::SwitchChannel {
+                speed_bps,
+                slow_for,
+            }
+        } else {
+            SpeedGuardAction::Continue { speed_bps }
+        }
+    }
+
+    fn compute_speed_bps(&self, elapsed_since_start: Duration) -> u64 {
+        let span = elapsed_since_start.min(SPEED_WINDOW);
+        let secs = span.as_secs_f64();
+        if secs <= 0.001 {
+            return if self.window_bytes >= self.min_speed_bps {
+                self.window_bytes
+            } else {
+                0
+            };
+        }
+        (self.window_bytes as f64 / secs).round() as u64
+    }
+
+    fn average_speed_bps(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed < SPEED_INITIAL_EVAL_DELAY {
+            return 0;
+        }
+        (self.total_bytes as f64 / elapsed.as_secs_f64()).round() as u64
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MirrorProbeResult {
+    mirror_idx: usize,
+    effective_bps: u64,
+    ttfb_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RankedMirror {
+    mirror_idx: usize,
+    probed_bps: Option<u64>,
+}
+
+enum SingleProbeError {
+    /// Anti-hijack size mismatch — never retry this mirror.
+    HardReject(String),
+    /// Transient connect, HTTP status, or timeout failure.
+    Unavailable(String),
+}
+
+fn rank_mirror_order(
+    mirror_count: usize,
+    mut successes: Vec<MirrorProbeResult>,
+    finished: &[bool],
+    hard_rejected: &[bool],
+) -> Vec<RankedMirror> {
+    successes.sort_by(|a, b| {
+        b.effective_bps
+            .cmp(&a.effective_bps)
+            .then_with(|| a.ttfb_ms.cmp(&b.ttfb_ms))
+            .then_with(|| a.mirror_idx.cmp(&b.mirror_idx))
+    });
+
+    let mut ranked = Vec::with_capacity(mirror_count);
+    let mut seen = vec![false; mirror_count];
+
+    // 1. Measured healthy mirrors, highest throughput first.
+    for probe in successes {
+        if probe.mirror_idx < mirror_count && !seen[probe.mirror_idx] {
+            seen[probe.mirror_idx] = true;
+            ranked.push(RankedMirror {
+                mirror_idx: probe.mirror_idx,
+                probed_bps: Some(probe.effective_bps),
+            });
+        }
+    }
+
+    // 2. Mirrors whose probe was cancelled early by the fast-accept grace window: retain as
+    //    secondary fallbacks in original order in case the top mirror slows mid-download.
+    for idx in 0..mirror_count {
+        if !seen[idx]
+            && !finished.get(idx).copied().unwrap_or(false)
+            && !hard_rejected.get(idx).copied().unwrap_or(false)
+        {
+            seen[idx] = true;
+            ranked.push(RankedMirror {
+                mirror_idx: idx,
+                probed_bps: None,
+            });
+        }
+    }
+
+    // 3. If every probe timed out transiently, still try all non-hijacked mirrors once.
+    if ranked.is_empty() {
+        for idx in 0..mirror_count {
+            if !hard_rejected.get(idx).copied().unwrap_or(false) {
+                ranked.push(RankedMirror {
+                    mirror_idx: idx,
+                    probed_bps: None,
+                });
+            }
+        }
+    }
+
+    ranked
+}
+
+async fn probe_single_mirror(
+    client: reqwest::Client,
+    mirror_idx: usize,
+    url: String,
+    expected_size: u64,
+) -> Result<MirrorProbeResult, SingleProbeError> {
+    let probe_target = expected_size.min(MIRROR_PROBE_BYTES).max(1);
+    let range_header = format!("bytes=0-{}", probe_target - 1);
+    let start = Instant::now();
+    let deadline = tokio::time::Instant::now() + MIRROR_PROBE_TIMEOUT;
+
+    let mut resp = match tokio::time::timeout_at(
+        deadline,
+        client
+            .get(&url)
+            .header(reqwest::header::RANGE, range_header)
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(SingleProbeError::Unavailable(format!("connect error: {e}"))),
+        Err(_) => return Err(SingleProbeError::Unavailable("connect timed out".into())),
+    };
+
+    let status = resp.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
+        return Err(SingleProbeError::Unavailable(format!("HTTP {status}")));
+    }
+
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Some(total) = parse_content_range_total(resp.headers()) {
+            if total != expected_size {
+                return Err(SingleProbeError::HardReject(format!(
+                    "Content-Range total {total} != expected {expected_size}"
+                )));
+            }
+        }
+    } else if let Some(cl) = response_declared_length(&resp).filter(|&n| n > 0) {
+        if cl != expected_size {
+            return Err(SingleProbeError::HardReject(format!(
+                "Content-Length {cl} != expected {expected_size}"
+            )));
+        }
+    }
+
+    let ttfb_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let mut bytes_read = 0u64;
+    while bytes_read < probe_target {
+        match tokio::time::timeout_at(deadline, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                bytes_read = bytes_read.saturating_add(chunk.len() as u64);
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                if bytes_read > 0 {
+                    break;
+                }
+                return Err(SingleProbeError::Unavailable(format!("stream error: {e}")));
+            }
+            Err(_) => {
+                // Probe deadline hit: keep partial throughput measurement if bytes arrived.
+                break;
+            }
+        }
+    }
+
+    if bytes_read == 0 {
+        return Err(SingleProbeError::Unavailable("no probe bytes received".into()));
+    }
+
+    let elapsed_secs = start.elapsed().as_secs_f64().max(0.001);
+    let effective_bps = (bytes_read as f64 / elapsed_secs).round() as u64;
+    Ok(MirrorProbeResult {
+        mirror_idx,
+        effective_bps,
+        ttfb_ms,
+    })
+}
+
+async fn probe_and_rank_mirrors(
+    client: &reqwest::Client,
+    mirrors: &[(&'static str, String)],
+    expected_size: u64,
+) -> Vec<RankedMirror> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (_label, url)) in mirrors.iter().enumerate() {
+        let client_c = client.clone();
+        let url_c = url.clone();
+        set.spawn(async move {
+            (
+                idx,
+                probe_single_mirror(client_c, idx, url_c, expected_size).await,
+            )
+        });
+    }
+
+    let mut successes = Vec::new();
+    let mut finished = vec![false; mirrors.len()];
+    let mut hard_rejected = vec![false; mirrors.len()];
+    let mut fast_grace_deadline: Option<tokio::time::Instant> = None;
+
+    while !set.is_empty() {
+        let joined = if let Some(deadline) = fast_grace_deadline {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) => break,
+                Err(_) => {
+                    set.abort_all();
+                    break;
+                }
+            }
+        } else {
+            match set.join_next().await {
+                Some(res) => res,
+                None => break,
+            }
+        };
+
+        if let Ok((idx, outcome)) = joined {
+            if idx < finished.len() {
+                finished[idx] = true;
+            }
+            match outcome {
+                Ok(probe) => {
+                    tracing::info!(
+                        "self-update mirror probe ok: {} -> {} (ttfb={}ms)",
+                        mirrors[idx].0,
+                        format_speed(probe.effective_bps),
+                        probe.ttfb_ms
+                    );
+                    if probe.effective_bps >= FAST_MIRROR_EARLY_ACCEPT_BPS
+                        && fast_grace_deadline.is_none()
+                    {
+                        fast_grace_deadline =
+                            Some(tokio::time::Instant::now() + FAST_MIRROR_GRACE_WINDOW);
+                    }
+                    successes.push(probe);
+                }
+                Err(SingleProbeError::HardReject(reason)) => {
+                    tracing::warn!(
+                        "self-update mirror probe hard-rejected {}: {reason}",
+                        mirrors[idx].0
+                    );
+                    if idx < hard_rejected.len() {
+                        hard_rejected[idx] = true;
+                    }
+                }
+                Err(SingleProbeError::Unavailable(reason)) => {
+                    tracing::debug!(
+                        "self-update mirror probe unavailable {}: {reason}",
+                        mirrors[idx].0
+                    );
+                }
+            }
+        }
+    }
+
+    let ranked = rank_mirror_order(mirrors.len(), successes, &finished, &hard_rejected);
+    tracing::info!(
+        "self-update mirror probe ranked {} candidates (top={})",
+        ranked.len(),
+        ranked
+            .first()
+            .map(|r| format!(
+                "{} @ {}",
+                mirrors[r.mirror_idx].0,
+                r.probed_bps
+                    .map(format_speed)
+                    .unwrap_or_else(|| "fallback".to_string())
+            ))
+            .unwrap_or_else(|| "none".to_string())
+    );
+    ranked
 }
 
 async fn fetch_official_asset_size(
@@ -454,8 +882,8 @@ async fn fetch_and_verify_signed_manifest(
         let (label, m_url) = &manifest_mirrors[idx];
         let (_, s_url) = &sig_mirrors[idx];
         let (mr, sr) = tokio::join!(
-            tokio::time::timeout(Duration::from_secs(10), client.get(m_url).send()),
-            tokio::time::timeout(Duration::from_secs(10), client.get(s_url).send()),
+            tokio::time::timeout(Duration::from_secs(6), client.get(m_url).send()),
+            tokio::time::timeout(Duration::from_secs(6), client.get(s_url).send()),
         );
         let (Ok(Ok(m_resp)), Ok(Ok(s_resp))) = (mr, sr) else {
             continue;
@@ -1016,6 +1444,228 @@ fn verify_bytes_strictly(
     Ok(())
 }
 
+enum ChannelAttemptOutcome {
+    Verified(Vec<u8>),
+    /// Channel stayed reachable and structurally valid, but sustained `< 200 KB/s` for `>= 3 s`.
+    TooSlow {
+        last_speed_bps: u64,
+        avg_speed_bps: u64,
+        slow_for: Duration,
+    },
+    /// Connection error, HTTP non-2xx, stream drop/hard stall, size mismatch, or SHA-256 mismatch.
+    Failed { reason: String },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_channel_download(
+    client: &reqwest::Client,
+    source_label: &str,
+    url: &str,
+    expected_size: u64,
+    expected_sha256: &[u8; 32],
+    kind_label: &str,
+    pct_end: i32,
+    connect_timeout: Duration,
+    enforce_speed_guard: bool,
+    status_prefix: Option<&str>,
+    on_progress: &(impl Fn(i32, String) + Send + Sync),
+) -> ChannelAttemptOutcome {
+    let connect_msg = match status_prefix {
+        Some(prefix) => format!("{prefix}，正在连接 {source_label} 下载{kind_label}..."),
+        None => format!("正在连接 {source_label} 下载{kind_label}（全程保持远控连接）..."),
+    };
+    on_progress(2, connect_msg);
+
+    let resp = match tokio::time::timeout(connect_timeout, client.get(url).send()).await {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        Ok(Ok(r)) => {
+            let reason = format!("{source_label} 返回 HTTP {}", r.status());
+            tracing::warn!("self-update {kind_label} candidate failed: {reason}");
+            return ChannelAttemptOutcome::Failed { reason };
+        }
+        Ok(Err(err)) => {
+            let reason = format!("{source_label} 连接失败: {err}");
+            tracing::warn!("self-update {kind_label} candidate failed: {reason}");
+            return ChannelAttemptOutcome::Failed { reason };
+        }
+        Err(_) => {
+            let reason = format!("{source_label} 连接超时");
+            tracing::warn!("self-update {kind_label} candidate timed out: {source_label}");
+            return ChannelAttemptOutcome::Failed { reason };
+        }
+    };
+
+    if let Some(cl) = response_declared_length(&resp).filter(|&n| n > 0) {
+        if cl != expected_size {
+            let reason = format!(
+                "{source_label} 响应大小与签名预期不一致（响应 {cl}，预期 {expected_size}），已拒绝以防劫持"
+            );
+            tracing::warn!("self-update anti-hijack rejected candidate: {reason}");
+            return ChannelAttemptOutcome::Failed { reason };
+        }
+    }
+
+    let mut buf = Vec::with_capacity(expected_size as usize);
+    let mut resp = resp;
+    let mut last_pct = 2i32;
+    let stream_start = Instant::now();
+    let mut speed_guard = DownloadSpeedGuard::new(stream_start);
+    let mut last_chunk_at = stream_start;
+    let mut last_progress_at = stream_start;
+    let mut ticker = tokio::time::interval(CHUNK_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // consume immediate t=0 tick
+
+    loop {
+        let next_chunk = {
+            let mut chunk_fut = std::pin::pin!(resp.chunk());
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut chunk_fut => break res,
+                    _ = ticker.tick() => {
+                        let now = Instant::now();
+                        let action = speed_guard.record(now, 0);
+                        if now.saturating_duration_since(last_chunk_at) >= HARD_STALL_TIMEOUT {
+                            let reason = format!("{source_label} 下载超时");
+                            tracing::warn!("self-update stream chunk timed out: {source_label}");
+                            return ChannelAttemptOutcome::Failed { reason };
+                        }
+                        if enforce_speed_guard {
+                            if let SpeedGuardAction::SwitchChannel { speed_bps, slow_for } = action {
+                                let remaining = expected_size.saturating_sub(buf.len() as u64);
+                                if remaining > speed_bps {
+                                    let avg_speed_bps = speed_guard.average_speed_bps(now);
+                                    tracing::warn!(
+                                        "self-update {kind_label} channel {source_label} stalled/slow ({} < 200 KB/s for {:.1}s, downloaded {}/{}); switching channel",
+                                        format_speed(speed_bps),
+                                        slow_for.as_secs_f64(),
+                                        buf.len(),
+                                        expected_size
+                                    );
+                                    return ChannelAttemptOutcome::TooSlow {
+                                        last_speed_bps: speed_bps,
+                                        avg_speed_bps,
+                                        slow_for,
+                                    };
+                                }
+                            }
+                        }
+                        if now.saturating_duration_since(last_progress_at)
+                            >= Duration::from_millis(500)
+                        {
+                            last_progress_at = now;
+                            let speed_bps = match action {
+                                SpeedGuardAction::Continue { speed_bps }
+                                | SpeedGuardAction::SwitchChannel { speed_bps, .. } => speed_bps,
+                            };
+                            let mb = buf.len() as f64 / (1024.0 * 1024.0);
+                            let total_mb = expected_size as f64 / (1024.0 * 1024.0);
+                            on_progress(
+                                last_pct,
+                                format!(
+                                    "正在从 {source_label} 下载{kind_label} ({mb:.1} / {total_mb:.1} MB · {})...",
+                                    format_speed(speed_bps)
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        match next_chunk {
+            Ok(Some(chunk)) => {
+                if (buf.len() as u64).saturating_add(chunk.len() as u64) > expected_size {
+                    let reason = format!("{source_label} 数据流超出签名大小上限，疑似劫持已中止");
+                    tracing::warn!("self-update overflow rejected: {reason}");
+                    return ChannelAttemptOutcome::Failed { reason };
+                }
+                buf.extend_from_slice(&chunk);
+                let now = Instant::now();
+                last_chunk_at = now;
+                let action = speed_guard.record(now, chunk.len());
+                let speed_bps = match action {
+                    SpeedGuardAction::Continue { speed_bps }
+                    | SpeedGuardAction::SwitchChannel { speed_bps, .. } => speed_bps,
+                };
+
+                let pct = (((buf.len() as u64) * (pct_end as u64)) / expected_size.max(1))
+                    .clamp(3, pct_end as u64) as i32;
+                if pct > last_pct
+                    || now.saturating_duration_since(last_progress_at)
+                        >= Duration::from_millis(500)
+                {
+                    last_pct = last_pct.max(pct);
+                    last_progress_at = now;
+                    let mb = buf.len() as f64 / (1024.0 * 1024.0);
+                    let total_mb = expected_size as f64 / (1024.0 * 1024.0);
+                    let speed_suffix =
+                        if now.saturating_duration_since(stream_start) >= SPEED_INITIAL_EVAL_DELAY {
+                            format!(" · {}", format_speed(speed_bps))
+                        } else {
+                            String::new()
+                        };
+                    on_progress(
+                        pct,
+                        format!(
+                            "正在从 {source_label} 下载{kind_label} ({mb:.1} / {total_mb:.1} MB{speed_suffix})..."
+                        ),
+                    );
+                }
+
+                if enforce_speed_guard {
+                    if let SpeedGuardAction::SwitchChannel { speed_bps, slow_for } = action {
+                        let remaining = expected_size.saturating_sub(buf.len() as u64);
+                        if remaining > speed_bps {
+                            let avg_speed_bps = speed_guard.average_speed_bps(now);
+                            tracing::warn!(
+                                "self-update {kind_label} channel {source_label} slow ({} < 200 KB/s for {:.1}s, downloaded {}/{}); switching channel",
+                                format_speed(speed_bps),
+                                slow_for.as_secs_f64(),
+                                buf.len(),
+                                expected_size
+                            );
+                            return ChannelAttemptOutcome::TooSlow {
+                                last_speed_bps: speed_bps,
+                                avg_speed_bps,
+                                slow_for,
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                let reason = format!("{source_label} 下载中断: {err}");
+                tracing::warn!("self-update stream error: {reason}");
+                return ChannelAttemptOutcome::Failed { reason };
+            }
+        }
+    }
+
+    if buf.len() as u64 != expected_size {
+        let reason = format!(
+            "{source_label} 字节长度不匹配（收到 {}，预期 {expected_size}）",
+            buf.len()
+        );
+        tracing::warn!("self-update length mismatch: {reason}");
+        return ChannelAttemptOutcome::Failed { reason };
+    }
+    let actual_sha256 = sha256_digest(&buf);
+    if !constant_time_eq_32(&actual_sha256, expected_sha256) {
+        let reason = format!(
+            "{source_label} SHA-256 指纹不匹配（实际 {:.16}..，预期 {:.16}..）",
+            hex::encode(actual_sha256),
+            hex::encode(expected_sha256)
+        );
+        tracing::warn!("self-update hash mismatch rejected: {reason}");
+        return ChannelAttemptOutcome::Failed { reason };
+    }
+
+    ChannelAttemptOutcome::Verified(buf)
+}
+
 async fn download_verified_payload(
     client: &reqwest::Client,
     canonical_url: &str,
@@ -1026,110 +1676,149 @@ async fn download_verified_payload(
     on_progress: &(impl Fn(i32, String) + Send + Sync),
 ) -> anyhow::Result<Vec<u8>> {
     let candidates = mirror_download_candidates(canonical_url);
+    let (github_label, github_url) = &candidates[0];
+    let mirrors = &candidates[1..];
     let mut last_err = format!("所有下载源均失败或未通过 {kind_label} 安全校验");
 
-    for (source_label, url) in &candidates {
-        on_progress(
-            2,
-            format!("正在连接 {source_label} 下载{kind_label}（全程保持远控连接）..."),
-        );
-        let resp = match tokio::time::timeout(Duration::from_secs(15), client.get(url).send()).await
-        {
-            Ok(Ok(r)) if r.status().is_success() => r,
-            Ok(Ok(r)) => {
-                last_err = format!("{source_label} 返回 HTTP {}", r.status());
-                tracing::warn!("self-update {kind_label} candidate failed: {last_err}");
-                continue;
-            }
-            Ok(Err(err)) => {
-                last_err = format!("{source_label} 连接失败: {err}");
-                tracing::warn!("self-update {kind_label} candidate failed: {last_err}");
-                continue;
-            }
-            Err(_) => {
-                last_err = format!("{source_label} 连接超时");
-                tracing::warn!("self-update {kind_label} candidate timed out: {source_label}");
-                continue;
-            }
+    // Track reachable-but-slow channels `(label, url, avg_speed_bps)` so if the user's entire
+    // network connection is physically `< 200 KB/s`, Stage 3 still completes cleanly on the
+    // fastest observed channel instead of failing out.
+    let mut slow_fallbacks: Vec<(&'static str, String, u64)> = Vec::new();
+
+    // ── Stage 1: Default official GitHub channel (always attempted first) ────────────────
+    match attempt_channel_download(
+        client,
+        github_label,
+        github_url,
+        expected_size,
+        expected_sha256,
+        kind_label,
+        pct_end,
+        GITHUB_CONNECT_TIMEOUT,
+        true,
+        None,
+        on_progress,
+    )
+    .await
+    {
+        ChannelAttemptOutcome::Verified(bytes) => return Ok(bytes),
+        ChannelAttemptOutcome::TooSlow {
+            last_speed_bps,
+            avg_speed_bps,
+            slow_for,
+        } => {
+            last_err = format!(
+                "{github_label} 下载速度持续 {:.1} 秒低于 200 KB/s（当前 {}）",
+                slow_for.as_secs_f64(),
+                format_speed(last_speed_bps)
+            );
+            slow_fallbacks.push((*github_label, github_url.clone(), avg_speed_bps));
+            on_progress(
+                2,
+                format!(
+                    "{github_label} 速度低于 200 KB/s（{}）已持续 3 秒，正在并行测速并切换更快的镜像通道...",
+                    format_speed(last_speed_bps)
+                ),
+            );
+        }
+        ChannelAttemptOutcome::Failed { reason } => {
+            last_err = reason;
+            on_progress(
+                2,
+                format!("{github_label} 暂不可用，正在并行测速选择更快的镜像通道..."),
+            );
+        }
+    }
+
+    // ── Stage 2: Parallel mirror speed probe + fastest-first mirror download ─────────────
+    let ranked_mirrors = probe_and_rank_mirrors(client, mirrors, expected_size).await;
+    for (pos, ranked) in ranked_mirrors.iter().enumerate() {
+        let (mirror_label, mirror_url) = &mirrors[ranked.mirror_idx];
+        let is_last_mirror = pos + 1 >= ranked_mirrors.len();
+        let prefix = match ranked.probed_bps {
+            Some(bps) if pos == 0 => format!("已选定更快镜像（测速 {}）", format_speed(bps)),
+            Some(bps) => format!("已切换备用镜像（测速 {}）", format_speed(bps)),
+            None => "已切换备用镜像".to_string(),
         };
 
-        if let Some(cl) = response_declared_length(&resp).filter(|&n| n > 0) {
-            if cl != expected_size {
+        // Enforce the `< 200 KB/s` for `>= 3 s` guard while other mirrors remain or an earlier
+        // reachable channel could be faster in Stage 3; relax on the sole remaining mirror when
+        // no earlier channel succeeded in transferring bytes.
+        let enforce_guard = !is_last_mirror || !slow_fallbacks.is_empty();
+
+        match attempt_channel_download(
+            client,
+            mirror_label,
+            mirror_url,
+            expected_size,
+            expected_sha256,
+            kind_label,
+            pct_end,
+            MIRROR_CONNECT_TIMEOUT,
+            enforce_guard,
+            Some(&prefix),
+            on_progress,
+        )
+        .await
+        {
+            ChannelAttemptOutcome::Verified(bytes) => return Ok(bytes),
+            ChannelAttemptOutcome::TooSlow {
+                last_speed_bps,
+                avg_speed_bps,
+                slow_for,
+            } => {
                 last_err = format!(
-                    "{source_label} 响应大小与签名预期不一致（响应 {cl}，预期 {expected_size}），已拒绝以防劫持"
+                    "{mirror_label} 下载速度持续 {:.1} 秒低于 200 KB/s（当前 {}）",
+                    slow_for.as_secs_f64(),
+                    format_speed(last_speed_bps)
                 );
-                tracing::warn!("self-update anti-hijack rejected candidate: {last_err}");
-                continue;
-            }
-        }
-
-        let mut buf = Vec::with_capacity(expected_size as usize);
-        let mut resp = resp;
-        let mut last_pct = 2i32;
-        let mut stream_ok = true;
-
-        loop {
-            match tokio::time::timeout(Duration::from_secs(20), resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    if (buf.len() as u64).saturating_add(chunk.len() as u64) > expected_size {
-                        last_err = format!("{source_label} 数据流超出签名大小上限，疑似劫持已中止");
-                        tracing::warn!("self-update overflow rejected: {last_err}");
-                        stream_ok = false;
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk);
-                    let pct = (((buf.len() as u64) * (pct_end as u64)) / expected_size.max(1))
-                        .clamp(3, pct_end as u64) as i32;
-                    if pct > last_pct {
-                        last_pct = pct;
-                        let mb = buf.len() as f64 / (1024.0 * 1024.0);
-                        let total_mb = expected_size as f64 / (1024.0 * 1024.0);
-                        on_progress(
-                            pct,
-                            format!(
-                                "正在从 {source_label} 下载{kind_label} ({mb:.1} / {total_mb:.1} MB)..."
-                            ),
-                        );
-                    }
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(err)) => {
-                    last_err = format!("{source_label} 下载中断: {err}");
-                    tracing::warn!("self-update stream error: {last_err}");
-                    stream_ok = false;
-                    break;
-                }
-                Err(_) => {
-                    last_err = format!("{source_label} 下载超时");
-                    tracing::warn!("self-update stream chunk timed out: {source_label}");
-                    stream_ok = false;
-                    break;
+                slow_fallbacks.push((*mirror_label, mirror_url.clone(), avg_speed_bps));
+                if !is_last_mirror {
+                    on_progress(
+                        2,
+                        format!(
+                            "{mirror_label} 速度低于 200 KB/s（{}）已持续 3 秒，正在切换下一个更快镜像...",
+                            format_speed(last_speed_bps)
+                        ),
+                    );
                 }
             }
+            ChannelAttemptOutcome::Failed { reason } => {
+                last_err = reason;
+            }
         }
+    }
 
-        if !stream_ok {
-            continue;
-        }
-        if buf.len() as u64 != expected_size {
-            last_err = format!(
-                "{source_label} 字节长度不匹配（收到 {}，预期 {expected_size}）",
-                buf.len()
+    // ── Stage 3: Low-bandwidth ISP safety net ────────────────────────────────────────────
+    if !slow_fallbacks.is_empty() {
+        slow_fallbacks.sort_by(|a, b| b.2.cmp(&a.2));
+        for (label, url, observed_bps) in slow_fallbacks {
+            let prefix = format!(
+                "当前网络带宽低于 200 KB/s，已锁定最稳通道（平均 {}）",
+                format_speed(observed_bps)
             );
-            tracing::warn!("self-update length mismatch: {last_err}");
-            continue;
+            match attempt_channel_download(
+                client,
+                label,
+                &url,
+                expected_size,
+                expected_sha256,
+                kind_label,
+                pct_end,
+                MIRROR_CONNECT_TIMEOUT,
+                false,
+                Some(&prefix),
+                on_progress,
+            )
+            .await
+            {
+                ChannelAttemptOutcome::Verified(bytes) => return Ok(bytes),
+                ChannelAttemptOutcome::Failed { reason } => {
+                    last_err = reason;
+                }
+                ChannelAttemptOutcome::TooSlow { .. } => {}
+            }
         }
-        let actual_sha256 = sha256_digest(&buf);
-        if !constant_time_eq_32(&actual_sha256, expected_sha256) {
-            last_err = format!(
-                "{source_label} SHA-256 指纹不匹配（实际 {:.16}..，预期 {:.16}..）",
-                hex::encode(actual_sha256),
-                hex::encode(expected_sha256)
-            );
-            tracing::warn!("self-update hash mismatch rejected: {last_err}");
-            continue;
-        }
-        return Ok(buf);
     }
 
     anyhow::bail!("{last_err}")
@@ -1201,7 +1890,7 @@ pub async fn download_and_apply_update(
         info.delta.is_some()
     );
 
-    let client = build_http_client(10, None)?;
+    let client = build_http_client(8, None)?;
     let mut verified_bytes: Option<Vec<u8>> = None;
 
     // Fast path: Ed25519-signed differential update (AEPATCH1: bidiff + Brotli).
@@ -1980,5 +2669,236 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_mirror_download_candidates_defaults_to_github_first() {
+        let canonical = canonical_asset_url("v0.2.165", GITHUB_RELEASE_ASSET_NAME);
+        let candidates = mirror_download_candidates(&canonical);
+        assert_eq!(candidates[0].0, "GitHub 官方源");
+        assert_eq!(candidates[0].1, canonical);
+        assert!(candidates.len() >= 4);
+        for (label, url) in &candidates[1..] {
+            assert!(!label.is_empty());
+            assert!(url.starts_with("https://"), "mirror must be HTTPS: {url}");
+            assert!(url.ends_with(&canonical), "mirror must wrap canonical url: {url}");
+        }
+    }
+
+    #[test]
+    fn test_speed_guard_triggers_switch_after_3s_below_200kbps() {
+        let t0 = Instant::now();
+        let mut guard = DownloadSpeedGuard::new(t0);
+
+        // Steady 100 KB/s (10 KB every 100 ms): must stay Continue through 2.9 s, then switch at 3.0 s.
+        for step in 1..=29 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let action = guard.record(now, 10 * 1024);
+            assert!(
+                matches!(action, SpeedGuardAction::Continue { .. }),
+                "should not switch early at {} ms: {:?}",
+                step * 100,
+                action
+            );
+        }
+
+        let action_3s = guard.record(t0 + Duration::from_secs(3), 10 * 1024);
+        match action_3s {
+            SpeedGuardAction::SwitchChannel {
+                speed_bps,
+                slow_for,
+            } => {
+                assert!(speed_bps < MIN_ACCEPTABLE_DOWNLOAD_SPEED_BPS);
+                assert!(slow_for >= SLOW_SPEED_SWITCH_AFTER);
+            }
+            other => panic!("expected SwitchChannel at 3.0 s, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_speed_guard_triggers_switch_on_zero_byte_stall() {
+        let t0 = Instant::now();
+        let mut guard = DownloadSpeedGuard::new(t0);
+
+        for ms in [500u64, 1000, 1500, 2000, 2500] {
+            let action = guard.record(t0 + Duration::from_millis(ms), 0);
+            assert!(
+                matches!(action, SpeedGuardAction::Continue { speed_bps: 0 }),
+                "unexpected action at {ms} ms: {action:?}"
+            );
+        }
+
+        let action_3s = guard.record(t0 + Duration::from_secs(3), 0);
+        assert_eq!(
+            action_3s,
+            SpeedGuardAction::SwitchChannel {
+                speed_bps: 0,
+                slow_for: Duration::from_secs(3),
+            }
+        );
+    }
+
+    #[test]
+    fn test_speed_guard_keeps_github_when_speed_meets_200kbps() {
+        let t0 = Instant::now();
+        let mut guard = DownloadSpeedGuard::new(t0);
+
+        // Steady 250 KB/s (25 KB every 100 ms) for 6 full seconds: must never trigger switch.
+        for step in 1..=60 {
+            let now = t0 + Duration::from_millis(step * 100);
+            let action = guard.record(now, 25 * 1024);
+            assert!(
+                matches!(action, SpeedGuardAction::Continue { .. }),
+                "fast channel must not switch at {} ms: {:?}",
+                step * 100,
+                action
+            );
+        }
+    }
+
+    #[test]
+    fn test_speed_guard_resets_after_recovery_then_triggers_on_new_slow_spell() {
+        let t0 = Instant::now();
+        let mut guard = DownloadSpeedGuard::new(t0);
+
+        // 2.0 s of 100 KB/s (< 3 s -> no switch yet).
+        for step in 1..=20 {
+            let now = t0 + Duration::from_millis(step * 100);
+            assert!(matches!(
+                guard.record(now, 10 * 1024),
+                SpeedGuardAction::Continue { .. }
+            ));
+        }
+
+        // Recover to 400 KB/s for 1.5 s (t = 2.1 s .. 3.5 s) -> clears slow timer.
+        for step in 21..=35 {
+            let now = t0 + Duration::from_millis(step * 100);
+            assert!(matches!(
+                guard.record(now, 40 * 1024),
+                SpeedGuardAction::Continue { .. }
+            ));
+        }
+
+        // Drop back to 80 KB/s (8 KB every 100 ms): must survive the first 2.9 s of the new slow
+        // period and then switch once the new slow spell sustains >= 3.0 s.
+        let mut switched_at_ms = None;
+        for step in 36..=80 {
+            let now = t0 + Duration::from_millis(step * 100);
+            if matches!(
+                guard.record(now, 8 * 1024),
+                SpeedGuardAction::SwitchChannel { .. }
+            ) {
+                switched_at_ms = Some(step * 100);
+                break;
+            }
+        }
+        let switched_at = switched_at_ms.expect("second slow spell must trigger SwitchChannel");
+        assert!(
+            switched_at >= 6500,
+            "slow timer should have reset after recovery, switched too early at {switched_at} ms"
+        );
+    }
+
+    #[test]
+    fn test_speed_guard_resists_bursty_slow_chunk_aliasing() {
+        let t0 = Instant::now();
+        let mut guard = DownloadSpeedGuard::new(t0);
+
+        // 128 KB burst every 800 ms = true 160 KB/s (< 200 KB/s), interleaved with 100 ms ticks.
+        let mut switched = false;
+        for step in 1..=50 {
+            let ms = step * 100;
+            let bytes = if ms % 800 == 0 { 128 * 1024 } else { 0 };
+            if matches!(
+                guard.record(t0 + Duration::from_millis(ms), bytes),
+                SpeedGuardAction::SwitchChannel { .. }
+            ) {
+                switched = true;
+                break;
+            }
+        }
+        assert!(
+            switched,
+            "bursty 160 KB/s stream must not evade slow-speed switch via 1 s window aliasing"
+        );
+    }
+
+    #[test]
+    fn test_rank_mirror_order_prefers_fastest_and_excludes_hijacked() {
+        let ranked = rank_mirror_order(
+            4,
+            vec![
+                MirrorProbeResult {
+                    mirror_idx: 0,
+                    effective_bps: 450 * 1024,
+                    ttfb_ms: 180,
+                },
+                MirrorProbeResult {
+                    mirror_idx: 1,
+                    effective_bps: 3 * 1024 * 1024,
+                    ttfb_ms: 110,
+                },
+                MirrorProbeResult {
+                    mirror_idx: 2,
+                    effective_bps: 3 * 1024 * 1024,
+                    ttfb_ms: 65,
+                },
+            ],
+            &[true, true, true, false],
+            &[false, false, false, false],
+        );
+        // Mirror 2 ties Mirror 1 on throughput (3 MB/s) and wins on lower TTFB (65 ms < 110 ms).
+        // Mirror 3 was cancelled early during grace window and remains as secondary fallback.
+        assert_eq!(
+            ranked,
+            vec![
+                RankedMirror {
+                    mirror_idx: 2,
+                    probed_bps: Some(3 * 1024 * 1024),
+                },
+                RankedMirror {
+                    mirror_idx: 1,
+                    probed_bps: Some(3 * 1024 * 1024),
+                },
+                RankedMirror {
+                    mirror_idx: 0,
+                    probed_bps: Some(450 * 1024),
+                },
+                RankedMirror {
+                    mirror_idx: 3,
+                    probed_bps: None,
+                },
+            ]
+        );
+
+        // When all probes fail, hard-rejected (hijacked) mirrors must still be excluded.
+        let fallback_only = rank_mirror_order(
+            3,
+            Vec::new(),
+            &[true, true, true],
+            &[true, false, false],
+        );
+        assert_eq!(
+            fallback_only,
+            vec![
+                RankedMirror {
+                    mirror_idx: 1,
+                    probed_bps: None,
+                },
+                RankedMirror {
+                    mirror_idx: 2,
+                    probed_bps: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_format_speed() {
+        assert_eq!(format_speed(0), "0 KB/s");
+        assert_eq!(format_speed(5 * 1024 + 512), "5.5 KB/s");
+        assert_eq!(format_speed(180 * 1024), "180 KB/s");
+        assert_eq!(format_speed(200 * 1024), "200 KB/s");
+        assert_eq!(format_speed(3 * 1024 * 1024 + 512 * 1024), "3.5 MB/s");
     }
 }

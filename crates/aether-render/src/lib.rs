@@ -1160,7 +1160,84 @@ pub fn estimate_initial_viewport_size(host_w: u32, host_h: u32) -> Option<(u32, 
             .min(f64::from((mon_h as u32).saturating_sub(top_px).max(180))) as u32;
         Some((win_w, win_h))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(dead_code)]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CgPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CgSize {
+            width: f64,
+            height: f64,
+        }
+        #[allow(dead_code)]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CgRect {
+            origin: CgPoint,
+            size: CgSize,
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGMainDisplayID() -> u32;
+            fn CGDisplayBounds(display: u32) -> CgRect;
+            fn CGDisplayCopyDisplayMode(display: u32) -> *mut std::ffi::c_void;
+            fn CGDisplayModeGetPixelWidth(mode: *mut std::ffi::c_void) -> usize;
+            fn CGDisplayModeGetPixelHeight(mode: *mut std::ffi::c_void) -> usize;
+            fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+        }
+        if host_w < 2 || host_h < 2 {
+            return None;
+        }
+        let (mon_w, mon_h, scale_factor) = unsafe {
+            let id = CGMainDisplayID();
+            let b = CGDisplayBounds(id);
+            let mode = CGDisplayCopyDisplayMode(id);
+            let (pw, ph) = if !mode.is_null() {
+                let w = CGDisplayModeGetPixelWidth(mode) as f64;
+                let h = CGDisplayModeGetPixelHeight(mode) as f64;
+                CGDisplayModeRelease(mode);
+                (w, h)
+            } else {
+                (b.size.width, b.size.height)
+            };
+            let sf = if b.size.width >= 1.0 && pw >= b.size.width {
+                (pw / b.size.width).clamp(1.0, 3.0)
+            } else {
+                1.0
+            };
+            (pw.round() as u32, ph.round() as u32, sf)
+        };
+        if mon_w == 0 || mon_h == 0 {
+            return None;
+        }
+        let hw = f64::from(host_w);
+        let hh = f64::from(host_h);
+        let top_px = overlay::top_bar_height_px((scale_factor as f32).clamp(1.0, 2.25));
+        let max_w = f64::from(mon_w) * 0.88;
+        let max_h = (f64::from(mon_h) * 0.84 - f64::from(top_px)).max(180.0);
+        let mut k = scale_factor.floor();
+        while k > 1.0 && (hw * k > max_w || hh * k > max_h) {
+            k -= 1.0;
+        }
+        let fit = if hw * k <= max_w && hh * k <= max_h {
+            k
+        } else {
+            (max_w / hw).min(max_h / hh)
+        };
+        let win_w = (hw * fit).round().max(320.0).min(f64::from(mon_w)) as u32;
+        let win_h = (hh * fit)
+            .round()
+            .max(180.0)
+            .min(f64::from(mon_h.saturating_sub(top_px).max(180))) as u32;
+        Some((win_w, win_h))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (host_w, host_h);
         None
