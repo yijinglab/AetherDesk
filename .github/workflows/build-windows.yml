@@ -405,7 +405,7 @@ jobs:
   build-macos:
     name: Build macOS Intel x64 & Apple Silicon arm64 (macOS 12.3+)
     if: startsWith(github.ref, 'refs/tags/v') || !contains(github.event.head_commit.message, '[notes-only]')
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.3"
       CMAKE_OSX_DEPLOYMENT_TARGET: "12.3"
