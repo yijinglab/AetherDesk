@@ -4256,10 +4256,13 @@ impl ViewportApp {
                                 let sz = m.size();
                                 (sz.width, sz.height)
                             })
-                            .unwrap_or((gpu.config.width, gpu.config.height))
+                            .unwrap_or((gpu.surface_config.width, gpu.surface_config.height))
                     } else {
                         let top_bar = overlay::effective_top_bar_height_px(scale as f32, false);
-                        (gpu.config.width, gpu.config.height.saturating_sub(top_bar))
+                        (
+                            gpu.surface_config.width,
+                            gpu.surface_config.height.saturating_sub(top_bar),
+                        )
                     };
                     let w = (raw_w.clamp(640, 7680) & !1).max(640);
                     let h = (raw_h.clamp(480, 4320) & !1).max(480);
