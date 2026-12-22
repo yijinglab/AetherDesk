@@ -1,6 +1,6 @@
 # Maintainer: yijinglab <https://github.com/yijinglab/AetherDesk>
 pkgname=aetherdesk-bin
-pkgver=0.2.163
+pkgver=0.2.164
 pkgrel=1
 pkgdesc="Zero-Trust Low-Latency P2P Remote Desktop (AV1/HEVC/H.264, Wayland/Niri/X11)"
 arch=('x86_64')
@@ -14,6 +14,7 @@ optdepends=(
     'gst-plugin-pipewire: xdg-desktop-portal PipeWire ScreenCast capture'
     'pipewire-pulse: desktop audio playback & loopback streaming'
     'xdg-desktop-portal-gnome: GNOME & Niri ScreenCast portal backend'
+    'libei: low-latency Wayland RemoteDesktop EIS input channel'
     'noto-fonts-cjk: crisp Chinese/CJK UI typography in remote viewport'
 )
 source=("https://github.com/yijinglab/AetherDesk/releases/download/v${pkgver}/aetherdesk-linux-x86_64.tar.gz")
