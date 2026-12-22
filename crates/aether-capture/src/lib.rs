@@ -4,6 +4,7 @@ use std::time::Instant;
 pub mod cursor_icon;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod cursor_vis;
+pub mod dirty_area;
 
 #[cfg(target_os = "windows")]
 mod win_dxgi;

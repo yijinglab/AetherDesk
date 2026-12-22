@@ -559,7 +559,93 @@ impl Drop for D3d11LockGuard {
     }
 }
 
-/// Handle to a VRAM-resident desktop `BGRA` texture on the display adapter's `ID3D11Device`.
+/// Queries the active Windows 11/10 HDR SDR-content white level scale (`W = sdr_white_nits / 80.0`)
+/// for the display output identified by GDI name (`\\.\DISPLAYn`). Returns `1.0` (80 nits) when
+/// SDR mode is active or the OS query is unavailable.
+fn query_monitor_sdr_white_scale(device_name: &str) -> f32 {
+    use windows::Win32::Devices::Display::{
+        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+    };
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL_RAW: i32 = 11;
+
+    #[repr(C)]
+    struct DisplayConfigSdrWhiteLevel {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        sdr_white_level: u32,
+    }
+
+    if device_name.is_empty() {
+        return 1.0;
+    }
+    unsafe {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            != ERROR_SUCCESS
+            || path_count == 0
+        {
+            return 1.0;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        ) != ERROR_SUCCESS
+        {
+            return 1.0;
+        }
+        paths.truncate(path_count as usize);
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0 {
+                let len = src_name
+                    .viewGdiDeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(src_name.viewGdiDeviceName.len());
+                let gdi = String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len]);
+                if gdi.eq_ignore_ascii_case(device_name) {
+                    let mut req = DisplayConfigSdrWhiteLevel {
+                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
+                                DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL_RAW,
+                            ),
+                            size: std::mem::size_of::<DisplayConfigSdrWhiteLevel>() as u32,
+                            adapterId: path.targetInfo.adapterId,
+                            id: path.targetInfo.id,
+                        },
+                        sdr_white_level: 1000,
+                    };
+                    if DisplayConfigGetDeviceInfo(&mut req.header) == 0 && req.sdr_white_level > 0 {
+                        return (req.sdr_white_level as f32 / 1000.0).clamp(1.0, 12.5);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    1.0
+}
+
+/// Handle to a VRAM-resident desktop `BGRA` (or HDR FP16) texture on the display adapter's `ID3D11Device`.
 #[derive(Debug, Clone)]
 pub struct GpuDesktopTexture {
     pub device: ID3D11Device,
@@ -567,6 +653,8 @@ pub struct GpuDesktopTexture {
     pub texture: Arc<ID3D11Texture2D>,
     pub adapter_luid: LUID,
     pub device_generation: u64,
+    /// Active monitor's Windows SDR white-level scale (`W = sdr_white_nits / 80.0`, default `1.0`).
+    pub sdr_white_scale: f32,
     staging_cache: Arc<Mutex<Option<ID3D11Texture2D>>>,
 }
 
@@ -586,6 +674,7 @@ impl GpuDesktopTexture {
                 &mut cache,
                 width,
                 height,
+                self.sdr_white_scale,
             )
         }
     }
@@ -837,6 +926,9 @@ pub struct DxgiCapturer {
     /// `true` when `OpenInputDesktop` is denied AND `DuplicateOutput` fails with `E_ACCESSDENIED`
     /// (non-SYSTEM GUI host while Windows Lock Screen / UAC Secure Desktop is active).
     secure_desktop_blocked: bool,
+    /// Cached Windows HDR SDR-content white level scale (`W = sdr_white_nits / 80.0`).
+    sdr_white_scale: f32,
+    last_sdr_white_poll_at: Instant,
 }
 
 fn output_desc_device_name(
@@ -979,6 +1071,8 @@ impl DxgiCapturer {
                                 );
                                 self.logged_emitted_vis = None;
                                 self.force_hcursor_refresh = true;
+                                self.sdr_white_scale = query_monitor_sdr_white_scale(&gdi_name);
+                                self.last_sdr_white_poll_at = Instant::now();
                                 tracing::info!(
                                     "DXGI switched output in-place on existing D3D11Device ({}x{}, zero encoder teardown); cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
                                     self.width,
@@ -1056,15 +1150,17 @@ impl DxgiCapturer {
         let (_, init_global_pos, _, init_flags) = query_global_win32_cursor_full();
         let (can_bake, is_virtual, trails, gdi_name, adapter_id) =
             classify_output_software_bake(&output);
+        let sdr_white_scale = query_monitor_sdr_white_scale(&gdi_name);
         tracing::info!(
-            "DXGI cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}",
+            "DXGI cursor policy on '{}': adapter='{}', virtual_output={}, pointer_trails={}, can_software_bake={}, mouse_present={}, cursor_flags=0x{:x}, sdr_white_scale={:.2}x",
             gdi_name,
             adapter_id,
             is_virtual,
             trails,
             can_bake,
             is_physical_mouse_present(),
-            init_flags
+            init_flags,
+            sdr_white_scale
         );
         Ok(Self {
             monitor_index: target_monitor_index,
@@ -1123,6 +1219,8 @@ impl DxgiCapturer {
             remote_input_since_no_dxgi: None,
             input_wake_pulsed: false,
             secure_desktop_blocked,
+            sdr_white_scale,
+            last_sdr_white_poll_at: now,
         })
     }
 
@@ -2082,6 +2180,7 @@ impl DxgiCapturer {
                     texture: ring_tex,
                     adapter_luid: self.adapter_luid,
                     device_generation: self.device_generation,
+                    sdr_white_scale: 1.0,
                     staging_cache: self.staging_cache.clone(),
                 };
                 return CapturedDesktopFrame {
@@ -2856,12 +2955,22 @@ impl DxgiCapturer {
                     self.context.CopyResource(&dst_res, &src_res);
                 }
             }
+            if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                && self.last_sdr_white_poll_at.elapsed() >= Duration::from_secs(5)
+            {
+                if let Ok(desc) = self.output.GetDesc() {
+                    let gdi_name = output_desc_device_name(&desc);
+                    self.sdr_white_scale = query_monitor_sdr_white_scale(&gdi_name);
+                }
+                self.last_sdr_white_poll_at = Instant::now();
+            }
             let gpu_handle = GpuDesktopTexture {
                 device: self.device.clone(),
                 context: self.context.clone(),
                 texture: ring_tex,
                 adapter_luid: self.adapter_luid,
                 device_generation: self.device_generation,
+                sdr_white_scale: self.sdr_white_scale,
                 staging_cache: self.staging_cache.clone(),
             };
             return Ok(CapturedDesktopFrame {
@@ -2889,6 +2998,7 @@ impl DxgiCapturer {
             &mut cache,
             src_desc.Width,
             src_desc.Height,
+            self.sdr_white_scale,
         )?;
         Ok(CapturedDesktopFrame {
             width: src_desc.Width,
@@ -3163,6 +3273,7 @@ unsafe fn read_texture_to_cpu(
     staging_slot: &mut Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
+    sdr_white_scale: f32,
 ) -> anyhow::Result<Bytes> {
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
     src_tex.GetDesc(&mut src_desc);
@@ -3238,25 +3349,54 @@ unsafe fn read_texture_to_cpu(
             }
         }
     } else if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        let f16_to_u8 = |bits: u16| -> u8 {
+        let f16_to_f32 = |bits: u16| -> f32 {
             let sign = (bits >> 15) & 1;
-            if sign != 0 { return 0; }
+            if sign != 0 {
+                return 0.0;
+            }
             let exp = ((bits >> 10) & 0x1F) as i32;
             let frac = (bits & 0x3FF) as f32;
-            let val = if exp == 0 {
+            if exp == 0 {
                 (frac / 1024.0) * 2f32.powi(-14)
             } else if exp == 31 {
-                1.0
+                if frac == 0.0 { 16.0 } else { 0.0 }
             } else {
                 (1.0 + frac / 1024.0) * 2f32.powi(exp - 15)
-            };
-            let mapped = (val / (1.0 + val)).clamp(0.0, 1.0).powf(1.0 / 2.2);
-            (mapped * 255.0 + 0.5) as u8
+            }
         };
+        let linear_to_srgb8 = |v: f32| -> u8 {
+            let x = v.clamp(0.0, 1.0);
+            let srgb = if x <= 0.0031308 {
+                12.92 * x
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+        };
+        let inv_w = 1.0 / sdr_white_scale.clamp(1.0, 12.5);
+        const KNEE: f32 = 0.96;
+        const HEADROOM: f32 = 1.0 - KNEE;
         for row in 0..h {
-            let row_u16 = std::slice::from_raw_parts(base_ptr.add(row * row_pitch).cast::<u16>(), w * 4);
+            let row_u16 =
+                std::slice::from_raw_parts(base_ptr.add(row * row_pitch).cast::<u16>(), w * 4);
             for px in row_u16.chunks_exact(4) {
-                tight_buf.extend_from_slice(&[f16_to_u8(px[2]), f16_to_u8(px[1]), f16_to_u8(px[0]), 255]);
+                let xr = f16_to_f32(px[0]) * inv_w;
+                let xg = f16_to_f32(px[1]) * inv_w;
+                let xb = f16_to_f32(px[2]) * inv_w;
+                let peak = xr.max(xg).max(xb);
+                let scale = if peak <= KNEE {
+                    1.0
+                } else {
+                    let excess = peak - KNEE;
+                    let mapped_peak = KNEE + HEADROOM * (excess / (excess + HEADROOM));
+                    mapped_peak / peak
+                };
+                tight_buf.extend_from_slice(&[
+                    linear_to_srgb8(xb * scale),
+                    linear_to_srgb8(xg * scale),
+                    linear_to_srgb8(xr * scale),
+                    255,
+                ]);
             }
         }
     } else if row_pitch == tight_stride {

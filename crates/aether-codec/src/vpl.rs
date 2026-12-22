@@ -655,8 +655,9 @@ impl VplEncoder {
                 let mut co1 = Self::build_co1();
                 let mut co2 = Self::build_co2(false, false, is_high_res, is_arc_dgpu);
                 let mut co3 = Self::build_co3(is_high_res, ext_tier >= 4);
+                let mut vsi = mfxExtVideoSignalInfo::default();
                 let mut ext_ptrs =
-                    Self::collect_ext_ptrs(codec, ext_tier, &mut co1, &mut co2, &mut co3);
+                    Self::collect_ext_ptrs(codec, ext_tier, &mut co1, &mut co2, &mut co3, &mut vsi);
 
                 let mut par = Self::build_video_param(
                     codec,
@@ -701,12 +702,14 @@ impl VplEncoder {
                     let mut q_co1 = co1;
                     let mut q_co2 = co2;
                     let mut q_co3 = co3;
+                    let mut q_vsi = vsi;
                     let mut q_exts = Self::collect_ext_ptrs(
                         codec,
                         ext_tier,
                         &mut q_co1,
                         &mut q_co2,
                         &mut q_co3,
+                        &mut q_vsi,
                     );
                     queried.ExtParam = if q_exts.is_empty() {
                         std::ptr::null_mut()
@@ -907,8 +910,15 @@ impl VplEncoder {
             let mut co2 =
                 Self::build_co2(self.qp_cap_released, false, is_high_res, self.is_arc_dgpu);
             let mut co3 = Self::build_co3(is_high_res, self.ext_tier >= 4);
-            let mut ext_ptrs =
-                Self::collect_ext_ptrs(self.codec, self.ext_tier, &mut co1, &mut co2, &mut co3);
+            let mut vsi = mfxExtVideoSignalInfo::default();
+            let mut ext_ptrs = Self::collect_ext_ptrs(
+                self.codec,
+                self.ext_tier,
+                &mut co1,
+                &mut co2,
+                &mut co3,
+                &mut vsi,
+            );
             let mut par = Self::build_video_param(
                 self.codec,
                 self.width,
@@ -1138,15 +1148,17 @@ impl VplEncoder {
         co1: &mut mfxExtCodingOption,
         co2: &mut mfxExtCodingOption2,
         co3: &mut mfxExtCodingOption3,
+        vsi: &mut mfxExtVideoSignalInfo,
     ) -> Vec<*mut mfxExtBuffer> {
         // Per FFmpeg `libavcodec/qsvenc.c`, `co1` (`MaxDecFrameBuffering`, `PicTimingSEI`,
         // `NalHrdConformance`) is AVC-only — attaching `co1` to `MFX_CODEC_HEVC` causes Intel UHD
         // HEVC VDENC to reject `MFXVideoENCODE_Init`, dropping `co2` (`RepeatPPS=ON`) and `co3`
-        // (`GPB=OFF`)! Keep HEVC strictly on `co2 + co3`.
+        // (`GPB=OFF`)! Keep HEVC strictly on `co2 + co3` (plus BT.709 CICP `vsi` at tier 3/4).
         match (codec, ext_tier) {
             (VideoCodec::Hevc, 3 | 4) => vec![
                 (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
                 (co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer,
+                (vsi as *mut mfxExtVideoSignalInfo) as *mut mfxExtBuffer,
             ],
             (VideoCodec::Hevc, 2) => vec![(co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer],
             (VideoCodec::Hevc, 1) => vec![(co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer],
@@ -1154,6 +1166,7 @@ impl VplEncoder {
                 (co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer,
                 (co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
                 (co3 as *mut mfxExtCodingOption3) as *mut mfxExtBuffer,
+                (vsi as *mut mfxExtVideoSignalInfo) as *mut mfxExtBuffer,
             ],
             (VideoCodec::H264, 2) => vec![
                 (co1 as *mut mfxExtCodingOption) as *mut mfxExtBuffer,

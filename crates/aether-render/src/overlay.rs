@@ -5142,7 +5142,7 @@ fn draw_control_popover(
         + (sec_h + seg_h + sc(10, s)) // Scale 4-segment control
         + (seg_h + sc(10, s)) // Inline FPS segmented control
         + sc(11, s) // Hairline divider
-        + (toggle_h * 8 + sc(3, s) * 7 + vdd_sub_extra + clip_pull_extra + sc(8, s)) // 8 Toggle switch rows + optional VDD specs + optional lazy clipboard pull chip
+        + (toggle_h * 9 + sc(3, s) * 8 + vdd_sub_extra + clip_pull_extra + sc(8, s)) // 9 Toggle switch rows + optional VDD specs + optional lazy clipboard pull chip
         + sc(11, s) // Hairline divider
         + (sec_h + rh * 3 + sc(6, s) * 2) // System shortcut ghost chips + diagnostic export
         + sc(14, s);
@@ -5888,7 +5888,11 @@ fn draw_control_popover(
             false,
             TEXT_MUTED,
         );
-        let vdd_ctrl_w = sc(224, s).min(sub_inner.saturating_sub(sc(74, s)));
+        let vdd_ctrl_w = sc(244, s).min(sub_inner.saturating_sub(sc(66, s)));
+        let is_preset_vdd = matches!(
+            state.vdd_dims,
+            (3840, 2160) | (2560, 1440) | (1920, 1080)
+        );
         let vdd_res_items = [
             SegItem {
                 label: "4K",
@@ -5910,6 +5914,13 @@ fn draw_control_popover(
                 enabled: true,
                 mono: true,
                 action: OverlayClick::SetVddRes(1920, 1080),
+            },
+            SegItem {
+                label: "匹配屏",
+                active: !is_preset_vdd,
+                enabled: true,
+                mono: false,
+                action: OverlayClick::MatchViewerScreen,
             },
         ];
         draw_segmented_control(
@@ -6052,6 +6063,27 @@ fn draw_control_popover(
         f_kbd,
         hover,
         OverlayClick::ToggleSysKeyGrab,
+    );
+    cy += toggle_h + sc(3, s);
+
+    draw_toggle_row(
+        buf,
+        te,
+        &mut state.hits,
+        w,
+        h,
+        s,
+        px + pad,
+        cy,
+        inner_w,
+        toggle_h,
+        "Ctrl ⇄ Cmd 互换",
+        Some("跨系统键位"),
+        state.swap_ctrl_cmd,
+        f_md,
+        f_kbd,
+        hover,
+        OverlayClick::ToggleSwapCtrlCmd,
     );
     cy += toggle_h + sc(3, s);
 
@@ -8093,9 +8125,11 @@ mod tests {
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleVdd)),
             find_target_center(&st, |a| matches!(a, OverlayClick::RemoveVdd)),
             find_target_center(&st, |a| matches!(a, OverlayClick::SetVddRes(3840, 2160))),
+            find_target_center(&st, |a| matches!(a, OverlayClick::MatchViewerScreen)),
             find_target_center(&st, |a| matches!(a, OverlayClick::SetVddDpi(200))),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleRelativeMouse)),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleSysKeyGrab)),
+            find_target_center(&st, |a| matches!(a, OverlayClick::ToggleSwapCtrlCmd)),
             find_target_center(&st, |a| matches!(a, OverlayClick::ToggleClipboardSync)),
             find_target_center(&st, |a| matches!(a, OverlayClick::SendCtrlAltDel)),
         ] {

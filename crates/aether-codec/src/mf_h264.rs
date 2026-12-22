@@ -35,7 +35,8 @@ use windows::{
             MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
             MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFNominalRange_16_235,
             MFStartup, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-            MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
+            MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601,
+            MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize,
             CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
             CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
             CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -54,7 +55,8 @@ use windows::{
             MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
             MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
             MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
-            MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
+            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+            MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
             MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
         },
         System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
@@ -481,6 +483,8 @@ impl MfH264Encoder {
             .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
             .map_err(|e| hr_err("MF_MT_AVG_BITRATE", e))?;
         let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+        let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         let _ = out_type.SetUINT32(
             &MF_MT_VIDEO_NOMINAL_RANGE,
             MFNominalRange_16_235.0 as u32,
@@ -549,12 +553,16 @@ impl MfH264Encoder {
                     let _ = avail.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
                 }
                 let _ = avail.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+                let _ = avail.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                let _ = avail.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
                 let _ = avail.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 if transform.SetInputType(0, &avail, 0).is_ok() {
                     in_set = true;
                     break;
                 }
                 let _ = avail.DeleteItem(&MF_MT_YUV_MATRIX);
+                let _ = avail.DeleteItem(&MF_MT_VIDEO_PRIMARIES);
+                let _ = avail.DeleteItem(&MF_MT_TRANSFER_FUNCTION);
                 let _ = avail.DeleteItem(&MF_MT_VIDEO_NOMINAL_RANGE);
                 if transform.SetInputType(0, &avail, 0).is_ok() {
                     in_set = true;
@@ -568,6 +576,8 @@ impl MfH264Encoder {
                 let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, width);
             }
             let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, matrix);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             transform
                 .SetInputType(0, &in_type, 0)

@@ -5117,6 +5117,7 @@ pub async fn serve_authenticated_peer(
                             device_generation: gpu.device_generation,
                             width: desktop.width,
                             height: desktop.height,
+                            sdr_white_scale: gpu.sdr_white_scale,
                         };
                         encoder.encode_d3d11_or_fallback(&input, || {
                             desktop
@@ -5144,6 +5145,7 @@ pub async fn serve_authenticated_peer(
                             width: mac_pb.width,
                             height: mac_pb.height,
                             bt709: mac_pb.bt709,
+                            color_primaries_p3: mac_pb.color_primaries_p3,
                         };
                         encoder.encode_mac_pixel_buffer_or_fallback(&input, || {
                             desktop

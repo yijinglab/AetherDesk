@@ -15,6 +15,7 @@ mod mf_h264;
 mod mf_h264_dec;
 pub mod av1_obu;
 pub mod color_convert;
+pub mod colorimetry;
 pub mod dump;
 pub mod gpu_surface;
 pub mod h264_sps;
@@ -24,6 +25,11 @@ pub mod rate_plan;
 
 pub use color_convert::bgra_to_i420_area_scaled;
 use color_convert::bgra_to_yuv444_bt709;
+pub use colorimetry::{
+    f16_bits_to_f32, linear_to_srgb_oetf, parse_h264_sps_vui_cicp,
+    sdr_white_scale_from_display_config_raw, tonemap_scrgb_rgb_to_srgb8, CicpColorimetry,
+    DEFAULT_SDR_WHITE_SCALE,
+};
 pub use gpu_surface::{GpuDecodedSurface, LockedNv12View, StridedNv12Buffer};
 pub use negotiation::{
     clamp_max_dims_for_tier, decide_weak_net_recovery, CodecNegotiator, CodecTier,
@@ -851,6 +857,7 @@ pub struct MacPixelBufferInput {
     pub width: u32,
     pub height: u32,
     pub bt709: bool,
+    pub color_primaries_p3: bool,
 }
 
 pub struct ScreenEncoder {
@@ -915,11 +922,17 @@ pub struct ScreenEncoder {
     #[cfg(target_os = "macos")]
     vt_bt709: bool,
     #[cfg(target_os = "macos")]
+    vt_p3: bool,
+    #[cfg(target_os = "macos")]
     vt_hevc_slow_streak: u8,
     #[cfg(target_os = "macos")]
     last_mac_pb: Option<videotoolbox::RetainedCvPixelBuffer>,
     #[cfg(target_os = "macos")]
     last_mac_pb_at: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    last_mac_pb_is_current: bool,
+    #[cfg(target_os = "macos")]
+    last_mac_live_at: Option<std::time::Instant>,
     #[cfg(target_os = "linux")]
     gst_hw: Option<linux_hw::GstHwEncoder>,
     #[cfg(target_os = "linux")]
@@ -1017,11 +1030,17 @@ impl ScreenEncoder {
             #[cfg(target_os = "macos")]
             vt_bt709: false,
             #[cfg(target_os = "macos")]
+            vt_p3: false,
+            #[cfg(target_os = "macos")]
             vt_hevc_slow_streak: 0,
             #[cfg(target_os = "macos")]
             last_mac_pb: None,
             #[cfg(target_os = "macos")]
             last_mac_pb_at: None,
+            #[cfg(target_os = "macos")]
+            last_mac_pb_is_current: false,
+            #[cfg(target_os = "macos")]
+            last_mac_live_at: None,
             #[cfg(target_os = "linux")]
             gst_hw: None,
             #[cfg(target_os = "linux")]
@@ -1218,6 +1237,23 @@ impl ScreenEncoder {
                 if hw.is_nvenc() {
                     hw.set_rate(applied_kbps, applied_fps);
                 }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(vt) = self.vt_hw.as_mut() {
+                vt.set_sharpness_boost(active && !self.qp_cap_released, self.h264_bitrate_kbps);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(gst) = self.gst_hw.as_mut() {
+                let kbps = if active && !self.qp_cap_released {
+                    self.h264_bitrate_kbps.saturating_mul(7) / 5
+                } else {
+                    self.h264_bitrate_kbps
+                };
+                let _ = gst.set_bitrate(kbps);
             }
         }
     }
@@ -2523,7 +2559,7 @@ impl ScreenEncoder {
             }
             let t_csc = std::time::Instant::now();
             let csc_res = match self.gpu_csc.as_mut() {
-                Some(csc) => csc.convert(&input.texture).and_then(|tex| {
+                Some(csc) => csc.convert(&input.texture, input.sdr_white_scale).and_then(|tex| {
                     if !uses_d3d_surfaces {
                         csc.read_nv12_to_cpu(&tex, &mut self.nv12)?;
                     }
@@ -2794,7 +2830,7 @@ impl ScreenEncoder {
                     .is_none_or(|until| std::time::Instant::now() >= until);
             if hw_allowed {
                 self.hw_retry_after = None;
-                if self.ensure_vt_encoder(hw_w, hw_h, false) {
+                if self.ensure_vt_encoder(hw_w, hw_h, false, false) {
                     force_idr = true;
                 }
 
@@ -3234,11 +3270,14 @@ impl ScreenEncoder {
         }
         #[cfg(target_os = "macos")]
         {
+            if self.sharpness_boost && !self.last_mac_pb_is_current {
+                return Ok(None);
+            }
             if self.vt_hw.is_none() && !self.force_openh264 && hardware_encoding_allowed() {
                 if let Some(ref pb) = self.last_mac_pb {
                     let (pw, ph) = pb.dims();
                     let pbt = pb.bt709();
-                    let _ = self.ensure_vt_encoder(pw, ph, pbt);
+                    let _ = self.ensure_vt_encoder(pw, ph, pbt, self.vt_p3);
                 }
             }
             if let Some(vt) = self.vt_hw.as_mut() {
@@ -3499,7 +3538,7 @@ impl ScreenEncoder {
     }
 
     #[cfg(target_os = "macos")]
-    fn ensure_vt_encoder(&mut self, hw_w: u32, hw_h: u32, bt709: bool) -> bool {
+    fn ensure_vt_encoder(&mut self, hw_w: u32, hw_h: u32, bt709: bool, p3_primaries: bool) -> bool {
         if self.av1_requested {
             self.av1_failed = true;
         }
@@ -3512,6 +3551,7 @@ impl ScreenEncoder {
             || self.h264_dims != (hw_w, hw_h)
             || self.active_codec != want_codec
             || self.vt_bt709 != bt709
+            || self.vt_p3 != p3_primaries
         {
             self.vt_hw = None;
             let mut chosen_codec = want_codec;
@@ -3522,6 +3562,7 @@ impl ScreenEncoder {
                 u32::from(self.target_fps),
                 chosen_codec,
                 bt709,
+                p3_primaries,
             );
             // On older Intel Macs without HEVC hardware silicon, VideoToolbox may fail or open
             // a CPU software HEVC session. Prefer H.264 hardware acceleration (Intel QuickSync /
@@ -3539,6 +3580,7 @@ impl ScreenEncoder {
                     u32::from(self.target_fps),
                     VideoCodec::H264,
                     bt709,
+                    p3_primaries,
                 ) {
                     Ok(h264_enc)
                         if h264_enc.is_hardware_accelerated() || open_res.is_err() =>
@@ -3565,6 +3607,7 @@ impl ScreenEncoder {
                     self.h264_fps = self.target_fps;
                     self.h264_bitrate_kbps = self.target_bitrate_kbps;
                     self.vt_bt709 = bt709;
+                    self.vt_p3 = p3_primaries;
                     self.vt_hevc_slow_streak = 0;
                     self.frames_since_reconfig = 0;
                     self.vt_hw = Some(enc);
@@ -3623,15 +3666,21 @@ impl ScreenEncoder {
         self.hw_retry_after = None;
         let (hw_w, hw_h) = fit_within(even_w, even_h, self.max_output.0, self.max_output.1);
         let mut force_idr = std::mem::take(&mut self.force_next_idr);
-        if self.ensure_vt_encoder(hw_w, hw_h, input.bt709) {
+        if self.ensure_vt_encoder(hw_w, hw_h, input.bt709, input.color_primaries_p3) {
             force_idr = true;
         }
 
         if self.vt_hw.is_some() {
             // Keep ZERO ScreenCaptureKit IOSurfaces pinned! Periodically refresh a standalone
-            // detached CVPixelBuffer copy (at most once per 500 ms or on IDR) for static-screen
-            // `reencode_last_frame()`, keeping 60 FPS motion 100% zero-copy without starving SCStream.
+            // detached CVPixelBuffer copy (on IDR, >= 180 ms, or low-rate scroll-stop tail >= 32 ms)
+            // for static-screen `reencode_last_frame()` refinement without stalling 60 FPS motion.
+            let now = std::time::Instant::now();
+            let tail_slowdown = self
+                .last_mac_live_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(32));
+            self.last_mac_live_at = Some(now);
             let refresh_detached = force_idr
+                || tail_slowdown
                 || self.last_mac_pb.is_none()
                 || self
                     .last_mac_pb
@@ -3639,7 +3688,7 @@ impl ScreenEncoder {
                     .is_some_and(|p| p.dims() != (hw_w, hw_h) || p.bt709() != input.bt709)
                 || self
                     .last_mac_pb_at
-                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500));
+                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(180));
             if refresh_detached {
                 self.last_mac_pb = unsafe {
                     videotoolbox::RetainedCvPixelBuffer::copy_detached(
@@ -3649,7 +3698,10 @@ impl ScreenEncoder {
                         input.bt709,
                     )
                 };
-                self.last_mac_pb_at = Some(std::time::Instant::now());
+                self.last_mac_pb_at = Some(now);
+                self.last_mac_pb_is_current = self.last_mac_pb.is_some();
+            } else {
+                self.last_mac_pb_is_current = false;
             }
             let enc_res = unsafe {
                 self.vt_hw

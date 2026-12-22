@@ -117,6 +117,15 @@ extern "C" {}
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+    fn CFArrayGetCount(the_array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: isize) -> CFTypeRef;
+    fn CFDictionaryGetValue(the_dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFStringCreateWithCString(
+        alloc: CFTypeRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -156,11 +165,19 @@ extern "C" {
     fn CGImageGetWidth(image: *mut c_void) -> usize;
     fn CGImageGetHeight(image: *mut c_void) -> usize;
     fn CGImageRelease(image: *mut c_void);
+    fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {
     static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFTypeRef;
+    static kCVImageBufferColorPrimariesKey: CFTypeRef;
+    static kCVImageBufferColorPrimaries_P3_D65: CFTypeRef;
+    fn CVBufferGetAttachment(
+        buffer: CVPixelBufferRef,
+        key: CFTypeRef,
+        attachment_mode: *mut u32,
+    ) -> CFTypeRef;
     fn CVPixelBufferRetain(pb: CVPixelBufferRef) -> CVPixelBufferRef;
     fn CVPixelBufferRelease(pb: CVPixelBufferRef);
     fn CVPixelBufferLockBaseAddress(pb: CVPixelBufferRef, lock_flags: u64) -> i32;
@@ -188,6 +205,7 @@ pub struct MacPixelBuffer {
     pub height: u32,
     pub pixel_format: u32,
     pub bt709: bool,
+    pub color_primaries_p3: bool,
 }
 
 unsafe impl Send for MacPixelBuffer {}
@@ -200,6 +218,7 @@ impl std::fmt::Debug for MacPixelBuffer {
             .field("height", &self.height)
             .field("pixel_format", &format_args!("0x{:08X}", self.pixel_format))
             .field("bt709", &self.bt709)
+            .field("color_primaries_p3", &self.color_primaries_p3)
             .finish()
     }
 }
@@ -218,6 +237,7 @@ impl Clone for MacPixelBuffer {
                 height: self.height,
                 pixel_format: self.pixel_format,
                 bt709: self.bt709,
+                color_primaries_p3: self.color_primaries_p3,
             }
         }
     }
@@ -306,6 +326,10 @@ extern "C" {
     fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
     fn CMSampleBufferGetNumSamples(sbuf: CMSampleBufferRef) -> isize;
     fn CMSampleBufferGetImageBuffer(sbuf: CMSampleBufferRef) -> CVPixelBufferRef;
+    fn CMSampleBufferGetSampleAttachmentsArray(
+        sbuf: CMSampleBufferRef,
+        create_if_necessary: u8,
+    ) -> CFTypeRef;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
     fn CMAudioFormatDescriptionGetStreamBasicDescription(
         desc: CMFormatDescriptionRef,
@@ -734,6 +758,76 @@ unsafe fn extract_nv12_pixel_buffer_to_bgra(
     Some(bgra)
 }
 
+unsafe fn extract_sc_dirty_area_permille(
+    sample_buf: CMSampleBufferRef,
+    surface_w: u32,
+    surface_h: u32,
+) -> u16 {
+    static DIRTY_RECTS_KEY: OnceLock<usize> = OnceLock::new();
+    let key = *DIRTY_RECTS_KEY.get_or_init(|| {
+        let sym = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"SCStreamFrameInfoDirtyRects\0".as_ptr() as *const c_char,
+        );
+        if !sym.is_null() {
+            let cf_ptr = *(sym as *const CFTypeRef);
+            if !cf_ptr.is_null() {
+                return cf_ptr as usize;
+            }
+        }
+        // Fallback CFString (UTF-8 = 0x0800_0100) retained for process lifetime.
+        let cf = CFStringCreateWithCString(
+            ptr::null(),
+            b"SCStreamFrameInfoDirtyRects\0".as_ptr() as *const c_char,
+            0x0800_0100,
+        );
+        cf as usize
+    }) as CFTypeRef;
+    if key.is_null() {
+        return 1000;
+    }
+    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample_buf, 0);
+    if attachments.is_null() || CFArrayGetCount(attachments) <= 0 {
+        return 1000;
+    }
+    let dict = CFArrayGetValueAtIndex(attachments, 0);
+    if dict.is_null() {
+        return 1000;
+    }
+    let arr = CFDictionaryGetValue(dict, key);
+    if arr.is_null() {
+        return 1000;
+    }
+    let count = CFArrayGetCount(arr).clamp(0, 512);
+    if count == 0 {
+        return 1;
+    }
+    let mut rects = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        let entry = CFArrayGetValueAtIndex(arr, idx);
+        if entry.is_null() {
+            continue;
+        }
+        let mut rect = CGRect::default();
+        if CGRectMakeWithDictionaryRepresentation(entry, &mut rect)
+            && rect.size.width > 0.0
+            && rect.size.height > 0.0
+        {
+            rects.push((
+                rect.origin.x.floor() as i32,
+                rect.origin.y.floor() as i32,
+                rect.size.width.ceil() as i32,
+                rect.size.height.ceil() as i32,
+            ));
+        }
+    }
+    if rects.is_empty() {
+        1
+    } else {
+        crate::dirty_area::rects_area_permille(&rects, surface_w, surface_h).max(1)
+    }
+}
+
 extern "C" fn handle_sc_sample_buffer(
     this: &Object,
     _cmd: Sel,
@@ -795,14 +889,19 @@ extern "C" fn handle_sc_sample_buffer(
             return;
         }
         let bt709 = fourcc == K_CV_PIXEL_FORMAT_420V;
+        let prim_att = CVBufferGetAttachment(retained, kCVImageBufferColorPrimariesKey, ptr::null_mut());
+        let color_primaries_p3 = !prim_att.is_null()
+            && !kCVImageBufferColorPrimaries_P3_D65.is_null()
+            && CFEqual(prim_att, kCVImageBufferColorPrimaries_P3_D65) != 0;
         if !slot.logged_first_frame.swap(true, Ordering::AcqRel) {
             tracing::info!(
-                "macOS SCStream first zero-copy GPU frame: {}x{} (fourcc=0x{:08X}, planes={}, bt709={})",
+                "macOS SCStream first zero-copy GPU frame: {}x{} (fourcc=0x{:08X}, planes={}, bt709={}, p3={})",
                 w,
                 h,
                 fourcc,
                 planes,
-                bt709
+                bt709,
+                color_primaries_p3
             );
         }
         let mac_pb = MacPixelBuffer {
@@ -811,7 +910,9 @@ extern "C" fn handle_sc_sample_buffer(
             height: h as u32,
             pixel_format: fourcc,
             bt709,
+            color_primaries_p3,
         };
+        let dirty_area_permille = extract_sc_dirty_area_permille(sample_buf, w as u32, h as u32);
         slot.push(CapturedDesktopFrame {
             width: w as u32,
             height: h as u32,
@@ -820,7 +921,7 @@ extern "C" fn handle_sc_sample_buffer(
             mac_pixel_buffer: Some(mac_pb),
             captured_at: Instant::now(),
             timestamp_us: 0,
-            dirty_area_permille: 1000,
+            dirty_area_permille,
         });
     }
 }

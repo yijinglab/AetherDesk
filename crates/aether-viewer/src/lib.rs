@@ -214,9 +214,74 @@ struct RuntimeToolbarPrefs {
     vdd_dpi: std::sync::atomic::AtomicU16,
     codec_tier: AtomicU8,
     codec_degrade_badge: Mutex<Option<String>>,
+    swap_ctrl_cmd: AtomicBool,
     view_only: AtomicBool,
     privacy_screen: AtomicBool,
     block_local_input: AtomicBool,
+}
+
+/// Stateful per-session `Ctrl ⇄ Cmd/Win` PS/2 Set-1 scancode translator.
+///
+/// Tracks the exact remapped scancode emitted on each physical press so toggling `Ctrl ⇄ Cmd`
+/// mid-chord never leaves a stuck remote modifier key on key-up.
+#[derive(Debug, Default)]
+struct CtrlCmdRemapState {
+    active: Vec<(u16, bool, u16, bool)>,
+}
+
+impl CtrlCmdRemapState {
+    fn reset(&mut self) {
+        self.active.clear();
+    }
+
+    fn swap_pair(scan_code: u16, extended: bool) -> (u16, bool) {
+        match (scan_code & 0xFF, extended) {
+            // Left Ctrl (0x1D, false) <-> Left Meta/Cmd/Win (0x5B, true)
+            (0x1D, false) => (0x5B, true),
+            (0x5B, true) => (0x1D, false),
+            // Right Ctrl (0x1D, true) <-> Right Meta/Cmd/Win (0x5C, true)
+            (0x1D, true) => (0x5C, true),
+            (0x5C, true) => (0x1D, true),
+            _ => (scan_code, extended),
+        }
+    }
+
+    fn translate(&mut self, scan_code: u16, extended: bool, pressed: bool, swap: bool) -> (u16, bool) {
+        let is_ctrl_or_meta = matches!(
+            (scan_code & 0xFF, extended),
+            (0x1D, false) | (0x1D, true) | (0x5B, true) | (0x5C, true)
+        );
+        if !is_ctrl_or_meta {
+            return (scan_code, extended);
+        }
+        if pressed {
+            if let Some(&(_, _, out_sc, out_ext)) = self
+                .active
+                .iter()
+                .find(|&&(psc, pext, _, _)| psc == scan_code && pext == extended)
+            {
+                return (out_sc, out_ext);
+            }
+            let (out_sc, out_ext) = if swap {
+                Self::swap_pair(scan_code, extended)
+            } else {
+                (scan_code, extended)
+            };
+            self.active.push((scan_code, extended, out_sc, out_ext));
+            (out_sc, out_ext)
+        } else if let Some(pos) = self
+            .active
+            .iter()
+            .position(|&(psc, pext, _, _)| psc == scan_code && pext == extended)
+        {
+            let (_, _, out_sc, out_ext) = self.active.swap_remove(pos);
+            (out_sc, out_ext)
+        } else if swap {
+            Self::swap_pair(scan_code, extended)
+        } else {
+            (scan_code, extended)
+        }
+    }
 }
 
 impl RuntimeToolbarPrefs {
@@ -238,6 +303,7 @@ impl RuntimeToolbarPrefs {
             vdd_dpi: std::sync::atomic::AtomicU16::new(200),
             codec_tier: AtomicU8::new(init_tier.to_u8()),
             codec_degrade_badge: Mutex::new(init_badge),
+            swap_ctrl_cmd: AtomicBool::new(false),
             view_only: AtomicBool::new(false),
             privacy_screen: AtomicBool::new(false),
             block_local_input: AtomicBool::new(false),
@@ -3034,15 +3100,13 @@ fn emit_full_toolbar_state(
     let vdd_on = topology.vdd_enabled.load(Ordering::Relaxed);
     let is_vdd = topology.active_is_owned_vdd.load(Ordering::Relaxed);
     let mon_lbl = if is_vdd {
-        let (vw, _vh) = *prefs.vdd_dims.lock();
-        let tag = if vw >= 3800 {
-            "4K"
-        } else if vw >= 2500 {
-            "2K"
-        } else {
-            "1080P"
-        };
-        format!("虚拟屏 {tag}")
+        let (vw, vh) = *prefs.vdd_dims.lock();
+        match (vw, vh) {
+            (3840, 2160) => "虚拟屏 4K".to_string(),
+            (2560, 1440) => "虚拟屏 2K".to_string(),
+            (1920, 1080) => "虚拟屏 1080P".to_string(),
+            _ => format!("虚拟屏 {vw}x{vh}"),
+        }
     } else if mon_total > 1 {
         format!("屏幕 {}/{mon_total}", active_mon + 1)
     } else {
@@ -3064,6 +3128,7 @@ fn emit_full_toolbar_state(
         yuv444_supported: prefs.can_use_hw_yuv444(),
         fps_cap: prefs.fps.load(Ordering::Relaxed),
         audio_muted,
+        swap_ctrl_cmd: prefs.swap_ctrl_cmd.load(Ordering::Acquire),
         clipboard_sync_enabled,
         view_only: prefs.view_only.load(Ordering::Acquire),
         privacy_screen: prefs.privacy_screen.load(Ordering::Acquire),
@@ -3473,6 +3538,109 @@ async fn handle_viewport_action(
             }
             sync_toolbar(
                 target_stream_res,
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::MatchViewerVirtualDisplay {
+            width,
+            height,
+            dpi_percent,
+        } => {
+            *prefs.vdd_dims.lock() = (width, height);
+            prefs.vdd_dpi.store(dpi_percent, Ordering::Relaxed);
+            *resolution.lock() = StreamResolution::Native;
+            if topology.vdd_enabled.load(Ordering::Relaxed) {
+                if out
+                    .send(ControlMessage::SetVirtualDisplayMode {
+                        width,
+                        height,
+                        refresh_hz: u16::from(plan_fps.max(60)),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                if out
+                    .send(ControlMessage::SetVirtualDisplayDpi { dpi_percent })
+                    .is_err()
+                {
+                    return false;
+                }
+                let plan = plan_for_tier(
+                    StreamResolution::Native,
+                    (width, height),
+                    last_window,
+                    plan_fps,
+                    cur_tier,
+                );
+                *last = plan;
+                for msg in stream_control_messages_with_policy(
+                    plan,
+                    fps,
+                    bitrate_mbps,
+                    yuv444,
+                    hevc,
+                    fluid_motion,
+                ) {
+                    if matches!(msg, ControlMessage::SetVirtualDisplayMode { .. }) {
+                        continue;
+                    }
+                    if out.send(msg).is_err() {
+                        return false;
+                    }
+                }
+                *hud_note.lock() = Some((
+                    format!("虚拟屏已一键匹配当前屏 ({width}x{height} @ {dpi_percent}%)"),
+                    Instant::now(),
+                ));
+            } else {
+                if out
+                    .send(ControlMessage::SetVirtualDisplayEnabled {
+                        enabled: true,
+                        width,
+                        height,
+                        refresh_hz: u16::from(plan_fps.max(60)),
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                if out
+                    .send(ControlMessage::SetVirtualDisplayDpi { dpi_percent })
+                    .is_err()
+                {
+                    return false;
+                }
+                *hud_note.lock() = Some((
+                    format!("正在按主控屏规格开启虚拟屏 ({width}x{height} @ {dpi_percent}%)..."),
+                    Instant::now(),
+                ));
+            }
+            sync_toolbar(
+                StreamResolution::Native,
+                *scale_mode.lock(),
+                active_monitor.load(Ordering::Relaxed),
+                audio_muted.load(Ordering::Relaxed),
+            );
+            hud_notify.notify_one();
+        }
+        ViewportAction::ToggleSwapCtrlCmd => {
+            let next = !prefs.swap_ctrl_cmd.load(Ordering::Acquire);
+            prefs.swap_ctrl_cmd.store(next, Ordering::Release);
+            *hud_note.lock() = Some((
+                if next {
+                    "已开启 Ctrl ⇄ Cmd 跨系统键位互换"
+                } else {
+                    "已关闭 Ctrl ⇄ Cmd 键位互换（恢复原生键位）"
+                }
+                .to_string(),
+                Instant::now(),
+            ));
+            sync_toolbar(
+                *resolution.lock(),
                 *scale_mode.lock(),
                 active_monitor.load(Ordering::Relaxed),
                 audio_muted.load(Ordering::Relaxed),
@@ -5679,6 +5847,7 @@ async fn run_viewer_streams(
     let input_send_task = tokio::spawn(async move {
         let mut input_rx = input_rx.lock().await;
         let mut mod_state = RemoteModifierState::default();
+        let mut ctrl_cmd_remap = CtrlCmdRemapState::default();
         let mut swallowed_paste_v_up = false;
         if !prefs_in_task.view_only.load(Ordering::Acquire) {
             let _ = input_sender
@@ -5705,6 +5874,7 @@ async fn run_viewer_streams(
                     }
                     if mod_reset_in.swap(false, Ordering::AcqRel) {
                         mod_state.reset();
+                        ctrl_cmd_remap.reset();
                         swallowed_paste_v_up = false;
                     }
                     // Ensure any throttled sub-6.5ms UI pointer move is transmitted with an
@@ -5717,15 +5887,20 @@ async fn run_viewer_streams(
                             Err(_) => break,
                         }
                     }
-                    for ev in aether_proto::coalesce_mouse_motion(batch) {
+                    for mut ev in aether_proto::coalesce_mouse_motion(batch) {
                         if let InputEvent::KeyScanCode {
-                            scan_code,
-                            extended,
+                            ref mut scan_code,
+                            ref mut extended,
                             pressed,
                         } = ev
                         {
-                            mod_state.update(scan_code, extended, pressed);
-                            if scan_code == 0x2F && !pressed && swallowed_paste_v_up {
+                            let swap = prefs_in_task.swap_ctrl_cmd.load(Ordering::Acquire);
+                            let (mapped_sc, mapped_ext) =
+                                ctrl_cmd_remap.translate(*scan_code, *extended, pressed, swap);
+                            *scan_code = mapped_sc;
+                            *extended = mapped_ext;
+                            mod_state.update(mapped_sc, mapped_ext, pressed);
+                            if mapped_sc == 0x2F && !pressed && swallowed_paste_v_up {
                                 swallowed_paste_v_up = false;
                                 continue;
                             }
@@ -5735,7 +5910,7 @@ async fn run_viewer_streams(
                                 mod_state.meta_down,
                                 mod_state.alt_down,
                                 mod_state.shift_down,
-                                scan_code,
+                                mapped_sc,
                                 pressed,
                             ) {
                                 swallowed_paste_v_up = true;
@@ -6829,5 +7004,25 @@ mod tests {
         assert!(should_pause_video_stream(false, false, true));
         // Active session covered by full-window embedded terminal -> desktop video paused.
         assert!(should_pause_video_stream(false, true, true));
+    }
+
+    #[test]
+    fn test_ctrl_cmd_remap_state_no_stuck_keys_across_mid_press_toggle() {
+        let mut r = CtrlCmdRemapState::default();
+        // Disabled: Left Ctrl & Left Cmd pass through unchanged.
+        assert_eq!(r.translate(0x1D, false, true, false), (0x1D, false));
+        assert_eq!(r.translate(0x1D, false, false, false), (0x1D, false));
+        assert_eq!(r.translate(0x5B, true, true, false), (0x5B, true));
+        assert_eq!(r.translate(0x5B, true, false, false), (0x5B, true));
+
+        // Enabled: Left/Right Ctrl <-> Left/Right Cmd swap cleanly.
+        assert_eq!(r.translate(0x5B, true, true, true), (0x1D, false));
+        assert_eq!(r.translate(0x1D, true, true, true), (0x5C, true));
+        // Non-modifier keys untouched.
+        assert_eq!(r.translate(0x2F, false, true, true), (0x2F, false));
+        // Toggle swap OFF while physical Left Cmd (0x5B, true) is still held:
+        // releasing physical Left Cmd MUST release remote Left Ctrl (0x1D, false) so nothing sticks!
+        assert_eq!(r.translate(0x5B, true, false, false), (0x1D, false));
+        assert_eq!(r.translate(0x1D, true, false, false), (0x5C, true));
     }
 }

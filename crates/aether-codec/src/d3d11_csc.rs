@@ -5,25 +5,31 @@
 //! VRAM ring pool (`BT.709` studio range `16..235`) that can be wrapped directly by
 //! `MFCreateDXGISurfaceBuffer` and fed to a hardware H.264 encoder MFT on the same adapter.
 
-use std::{collections::HashMap, mem::ManuallyDrop};
+use std::{collections::HashMap, ffi::c_void, mem::ManuallyDrop, sync::OnceLock};
 use windows::{
-    core::Interface,
+    core::{Interface, PCSTR, PCWSTR},
     Win32::{
         Foundation::{BOOL, LUID, RECT},
         Graphics::{
+            Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             Direct3D11::{
-                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
-                ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+                ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_DECODER,
-                D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
-                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
-                D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+                ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BUFFER_DESC,
+                D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_SUBRESOURCE_DATA,
+                D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
                 D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
                 D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-                D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+                D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
                 D3D11_VPOV_DIMENSION_TEXTURE2D,
             },
             Dxgi::{
@@ -37,6 +43,7 @@ use windows::{
                 IDXGIDevice,
             },
         },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
     },
 };
 
@@ -56,6 +63,265 @@ pub struct D3d11FrameInput {
     pub device_generation: u64,
     pub width: u32,
     pub height: u32,
+    /// Active monitor Windows SDR white-level scale (`W = sdr_white_nits / 80.0`, default `1.0`).
+    /// Used to normalize `DXGI_FORMAT_R16G16B16A16_FLOAT` HDR desktop captures without highlight
+    /// blow-out or SDR washout.
+    pub sdr_white_scale: f32,
+}
+
+type D3DCompileFn = unsafe extern "system" fn(
+    p_src_data: *const c_void,
+    src_data_size: usize,
+    p_source_name: *const i8,
+    p_defines: *const c_void,
+    p_include: *const c_void,
+    p_entrypoint: *const i8,
+    p_target: *const i8,
+    flags1: u32,
+    flags2: u32,
+    pp_code: *mut *mut c_void,
+    pp_error_msgs: *mut *mut c_void,
+) -> i32;
+
+#[repr(C)]
+struct RawD3DBlobVtbl {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_buffer_pointer: unsafe extern "system" fn(*mut c_void) -> *const c_void,
+    get_buffer_size: unsafe extern "system" fn(*mut c_void) -> usize,
+}
+
+#[repr(C)]
+struct RawD3DBlob {
+    vtbl: *const RawD3DBlobVtbl,
+}
+
+fn load_d3d_compile() -> Option<D3DCompileFn> {
+    static FN: OnceLock<Option<D3DCompileFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+        let proc = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr()))?;
+        Some(std::mem::transmute(proc))
+    })
+}
+
+unsafe fn compile_hlsl_bytecode(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
+    let compile_fn = load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
+    let src = crate::colorimetry::HDR_TO_SDR_HLSL.as_bytes();
+    let mut code_blob: *mut c_void = std::ptr::null_mut();
+    let mut err_blob: *mut c_void = std::ptr::null_mut();
+    const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+    let hr = compile_fn(
+        src.as_ptr() as *const c_void,
+        src.len(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        entry.as_ptr() as *const i8,
+        target.as_ptr() as *const i8,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        0,
+        &mut code_blob,
+        &mut err_blob,
+    );
+    if !err_blob.is_null() {
+        let b = err_blob as *mut RawD3DBlob;
+        ((*(*b).vtbl).release)(err_blob);
+    }
+    if hr < 0 || code_blob.is_null() {
+        return Err(format!("D3DCompile failed (hr=0x{:08x})", hr as u32));
+    }
+    let b = code_blob as *mut RawD3DBlob;
+    let ptr = ((*(*b).vtbl).get_buffer_pointer)(code_blob) as *const u8;
+    let len = ((*(*b).vtbl).get_buffer_size)(code_blob);
+    let bytes = if !ptr.is_null() && len > 0 {
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    } else {
+        Vec::new()
+    };
+    ((*(*b).vtbl).release)(code_blob);
+    if bytes.is_empty() {
+        Err("D3DCompile returned empty bytecode".into())
+    } else {
+        Ok(bytes)
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HdrTonemapCb {
+    sdr_white_scale: f32,
+    _pad: [f32; 3],
+}
+
+/// Lazily initialized GPU shader pass converting Windows 11 HDR scRGB FP16 desktop captures
+/// (`DXGI_FORMAT_R16G16B16A16_FLOAT`) into white-level normalized SDR `B8G8R8A8_UNORM` in VRAM
+/// before `VideoProcessorBlt` -> `BT.709 Studio NV12`.
+struct HdrTonemapPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    last_scale: f32,
+    sdr_tex: Option<ID3D11Texture2D>,
+    sdr_rtv: Option<ID3D11RenderTargetView>,
+    sdr_dims: (u32, u32),
+    srv_cache: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
+}
+
+impl HdrTonemapPass {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self, String> {
+        let vs_bc = compile_hlsl_bytecode(b"vs_main\0", b"vs_5_0\0")?;
+        let ps_bc = compile_hlsl_bytecode(b"ps_main\0", b"ps_5_0\0")?;
+        let mut vs: Option<ID3D11VertexShader> = None;
+        device
+            .CreateVertexShader(&vs_bc, None, Some(&mut vs))
+            .map_err(|e| format!("CreateVertexShader: {e}"))?;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(&ps_bc, None, Some(&mut ps))
+            .map_err(|e| format!("CreatePixelShader: {e}"))?;
+        let init_cb = HdrTonemapCb {
+            sdr_white_scale: 1.0,
+            _pad: [0.0; 3],
+        };
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<HdrTonemapCb>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let init_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: (&init_cb as *const HdrTonemapCb) as *const c_void,
+            SysMemPitch: 0,
+            SysMemSlicePitch: 0,
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        device
+            .CreateBuffer(&cb_desc, Some(&init_data), Some(&mut cb))
+            .map_err(|e| format!("CreateBuffer(HdrTonemapCb): {e}"))?;
+        Ok(Self {
+            vs: vs.ok_or("CreateVertexShader returned None")?,
+            ps: ps.ok_or("CreatePixelShader returned None")?,
+            cb: cb.ok_or("CreateBuffer returned None")?,
+            last_scale: 1.0,
+            sdr_tex: None,
+            sdr_rtv: None,
+            sdr_dims: (0, 0),
+            srv_cache: HashMap::new(),
+        })
+    }
+
+    unsafe fn run(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        sdr_white_scale: f32,
+    ) -> Result<ID3D11Texture2D, String> {
+        if self.sdr_tex.is_none() || self.sdr_dims != (width, height) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(HDR->SDR): {e}"))?;
+            let tex = tex.ok_or("CreateTexture2D(HDR->SDR) returned None")?;
+            let tex_res: ID3D11Resource = tex.cast().map_err(|e| format!("cast tex: {e}"))?;
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&tex_res, None, Some(&mut rtv))
+                .map_err(|e| format!("CreateRenderTargetView(HDR->SDR): {e}"))?;
+            self.sdr_tex = Some(tex);
+            self.sdr_rtv = rtv;
+            self.sdr_dims = (width, height);
+        }
+
+        let clamped_scale = sdr_white_scale.clamp(1.0, 12.5);
+        if (clamped_scale - self.last_scale).abs() > 0.005 {
+            let cb_res: ID3D11Resource = self.cb.cast().map_err(|e| format!("cast cb: {e}"))?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if context
+                .Map(&cb_res, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_ok()
+                && !mapped.pData.is_null()
+            {
+                let dst = mapped.pData as *mut HdrTonemapCb;
+                *dst = HdrTonemapCb {
+                    sdr_white_scale: clamped_scale,
+                    _pad: [0.0; 3],
+                };
+                context.Unmap(&cb_res, 0);
+                self.last_scale = clamped_scale;
+            }
+        }
+
+        let key = src_tex.as_raw() as usize;
+        let srv = if let Some((_, cached)) = self.srv_cache.get(&key) {
+            cached.clone()
+        } else {
+            if self.srv_cache.len() >= 16 {
+                self.srv_cache.clear();
+            }
+            let src_res: ID3D11Resource = src_tex.cast().map_err(|e| format!("cast src: {e}"))?;
+            let mut created: Option<ID3D11ShaderResourceView> = None;
+            device
+                .CreateShaderResourceView(&src_res, None, Some(&mut created))
+                .map_err(|e| format!("CreateShaderResourceView(HDR): {e}"))?;
+            let srv = created.ok_or("CreateShaderResourceView(HDR) returned None")?;
+            self.srv_cache.insert(key, (src_tex.clone(), srv.clone()));
+            srv
+        };
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: width as f32,
+            Height: height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtv_slice = [self.sdr_rtv.clone()];
+        let srv_slice = [Some(srv)];
+        let cb_slice = [Some(self.cb.clone())];
+        let no_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let no_rtv: [Option<ID3D11RenderTargetView>; 1] = [None];
+        context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+        context.RSSetState(None);
+        context.OMSetRenderTargets(Some(&rtv_slice), None);
+        context.RSSetViewports(Some(&[vp]));
+        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context.IASetInputLayout(None);
+        context.VSSetShader(&self.vs, None);
+        context.PSSetShader(&self.ps, None);
+        context.PSSetConstantBuffers(0, Some(&cb_slice));
+        context.PSSetShaderResources(0, Some(&srv_slice));
+        context.Draw(3, 0);
+        // Unbind SRV & RTV immediately to eliminate D3D11 read/write hazard warnings when
+        // `VideoProcessorBlt` reads `sdr_tex` right afterward.
+        context.PSSetShaderResources(0, Some(&no_srv));
+        context.OMSetRenderTargets(Some(&no_rtv), None);
+
+        Ok(self.sdr_tex.as_ref().expect("sdr_tex initialized").clone())
+    }
 }
 
 struct D3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
@@ -102,6 +368,8 @@ pub(crate) struct D3d11VideoConverter {
     last_output: Option<ID3D11Texture2D>,
     nv12_staging: Option<ID3D11Texture2D>,
     input_views: HashMap<usize, (ID3D11Texture2D, ID3D11VideoProcessorInputView, DXGI_FORMAT)>,
+    hdr_tonemap: Option<HdrTonemapPass>,
+    hdr_tonemap_failed: bool,
 }
 
 impl D3d11VideoConverter {
@@ -296,6 +564,8 @@ impl D3d11VideoConverter {
                 last_output: None,
                 nv12_staging: None,
                 input_views: HashMap::new(),
+                hdr_tonemap: None,
+                hdr_tonemap_failed: false,
             })
         }
     }
@@ -418,11 +688,15 @@ impl D3d11VideoConverter {
         ))
     }
 
-    /// Converts and scales `src_tex` (`BGRA`) into the next `NV12` surface in the VRAM ring.
-    pub fn convert(&mut self, src_tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D, String> {
+    /// Converts and scales `src_tex` (`BGRA` or Windows 11 HDR `R16G16B16A16_FLOAT`) into the
+    /// next `NV12` (or `BGRA`) surface in the VRAM ring.
+    pub fn convert(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        sdr_white_scale: f32,
+    ) -> Result<ID3D11Texture2D, String> {
         let slot_idx = self.pool_cursor % self.nv12_pool.len();
         self.pool_cursor = self.pool_cursor.wrapping_add(1);
-        let src_key = src_tex.as_raw() as usize;
 
         let out_tex = unsafe {
             let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
@@ -446,10 +720,67 @@ impl D3d11VideoConverter {
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             src_tex.GetDesc(&mut src_desc);
+
+            // When Windows HDR outputs scRGB linear FP16, run our GPU white-level tonemap pass
+            // (`R16G16B16A16_FLOAT` -> `B8G8R8A8_UNORM` sRGB) before `VideoProcessorBlt` so
+            // 200-400 nit SDR desktop sliders never clip highlights or dim gray UI.
+            let tonemapped_tex = if src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                && !self.hdr_tonemap_failed
+            {
+                if self.hdr_tonemap.is_none() {
+                    match HdrTonemapPass::new(&self.device) {
+                        Ok(pass) => {
+                            tracing::info!(
+                                "GPU HDR->SDR white-level tonemap shader active (SDR white scale={:.2}x / {:.0} nits)",
+                                sdr_white_scale.clamp(1.0, 12.5),
+                                sdr_white_scale.clamp(1.0, 12.5) * 80.0
+                            );
+                            self.hdr_tonemap = Some(pass);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "GPU HDR->SDR shader unavailable ({err}); falling back to D3D11VideoProcessor scRGB"
+                            );
+                            self.hdr_tonemap_failed = true;
+                        }
+                    }
+                }
+                if let Some(pass) = self.hdr_tonemap.as_mut() {
+                    match pass.run(
+                        &self.device,
+                        &self.context,
+                        src_tex,
+                        src_desc.Width,
+                        src_desc.Height,
+                        sdr_white_scale,
+                    ) {
+                        Ok(sdr_tex) => Some(sdr_tex),
+                        Err(err) => {
+                            tracing::warn!("GPU HDR->SDR pass failed ({err}); falling back");
+                            self.hdr_tonemap = None;
+                            self.hdr_tonemap_failed = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let vp_src_tex = tonemapped_tex.as_ref().unwrap_or(src_tex);
+            let vp_src_fmt = if tonemapped_tex.is_some() {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            } else {
+                src_desc.Format
+            };
+            let src_key = vp_src_tex.as_raw() as usize;
+
             let (in_view, src_fmt) = if let Some((_, cached, fmt)) = self
                 .input_views
                 .get(&src_key)
-                .filter(|(_, _, fmt)| *fmt == src_desc.Format)
+                .filter(|(_, _, fmt)| *fmt == vp_src_fmt)
             {
                 (cached.clone(), *fmt)
             } else {
@@ -469,7 +800,7 @@ impl D3d11VideoConverter {
                 let mut created: Option<ID3D11VideoProcessorInputView> = None;
                 self.video_device
                     .CreateVideoProcessorInputView(
-                        src_tex,
+                        vp_src_tex,
                         &self.enumerator,
                         &in_desc,
                         Some(&mut created),
@@ -477,8 +808,8 @@ impl D3d11VideoConverter {
                     .map_err(|e| format!("CreateVideoProcessorInputView: {e}"))?;
                 let view = created.ok_or("VideoProcessorInputView is None")?;
                 self.input_views
-                    .insert(src_key, (src_tex.clone(), view.clone(), src_desc.Format));
-                (view, src_desc.Format)
+                    .insert(src_key, (vp_src_tex.clone(), view.clone(), vp_src_fmt));
+                (view, vp_src_fmt)
             };
 
             if self.active_src_format != Some(src_fmt) {

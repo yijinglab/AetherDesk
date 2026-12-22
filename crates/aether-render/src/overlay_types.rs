@@ -160,6 +160,7 @@ pub enum OverlayClick {
     TerminalFontScrollPage(i32),
     ResetTerminalFont,
     SetVddRes(u32, u32),
+    MatchViewerScreen,
     SetVddDpi(u16),
     /// `0` = OfficeSharp, `1` = FluidMotion (weak-net bitrate-only), `2` = YUV 4:4:4 lossless chroma
     SetDegradeMode(u8),
@@ -172,6 +173,7 @@ pub enum OverlayClick {
     SendCombo(&'static str),
     ToggleRelativeMouse,
     ToggleSysKeyGrab,
+    ToggleSwapCtrlCmd,
     ToggleClipboardSync,
     PullRemoteClipboardFiles,
     ToggleViewOnly,
@@ -256,6 +258,7 @@ pub struct OverlayState {
     pub audio_muted: bool,
     pub relative_mouse: bool,
     pub sys_key_grab: bool,
+    pub swap_ctrl_cmd: bool,
     pub clipboard_sync_enabled: bool,
     /// Optional non-intrusive hint chip for pulling lazily-announced remote clipboard files into
     /// local `CF_HDROP` / `file-url` (for WeChat/QQ/browser or unprivileged macOS/X11 fallback).
@@ -338,6 +341,7 @@ impl Default for OverlayState {
             audio_muted: false,
             relative_mouse: false,
             sys_key_grab: true,
+            swap_ctrl_cmd: false,
             clipboard_sync_enabled: true,
             remote_clipboard_hint: None,
             view_only: false,

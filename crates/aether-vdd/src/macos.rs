@@ -353,11 +353,13 @@ pub fn create_virtual_display(mode: VddResolution) -> Result<VddDisplayInfo, Vdd
         let max_h = mode.height.max(2160);
         let _: () = msg_send![desc, setMaxPixelsWide: max_w];
         let _: () = msg_send![desc, setMaxPixelsHigh: max_h];
+        let phys_w = 597.0_f64;
+        let phys_h = (phys_w * (mode.height as f64) / (mode.width.max(1) as f64)).clamp(150.0, 900.0);
         let _: () = msg_send![
             desc,
             setSizeInMillimeters: CGSize {
-                width: 597.0,
-                height: 336.0
+                width: phys_w,
+                height: phys_h
             }
         ];
         let _: () = msg_send![desc, setVendorID: 0x1E6Du32];

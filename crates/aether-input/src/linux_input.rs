@@ -42,7 +42,12 @@ pub fn check_linux_input_readiness() -> (bool, String) {
         );
     }
     if is_wayland && !is_niri {
-        return (true, "Wayland Portal 就绪（建议配置 uinput）".into());
+        let label = if LibEiApi::load().is_some() {
+            "Wayland Portal + libei (EIS) 就绪"
+        } else {
+            "Wayland Portal 就绪（建议安装 libei 或配置 uinput）"
+        };
+        return (true, label.into());
     }
     if !is_wayland && std::env::var_os("DISPLAY").is_some() && XTestApi::load().is_some() {
         return (true, "X11 XTest 就绪".into());
@@ -536,7 +541,491 @@ impl UinputInjector {
 }
 
 // ============================================================================
-// Tier 2: `org.freedesktop.portal.RemoteDesktop` D-Bus (Ubuntu GNOME / KDE Wayland)
+// Tier 2A: Native `libei.so.1` (EIS — Emulated Input Server) via Portal `ConnectToEIS`
+// (GNOME Mutter 45+ / Ubuntu 24.04+ / KDE Plasma 6.1–6.8+ zero-D-Bus-roundtrip input)
+// ============================================================================
+
+const EI_DEVICE_CAP_POINTER: c_uint = 1;
+const EI_DEVICE_CAP_POINTER_ABSOLUTE: c_uint = 2;
+const EI_DEVICE_CAP_KEYBOARD: c_uint = 3;
+const EI_DEVICE_CAP_BUTTON: c_uint = 5;
+const EI_DEVICE_CAP_SCROLL: c_uint = 6;
+
+const EI_EVENT_DISCONNECT: c_int = 2;
+const EI_EVENT_SEAT_ADDED: c_int = 3;
+const EI_EVENT_DEVICE_ADDED: c_int = 5;
+const EI_EVENT_DEVICE_REMOVED: c_int = 6;
+const EI_EVENT_DEVICE_PAUSED: c_int = 7;
+const EI_EVENT_DEVICE_RESUMED: c_int = 8;
+
+struct LibEiApi {
+    _lib: *mut c_void,
+    ei_new_sender: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_configure_name: unsafe extern "C" fn(*mut c_void, *const c_char),
+    ei_setup_backend_fd: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    ei_get_fd: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ei_dispatch: unsafe extern "C" fn(*mut c_void),
+    ei_get_event: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_event_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_event_get_type: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ei_event_get_seat: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_event_get_device: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_now: unsafe extern "C" fn(*mut c_void) -> u64,
+    ei_seat_bind_capabilities: unsafe extern "C" fn(*mut c_void, ...),
+    ei_device_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_device_unref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ei_device_has_capability: unsafe extern "C" fn(*mut c_void, c_uint) -> bool,
+    ei_device_get_region: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    ei_region_get_x: unsafe extern "C" fn(*mut c_void) -> u32,
+    ei_region_get_y: unsafe extern "C" fn(*mut c_void) -> u32,
+    ei_region_get_width: unsafe extern "C" fn(*mut c_void) -> u32,
+    ei_region_get_height: unsafe extern "C" fn(*mut c_void) -> u32,
+    ei_device_start_emulating: unsafe extern "C" fn(*mut c_void, u32),
+    ei_device_stop_emulating: unsafe extern "C" fn(*mut c_void),
+    ei_device_pointer_motion: unsafe extern "C" fn(*mut c_void, f64, f64),
+    ei_device_pointer_motion_absolute: unsafe extern "C" fn(*mut c_void, f64, f64),
+    ei_device_button_button: unsafe extern "C" fn(*mut c_void, u32, bool),
+    ei_device_scroll_discrete: unsafe extern "C" fn(*mut c_void, i32, i32),
+    ei_device_keyboard_key: unsafe extern "C" fn(*mut c_void, u32, bool),
+    ei_device_frame: unsafe extern "C" fn(*mut c_void, u64),
+}
+
+unsafe impl Send for LibEiApi {}
+unsafe impl Sync for LibEiApi {}
+
+impl LibEiApi {
+    fn load() -> Option<&'static Self> {
+        static API: OnceLock<Option<LibEiApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = libc::dlopen(
+                b"libei.so.1\0".as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            if lib.is_null() {
+                return None;
+            }
+            macro_rules! sym {
+                ($n:literal) => {{
+                    let p = libc::dlsym(lib, concat!($n, "\0").as_ptr() as *const c_char);
+                    if p.is_null() {
+                        return None;
+                    }
+                    std::mem::transmute(p)
+                }};
+            }
+            Some(LibEiApi {
+                _lib: lib,
+                ei_new_sender: sym!("ei_new_sender"),
+                ei_unref: sym!("ei_unref"),
+                ei_configure_name: sym!("ei_configure_name"),
+                ei_setup_backend_fd: sym!("ei_setup_backend_fd"),
+                ei_get_fd: sym!("ei_get_fd"),
+                ei_dispatch: sym!("ei_dispatch"),
+                ei_get_event: sym!("ei_get_event"),
+                ei_event_unref: sym!("ei_event_unref"),
+                ei_event_get_type: sym!("ei_event_get_type"),
+                ei_event_get_seat: sym!("ei_event_get_seat"),
+                ei_event_get_device: sym!("ei_event_get_device"),
+                ei_now: sym!("ei_now"),
+                ei_seat_bind_capabilities: sym!("ei_seat_bind_capabilities"),
+                ei_device_ref: sym!("ei_device_ref"),
+                ei_device_unref: sym!("ei_device_unref"),
+                ei_device_has_capability: sym!("ei_device_has_capability"),
+                ei_device_get_region: sym!("ei_device_get_region"),
+                ei_region_get_x: sym!("ei_region_get_x"),
+                ei_region_get_y: sym!("ei_region_get_y"),
+                ei_region_get_width: sym!("ei_region_get_width"),
+                ei_region_get_height: sym!("ei_region_get_height"),
+                ei_device_start_emulating: sym!("ei_device_start_emulating"),
+                ei_device_stop_emulating: sym!("ei_device_stop_emulating"),
+                ei_device_pointer_motion: sym!("ei_device_pointer_motion"),
+                ei_device_pointer_motion_absolute: sym!("ei_device_pointer_motion_absolute"),
+                ei_device_button_button: sym!("ei_device_button_button"),
+                ei_device_scroll_discrete: sym!("ei_device_scroll_discrete"),
+                ei_device_keyboard_key: sym!("ei_device_keyboard_key"),
+                ei_device_frame: sym!("ei_device_frame"),
+            })
+        })
+        .as_ref()
+    }
+}
+
+/// Maps normalized `(0..=65535)` remote pointer coordinates into an EIS logical region rectangle
+/// `(x, y, width, height)` with fallback to `monitor_rect`.
+fn map_norm_to_eis_region(
+    region: Option<(f64, f64, f64, f64)>,
+    monitor_rect: Option<(i32, i32, i32, i32)>,
+    norm_x: u16,
+    norm_y: u16,
+) -> (f64, f64) {
+    let (rx, ry, rw, rh) = region
+        .filter(|&(_, _, w, h)| w > 1.0 && h > 1.0)
+        .or_else(|| {
+            monitor_rect
+                .filter(|&(l, t, r, b)| r > l && b > t)
+                .map(|(l, t, r, b)| (f64::from(l), f64::from(t), f64::from(r - l), f64::from(b - t)))
+        })
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+    let x = rx + (f64::from(norm_x) / 65535.0) * (rw - 1.0);
+    let y = ry + (f64::from(norm_y) / 65535.0) * (rh - 1.0);
+    (x, y)
+}
+
+/// Converts Windows/AetherDesk wheel deltas (positive = scroll up / right, `120` = 1 notch) into
+/// `libei` discrete 120-unit wheel increments (negative Y = scroll up in Wayland/EIS).
+fn eis_scroll_discrete_from_wheel(delta_x: i16, delta_y: i16) -> (i32, i32) {
+    let sy = if delta_y != 0 {
+        -i32::from(delta_y).clamp(-1200, 1200)
+    } else {
+        0
+    };
+    let sx = if delta_x != 0 {
+        i32::from(delta_x).clamp(-1200, 1200)
+    } else {
+        0
+    };
+    (sx, sy)
+}
+
+struct LibEiSender {
+    api: &'static LibEiApi,
+    ctx: *mut c_void,
+    abs_ptr_dev: *mut c_void,
+    abs_region: Option<(f64, f64, f64, f64)>,
+    rel_ptr_dev: *mut c_void,
+    btn_dev: *mut c_void,
+    scroll_dev: *mut c_void,
+    kbd_dev: *mut c_void,
+    emulating_seq: u32,
+    disconnected: bool,
+}
+
+unsafe impl Send for LibEiSender {}
+
+impl Drop for LibEiSender {
+    fn drop(&mut self) {
+        unsafe {
+            let devs = [
+                self.abs_ptr_dev,
+                self.rel_ptr_dev,
+                self.btn_dev,
+                self.scroll_dev,
+                self.kbd_dev,
+            ];
+            let mut stopped = Vec::with_capacity(devs.len());
+            for dev in devs {
+                if !dev.is_null() {
+                    if !stopped.contains(&dev) {
+                        (self.api.ei_device_stop_emulating)(dev);
+                        stopped.push(dev);
+                    }
+                    (self.api.ei_device_unref)(dev);
+                }
+            }
+            if !self.ctx.is_null() {
+                (self.api.ei_unref)(self.ctx);
+                self.ctx = ptr::null_mut();
+            }
+        }
+    }
+}
+
+impl LibEiSender {
+    fn connect(fd: OwnedFd) -> anyhow::Result<Self> {
+        let api = LibEiApi::load().context("libei.so.1 unavailable")?;
+        unsafe {
+            let ctx = (api.ei_new_sender)(ptr::null_mut());
+            if ctx.is_null() {
+                anyhow::bail!("ei_new_sender returned NULL");
+            }
+            (api.ei_configure_name)(ctx, b"AetherDesk Remote Input\0".as_ptr() as *const c_char);
+            // `ei_setup_backend_fd` takes ownership of the fd upon success (rc == 0).
+            let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(fd);
+            let rc = (api.ei_setup_backend_fd)(ctx, raw_fd);
+            if rc != 0 {
+                libc::close(raw_fd);
+                (api.ei_unref)(ctx);
+                anyhow::bail!("ei_setup_backend_fd failed (rc={rc})");
+            }
+            let mut sender = Self {
+                api,
+                ctx,
+                abs_ptr_dev: ptr::null_mut(),
+                abs_region: None,
+                rel_ptr_dev: ptr::null_mut(),
+                btn_dev: ptr::null_mut(),
+                scroll_dev: ptr::null_mut(),
+                kbd_dev: ptr::null_mut(),
+                emulating_seq: 1,
+                disconnected: false,
+            };
+            // Pump initial handshake + seat + device negotiation (<= 250 ms bounded wait).
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline && !sender.disconnected {
+                sender.pump_events(25);
+                if (!sender.abs_ptr_dev.is_null() || !sender.rel_ptr_dev.is_null())
+                    && !sender.kbd_dev.is_null()
+                {
+                    break;
+                }
+            }
+            if sender.disconnected
+                || (sender.abs_ptr_dev.is_null()
+                    && sender.rel_ptr_dev.is_null()
+                    && sender.kbd_dev.is_null())
+            {
+                anyhow::bail!("libei EIS handshake completed without usable devices");
+            }
+            tracing::info!(
+                "Linux Wayland libei (EIS) input channel active (abs={}, rel={}, kbd={}, region={:?})",
+                !sender.abs_ptr_dev.is_null(),
+                !sender.rel_ptr_dev.is_null(),
+                !sender.kbd_dev.is_null(),
+                sender.abs_region
+            );
+            Ok(sender)
+        }
+    }
+
+    unsafe fn attach_device(&mut self, dev: *mut c_void) {
+        if dev.is_null() {
+            return;
+        }
+        let mut bound_any = false;
+        if (self.api.ei_device_has_capability)(dev, EI_DEVICE_CAP_POINTER_ABSOLUTE)
+            && self.abs_ptr_dev.is_null()
+        {
+            self.abs_ptr_dev = (self.api.ei_device_ref)(dev);
+            let reg = (self.api.ei_device_get_region)(dev, 0);
+            if !reg.is_null() {
+                let rx = (self.api.ei_region_get_x)(reg) as f64;
+                let ry = (self.api.ei_region_get_y)(reg) as f64;
+                let rw = (self.api.ei_region_get_width)(reg) as f64;
+                let rh = (self.api.ei_region_get_height)(reg) as f64;
+                if rw > 1.0 && rh > 1.0 {
+                    self.abs_region = Some((rx, ry, rw, rh));
+                }
+            }
+            bound_any = true;
+        }
+        if (self.api.ei_device_has_capability)(dev, EI_DEVICE_CAP_POINTER)
+            && self.rel_ptr_dev.is_null()
+        {
+            self.rel_ptr_dev = (self.api.ei_device_ref)(dev);
+            bound_any = true;
+        }
+        if (self.api.ei_device_has_capability)(dev, EI_DEVICE_CAP_BUTTON) && self.btn_dev.is_null() {
+            self.btn_dev = (self.api.ei_device_ref)(dev);
+            bound_any = true;
+        }
+        if (self.api.ei_device_has_capability)(dev, EI_DEVICE_CAP_SCROLL)
+            && self.scroll_dev.is_null()
+        {
+            self.scroll_dev = (self.api.ei_device_ref)(dev);
+            bound_any = true;
+        }
+        if (self.api.ei_device_has_capability)(dev, EI_DEVICE_CAP_KEYBOARD)
+            && self.kbd_dev.is_null()
+        {
+            self.kbd_dev = (self.api.ei_device_ref)(dev);
+            bound_any = true;
+        }
+        if bound_any {
+            self.emulating_seq = self.emulating_seq.wrapping_add(1).max(1);
+            (self.api.ei_device_start_emulating)(dev, self.emulating_seq);
+        }
+    }
+
+    unsafe fn detach_device(&mut self, dev: *mut c_void) {
+        if dev.is_null() {
+            return;
+        }
+        if self.abs_ptr_dev == dev {
+            (self.api.ei_device_unref)(self.abs_ptr_dev);
+            self.abs_ptr_dev = ptr::null_mut();
+            self.abs_region = None;
+        }
+        if self.rel_ptr_dev == dev {
+            (self.api.ei_device_unref)(self.rel_ptr_dev);
+            self.rel_ptr_dev = ptr::null_mut();
+        }
+        if self.btn_dev == dev {
+            (self.api.ei_device_unref)(self.btn_dev);
+            self.btn_dev = ptr::null_mut();
+        }
+        if self.scroll_dev == dev {
+            (self.api.ei_device_unref)(self.scroll_dev);
+            self.scroll_dev = ptr::null_mut();
+        }
+        if self.kbd_dev == dev {
+            (self.api.ei_device_unref)(self.kbd_dev);
+            self.kbd_dev = ptr::null_mut();
+        }
+    }
+
+    unsafe fn pump_events(&mut self, wait_ms: c_int) {
+        let fd = (self.api.ei_get_fd)(self.ctx);
+        if fd >= 0 {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = libc::poll(&mut pfd, 1, wait_ms);
+            if rc > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                    self.disconnected = true;
+                    return;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    (self.api.ei_dispatch)(self.ctx);
+                }
+            }
+        }
+        loop {
+            let ev = (self.api.ei_get_event)(self.ctx);
+            if ev.is_null() {
+                break;
+            }
+            let ty = (self.api.ei_event_get_type)(ev);
+            match ty {
+                EI_EVENT_DISCONNECT => {
+                    self.disconnected = true;
+                }
+                EI_EVENT_SEAT_ADDED => {
+                    let seat = (self.api.ei_event_get_seat)(ev);
+                    if !seat.is_null() {
+                        (self.api.ei_seat_bind_capabilities)(
+                            seat,
+                            EI_DEVICE_CAP_POINTER,
+                            EI_DEVICE_CAP_POINTER_ABSOLUTE,
+                            EI_DEVICE_CAP_KEYBOARD,
+                            EI_DEVICE_CAP_BUTTON,
+                            EI_DEVICE_CAP_SCROLL,
+                            0 as c_uint,
+                        );
+                    }
+                }
+                EI_EVENT_DEVICE_ADDED | EI_EVENT_DEVICE_RESUMED => {
+                    let dev = (self.api.ei_event_get_device)(ev);
+                    self.attach_device(dev);
+                }
+                EI_EVENT_DEVICE_REMOVED => {
+                    let dev = (self.api.ei_event_get_device)(ev);
+                    self.detach_device(dev);
+                }
+                EI_EVENT_DEVICE_PAUSED => {}
+                _ => {}
+            }
+            (self.api.ei_event_unref)(ev);
+        }
+    }
+
+    fn inject(
+        &mut self,
+        monitor_rect: Option<(i32, i32, i32, i32)>,
+        event: &InputEvent,
+    ) -> bool {
+        unsafe {
+            self.pump_events(0);
+            if self.disconnected {
+                return false;
+            }
+            let now = (self.api.ei_now)(self.ctx);
+            match *event {
+                InputEvent::MouseMove { norm_x, norm_y } => {
+                    if self.abs_ptr_dev.is_null() {
+                        return false;
+                    }
+                    let (x, y) =
+                        map_norm_to_eis_region(self.abs_region, monitor_rect, norm_x, norm_y);
+                    (self.api.ei_device_pointer_motion_absolute)(self.abs_ptr_dev, x, y);
+                    (self.api.ei_device_frame)(self.abs_ptr_dev, now);
+                    true
+                }
+                InputEvent::MouseMoveRelative { dx, dy } => {
+                    if self.rel_ptr_dev.is_null() {
+                        return false;
+                    }
+                    (self.api.ei_device_pointer_motion)(
+                        self.rel_ptr_dev,
+                        f64::from(dx),
+                        f64::from(dy),
+                    );
+                    (self.api.ei_device_frame)(self.rel_ptr_dev, now);
+                    true
+                }
+                InputEvent::MouseButton {
+                    button,
+                    pressed,
+                    norm_x,
+                    norm_y,
+                } => {
+                    let bdev = if !self.btn_dev.is_null() {
+                        self.btn_dev
+                    } else {
+                        self.abs_ptr_dev
+                    };
+                    if bdev.is_null() {
+                        return false;
+                    }
+                    if !self.abs_ptr_dev.is_null() {
+                        let (x, y) =
+                            map_norm_to_eis_region(self.abs_region, monitor_rect, norm_x, norm_y);
+                        (self.api.ei_device_pointer_motion_absolute)(self.abs_ptr_dev, x, y);
+                        if self.abs_ptr_dev != bdev {
+                            (self.api.ei_device_frame)(self.abs_ptr_dev, now);
+                        }
+                    }
+                    let code: u32 = match button {
+                        MouseButtonKind::Left => u32::from(BTN_LEFT),
+                        MouseButtonKind::Right => u32::from(BTN_RIGHT),
+                        MouseButtonKind::Middle => u32::from(BTN_MIDDLE),
+                        MouseButtonKind::Back => u32::from(BTN_SIDE),
+                        MouseButtonKind::Forward => u32::from(BTN_EXTRA),
+                    };
+                    (self.api.ei_device_button_button)(bdev, code, pressed);
+                    (self.api.ei_device_frame)(bdev, now);
+                    true
+                }
+                InputEvent::MouseWheel { delta_x, delta_y } => {
+                    let sdev = if !self.scroll_dev.is_null() {
+                        self.scroll_dev
+                    } else {
+                        self.abs_ptr_dev
+                    };
+                    if sdev.is_null() {
+                        return false;
+                    }
+                    let (sx, sy) = eis_scroll_discrete_from_wheel(delta_x, delta_y);
+                    if sx != 0 || sy != 0 {
+                        (self.api.ei_device_scroll_discrete)(sdev, sx, sy);
+                        (self.api.ei_device_frame)(sdev, now);
+                    }
+                    true
+                }
+                InputEvent::KeyScanCode {
+                    scan_code,
+                    extended,
+                    pressed,
+                } => {
+                    if self.kbd_dev.is_null() {
+                        return false;
+                    }
+                    if let Some(evdev) = ps2_set1_to_linux_evdev(scan_code, extended) {
+                        (self.api.ei_device_keyboard_key)(self.kbd_dev, u32::from(evdev), pressed);
+                        (self.api.ei_device_frame)(self.kbd_dev, now);
+                    }
+                    true
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tier 2B: `org.freedesktop.portal.RemoteDesktop` D-Bus (+ automatic `libei` EIS upgrade)
 // ============================================================================
 
 fn rd_restore_token_path() -> PathBuf {
@@ -557,6 +1046,7 @@ struct PortalRemoteDesktopInjector {
     rt: tokio::runtime::Runtime,
     conn: zbus::Connection,
     session_path: zbus::zvariant::OwnedObjectPath,
+    eis: Option<LibEiSender>,
     last_xy: (f64, f64),
 }
 
@@ -565,12 +1055,25 @@ impl PortalRemoteDesktopInjector {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (conn, session_path) = rt.block_on(Self::init_portal())?;
-        tracing::info!("Linux xdg-desktop-portal RemoteDesktop input injector ready");
+        let (conn, session_path, eis_fd) = rt.block_on(Self::init_portal())?;
+        let eis = eis_fd.and_then(|fd| match LibEiSender::connect(fd) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::info!(
+                    "RemoteDesktop ConnectToEIS returned fd but libei client unavailable ({err:#}); using D-Bus fallback"
+                );
+                None
+            }
+        });
+        tracing::info!(
+            "Linux xdg-desktop-portal RemoteDesktop input injector ready (libei_eis={})",
+            eis.is_some()
+        );
         Ok(Self {
             rt,
             conn,
             session_path,
+            eis,
             last_xy: (0.0, 0.0),
         })
     }
@@ -607,8 +1110,12 @@ impl PortalRemoteDesktopInjector {
         Ok(parsed)
     }
 
-    async fn init_portal() -> anyhow::Result<(zbus::Connection, zbus::zvariant::OwnedObjectPath)> {
-        use zbus::zvariant::{OwnedObjectPath, Value};
+    async fn init_portal() -> anyhow::Result<(
+        zbus::Connection,
+        zbus::zvariant::OwnedObjectPath,
+        Option<OwnedFd>,
+    )> {
+        use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, Value};
         let conn = zbus::Connection::session().await?;
         let proxy = zbus::Proxy::new(
             &conn,
@@ -677,7 +1184,21 @@ impl PortalRemoteDesktopInjector {
             }
             let _ = std::fs::write(p, tok);
         }
-        Ok((conn, session_path))
+
+        // Upgrade to low-latency `libei` (EIS) socket via RemoteDesktop Portal v2 `ConnectToEIS`
+        // when supported by GNOME Mutter 45+ / KDE Plasma 6.1–6.8+; seamlessly falls back to D-Bus.
+        let eis_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let eis_fd: Option<OwnedFd> = match proxy
+            .call::<_, _, ZOwnedFd>("ConnectToEIS", &(&session_path, eis_opts))
+            .await
+        {
+            Ok(zfd) => Some(zfd.into()),
+            Err(err) => {
+                tracing::debug!("RemoteDesktop ConnectToEIS unavailable ({err:#}); using D-Bus Notify*");
+                None
+            }
+        };
+        Ok((conn, session_path, eis_fd))
     }
 
     fn inject(
@@ -685,6 +1206,15 @@ impl PortalRemoteDesktopInjector {
         monitor_rect: Option<(i32, i32, i32, i32)>,
         event: &InputEvent,
     ) -> anyhow::Result<()> {
+        if let Some(ref mut eis) = self.eis {
+            if eis.inject(monitor_rect, event) {
+                return Ok(());
+            }
+            if eis.disconnected {
+                tracing::warn!("libei EIS socket disconnected; falling back to RemoteDesktop D-Bus");
+                self.eis = None;
+            }
+        }
         let (w, h) = monitor_rect
             .filter(|&(l, t, r, b)| r > l && b > t)
             .map(|(l, t, r, b)| (f64::from(r - l), f64::from(b - t)))
@@ -1029,5 +1559,25 @@ impl LinuxInjector {
             LinuxInputBackend::XTest(x) => x.inject(monitor_rect, event),
             LinuxInputBackend::Unavailable => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eis_region_and_wheel_mapping_are_exact() {
+        let (x0, y0) = map_norm_to_eis_region(Some((1920.0, 0.0, 2560.0, 1440.0)), None, 0, 0);
+        assert!((x0 - 1920.0).abs() < 1e-6 && y0.abs() < 1e-6);
+
+        let (x1, y1) =
+            map_norm_to_eis_region(Some((1920.0, 0.0, 2560.0, 1440.0)), None, 65535, 65535);
+        assert!((x1 - (1920.0 + 2559.0)).abs() < 1e-6);
+        assert!((y1 - 1439.0).abs() < 1e-6);
+
+        // Positive delta_y (scroll up) maps to negative EIS discrete scroll; horizontal preserves sign.
+        assert_eq!(eis_scroll_discrete_from_wheel(0, 120), (0, -120));
+        assert_eq!(eis_scroll_discrete_from_wheel(120, -240), (120, 240));
     }
 }

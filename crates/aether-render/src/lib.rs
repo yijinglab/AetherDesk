@@ -1397,7 +1397,13 @@ pub enum ViewportAction {
         width: u32,
         height: u32,
     },
+    MatchViewerVirtualDisplay {
+        width: u32,
+        height: u32,
+        dpi_percent: u16,
+    },
     SetVddDpi(u16),
+    ToggleSwapCtrlCmd,
     ToggleAudioMute,
     ToggleClipboardSync,
     PullRemoteClipboardFiles,
@@ -1498,6 +1504,7 @@ pub enum ViewportEvent {
         yuv444_supported: bool,
         fps_cap: u8,
         audio_muted: bool,
+        swap_ctrl_cmd: bool,
         clipboard_sync_enabled: bool,
         view_only: bool,
         privacy_screen: bool,
@@ -4233,6 +4240,45 @@ impl ViewportApp {
                     let _ = tx.send(ViewportAction::SetVddResolution { width, height });
                 }
             }
+            C::MatchViewerScreen => {
+                let (width, height, dpi_percent) = if let Some(gpu) = &mut self.gpu {
+                    let scale = gpu.window.scale_factor().clamp(1.0, 4.0);
+                    let raw_dpi = (scale * 100.0).round() as u16;
+                    const STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400];
+                    let dpi = *STEPS
+                        .iter()
+                        .min_by_key(|&&s| s.abs_diff(raw_dpi))
+                        .unwrap_or(&100);
+                    let (raw_w, raw_h) = if gpu.is_fullscreen_now() {
+                        gpu.window
+                            .current_monitor()
+                            .map(|m| {
+                                let sz = m.size();
+                                (sz.width, sz.height)
+                            })
+                            .unwrap_or((gpu.config.width, gpu.config.height))
+                    } else {
+                        let top_bar = overlay::effective_top_bar_height_px(scale as f32, false);
+                        (gpu.config.width, gpu.config.height.saturating_sub(top_bar))
+                    };
+                    let w = (raw_w.clamp(640, 7680) & !1).max(640);
+                    let h = (raw_h.clamp(480, 4320) & !1).max(480);
+                    gpu.overlay_state.open_popover = None;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                    (w, h, dpi)
+                } else {
+                    (1920, 1080, 100)
+                };
+                self.refresh_cursor_over_ui(event_loop);
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::MatchViewerVirtualDisplay {
+                        width,
+                        height,
+                        dpi_percent,
+                    });
+                }
+            }
             C::SetVddDpi(dpi) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.overlay_state.open_popover = None;
@@ -4349,6 +4395,16 @@ impl ViewportApp {
                     gpu.overlay_state.sys_key_grab = enabled;
                     gpu.overlay_state.dirty = true;
                     gpu.render_current();
+                }
+            }
+            C::ToggleSwapCtrlCmd => {
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.overlay_state.swap_ctrl_cmd = !gpu.overlay_state.swap_ctrl_cmd;
+                    gpu.overlay_state.dirty = true;
+                    gpu.render_current();
+                }
+                if let Some(tx) = &self.action_tx {
+                    let _ = tx.send(ViewportAction::ToggleSwapCtrlCmd);
                 }
             }
             C::ToggleClipboardSync => {
@@ -5145,6 +5201,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                 yuv444_supported,
                 fps_cap,
                 audio_muted,
+                swap_ctrl_cmd,
                 clipboard_sync_enabled,
                 view_only,
                 privacy_screen,
@@ -5173,6 +5230,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                     gpu.overlay_state.yuv444_supported = yuv444_supported;
                     gpu.overlay_state.fps_cap = fps_cap;
                     gpu.overlay_state.audio_muted = audio_muted;
+                    gpu.overlay_state.swap_ctrl_cmd = swap_ctrl_cmd;
                     gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
                     gpu.overlay_state.view_only = view_only;
                     gpu.overlay_state.privacy_screen = privacy_screen;
@@ -5196,6 +5254,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         yuv444_supported,
                         fps_cap,
                         audio_muted,
+                        swap_ctrl_cmd,
                         clipboard_sync_enabled,
                         view_only,
                         privacy_screen,
@@ -5566,6 +5625,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             yuv444_supported,
                             fps_cap,
                             audio_muted,
+                            swap_ctrl_cmd,
                             clipboard_sync_enabled,
                             view_only,
                             privacy_screen,
@@ -5594,6 +5654,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                             gpu.overlay_state.yuv444_supported = yuv444_supported;
                             gpu.overlay_state.fps_cap = fps_cap;
                             gpu.overlay_state.audio_muted = audio_muted;
+                            gpu.overlay_state.swap_ctrl_cmd = swap_ctrl_cmd;
                             gpu.overlay_state.clipboard_sync_enabled = clipboard_sync_enabled;
                             gpu.overlay_state.view_only = view_only;
                             gpu.overlay_state.privacy_screen = privacy_screen;

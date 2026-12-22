@@ -4,6 +4,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
+use crate::dirty_area::{rects_area_permille, TileDirtyTracker};
 use crate::{CaptureTick, CapturedDesktopFrame, CursorShapeData, CursorUpdate};
 use anyhow::Context;
 use bytes::Bytes;
@@ -153,6 +154,7 @@ fn parse_active_vdd_names(raw: &str, live_boot_id: Option<&str>) -> Vec<String> 
             .or_else(|| t.strip_prefix("niri_off:"))
             .or_else(|| t.strip_prefix("hypr:"))
             .or_else(|| t.strip_prefix("sway:"))
+            .or_else(|| t.strip_prefix("portal_vdd:"))
             .or_else(|| t.strip_prefix("name:"))
         {
             push_unique(name);
@@ -597,6 +599,7 @@ struct WlrState {
     frame_ready: bool,
     frame_failed: bool,
     frame_y_invert: bool,
+    frame_damage_rects: Vec<(i32, i32, i32, i32)>,
     ext_buf_w: u32,
     ext_buf_h: u32,
     ext_best_fmt: Option<wl_shm::Format>,
@@ -915,6 +918,16 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
                         matches!(t, wl_output::Transform::Flipped180 | wl_output::Transform::_180);
                 }
             }
+            ext_image_copy_capture_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if state.frame_damage_rects.len() < 512 && width > 0 && height > 0 {
+                    state.frame_damage_rects.push((x, y, width, height));
+                }
+            }
             ext_image_copy_capture_frame_v1::Event::Ready => {
                 state.frame_ready = true;
             }
@@ -994,6 +1007,21 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for WlrState 
                         f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
                 }
             }
+            zwlr_screencopy_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if state.frame_damage_rects.len() < 512 && width > 0 && height > 0 {
+                    state.frame_damage_rects.push((
+                        x as i32,
+                        y as i32,
+                        width as i32,
+                        height as i32,
+                    ));
+                }
+            }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 state.frame_ready = true;
             }
@@ -1029,6 +1057,7 @@ fn connect_wlr_state() -> anyhow::Result<(
         frame_ready: false,
         frame_failed: false,
         frame_y_invert: false,
+        frame_damage_rects: Vec::with_capacity(32),
         ext_buf_w: 0,
         ext_buf_h: 0,
         ext_best_fmt: None,
@@ -1073,6 +1102,7 @@ struct ExtImageCopyCapturer {
     frames_produced: u64,
     wake_pulsed: bool,
     appears_powered_off: bool,
+    dirty_tracker: TileDirtyTracker,
 }
 
 impl Drop for ExtImageCopyCapturer {
@@ -1119,6 +1149,7 @@ impl ExtImageCopyCapturer {
             frames_produced: 0,
             wake_pulsed: false,
             appears_powered_off: false,
+            dirty_tracker: TileDirtyTracker::default(),
         };
         cap.recreate_session()?;
         let info = cap.info();
@@ -1348,6 +1379,7 @@ impl ExtImageCopyCapturer {
             self.state.frame_ready = false;
             self.state.frame_failed = false;
             self.state.frame_y_invert = false;
+            self.state.frame_damage_rects.clear();
             self.state.ext_failure_reason = None;
 
             let frame = session.create_frame(&qh, ());
@@ -1464,15 +1496,27 @@ impl ExtImageCopyCapturer {
         self.state.outputs[self.active_index].pixel_w = even_w;
         self.state.outputs[self.active_index].pixel_h = even_h;
 
+        let stride = (even_w as usize) * 4;
+        let dirty_area_permille = if !self.state.frame_damage_rects.is_empty() {
+            let p = rects_area_permille(&self.state.frame_damage_rects, even_w, even_h).max(1);
+            let _ = self
+                .dirty_tracker
+                .compute_bgra_dirty_permille(&bgra, even_w, even_h, stride);
+            p
+        } else {
+            self.dirty_tracker
+                .compute_bgra_dirty_permille(&bgra, even_w, even_h, stride)
+                .max(1)
+        };
         Ok(CaptureTick {
             frame: Some(CapturedDesktopFrame {
                 width: even_w,
                 height: even_h,
-                stride: (even_w as usize) * 4,
+                stride,
                 bgra_bytes: bgra,
                 captured_at: Instant::now(),
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                dirty_area_permille: 1000,
+                dirty_area_permille,
             }),
             cursor: None,
         })
@@ -1511,6 +1555,7 @@ struct WlrCapturer {
     frames_produced: u64,
     wake_pulsed: bool,
     appears_powered_off: bool,
+    dirty_tracker: TileDirtyTracker,
 }
 
 impl WlrCapturer {
@@ -1544,6 +1589,7 @@ impl WlrCapturer {
             frames_produced: 0,
             wake_pulsed: false,
             appears_powered_off: false,
+            dirty_tracker: TileDirtyTracker::default(),
         })
     }
 
@@ -1640,6 +1686,7 @@ impl WlrCapturer {
         self.state.frame_ready = false;
         self.state.frame_failed = false;
         self.state.frame_y_invert = false;
+        self.state.frame_damage_rects.clear();
 
         // overlay_cursor = 0 so the Viewer renders its crisp 0ms native cursor with zero double cursor!
         let frame_obj = mgr.capture_output(0, &out_obj, &qh, ());
@@ -1702,15 +1749,27 @@ impl WlrCapturer {
         self.state.outputs[self.active_index].pixel_w = even_w;
         self.state.outputs[self.active_index].pixel_h = even_h;
 
+        let stride = (even_w as usize) * 4;
+        let dirty_area_permille = if !self.state.frame_damage_rects.is_empty() {
+            let p = rects_area_permille(&self.state.frame_damage_rects, even_w, even_h).max(1);
+            let _ = self
+                .dirty_tracker
+                .compute_bgra_dirty_permille(&bgra, even_w, even_h, stride);
+            p
+        } else {
+            self.dirty_tracker
+                .compute_bgra_dirty_permille(&bgra, even_w, even_h, stride)
+                .max(1)
+        };
         Ok(CaptureTick {
             frame: Some(CapturedDesktopFrame {
                 width: even_w,
                 height: even_h,
-                stride: (even_w as usize) * 4,
+                stride,
                 bgra_bytes: bgra,
                 captured_at: Instant::now(),
                 timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                dirty_area_permille: 1000,
+                dirty_area_permille,
             }),
             cursor: None,
         })
@@ -1722,7 +1781,9 @@ impl WlrCapturer {
 // (Ubuntu GNOME / KDE Wayland universal path with `persist_mode = 2` restore_token)
 // ============================================================================
 
-fn portal_restore_token_path() -> PathBuf {
+const PORTAL_VIRTUAL_DEVICE_NAME: &str = "PORTAL-VIRTUAL-1";
+
+fn portal_restore_token_path(virtual_monitor: bool) -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -1732,7 +1793,27 @@ fn portal_restore_token_path() -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".local").join("share"))
         })
         .unwrap_or_else(std::env::temp_dir);
-    base.join("aetherdesk").join("screencast_restore_token.txt")
+    let fname = if virtual_monitor {
+        "screencast_virtual_restore_token.txt"
+    } else {
+        "screencast_restore_token.txt"
+    };
+    base.join("aetherdesk").join(fname)
+}
+
+fn read_portal_virtual_requested_mode() -> Option<(u32, u32, u32)> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let raw = std::fs::read_to_string(base.join("aetherdesk").join("portal_virtual_mode.json"))
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let w = (val.get("width")?.as_u64()? as u32).clamp(640, 7680) & !1;
+    let h = (val.get("height")?.as_u64()? as u32).clamp(480, 4320) & !1;
+    let hz = (val.get("refresh_hz").and_then(|v| v.as_u64()).unwrap_or(60) as u32).clamp(24, 240);
+    Some((w, h, hz))
 }
 
 struct GstPipewireApi {
@@ -1848,7 +1929,9 @@ struct PortalPipewireCapturer {
     bus: *mut c_void,
     width: u32,
     height: u32,
+    is_virtual: bool,
     started_at: Instant,
+    dirty_tracker: TileDirtyTracker,
 }
 
 unsafe impl Send for PortalPipewireCapturer {}
@@ -1871,22 +1954,32 @@ impl PortalPipewireCapturer {
         api: &'static GstPipewireApi,
         raw_fd: c_int,
         node_id: u32,
+        preferred_mode: Option<(u32, u32, u32)>,
     ) -> anyhow::Result<(*mut c_void, *mut c_void, *mut c_void)> {
         // Avoid `videorate drop-only=true` which chokes on Niri/GNOME/KDE's `framerate=0/1`
         // damage-driven PipeWire screencasts. Prefer explicit system-memory SHM (`video/x-raw`),
         // then fall back to GPU DMABuf download (`glupload ! glcolorconvert ! gldownload`) if the
         // compositor/driver only offers DMABuf buffers.
-        let candidates = [
-            format!(
-                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
-            ),
-            format!(
-                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
-            ),
-            format!(
-                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw(memory:DMABuf) ! glupload ! glcolorconvert ! gldownload ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
-            ),
-        ];
+        let mut candidates = Vec::with_capacity(5);
+        if let Some((w, h, hz)) = preferred_mode {
+            // Negotiating explicit `width x height @ fps` caps tells KDE Plasma 6.5+/6.8+ KWin
+            // and GNOME Mutter's VIRTUAL ScreenCast producer what size to assign the virtual display.
+            candidates.push(format!(
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw,width={w},height={h},framerate={hz}/1 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
+            ));
+            candidates.push(format!(
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw,width={w},height={h} ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
+            ));
+        }
+        candidates.push(format!(
+            "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ));
+        candidates.push(format!(
+            "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ));
+        candidates.push(format!(
+            "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw(memory:DMABuf) ! glupload ! glcolorconvert ! gldownload ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ));
 
         let mut last_err = String::new();
         for desc in &candidates {
@@ -1954,6 +2047,13 @@ impl PortalPipewireCapturer {
     }
 
     fn open() -> anyhow::Result<Self> {
+        Self::open_with_source(false, None)
+    }
+
+    fn open_with_source(
+        virtual_monitor: bool,
+        preferred_mode: Option<(u32, u32, u32)>,
+    ) -> anyhow::Result<Self> {
         let cancel_lock = PORTAL_CANCEL_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(g) = cancel_lock.lock() {
             if g.is_some_and(|until| Instant::now() < until) {
@@ -1969,14 +2069,19 @@ impl PortalPipewireCapturer {
             .context("create tokio runtime for ScreenCast portal")?;
 
         let (portal_conn, pw_fd, node_id, dims) =
-            rt.block_on(Self::negotiate_portal_screencast())?;
+            rt.block_on(Self::negotiate_portal_screencast(virtual_monitor))?;
         let raw_fd = pw_fd.as_raw_fd();
         unsafe {
-            let (pipeline, appsink, bus) = Self::launch_pipewire_pipeline(api, raw_fd, node_id)?;
+            let (pipeline, appsink, bus) =
+                Self::launch_pipewire_pipeline(api, raw_fd, node_id, preferred_mode)?;
+            let eff_dims = preferred_mode
+                .map(|(w, h, _)| (w, h))
+                .filter(|&(w, h)| virtual_monitor && w >= 640 && h >= 480)
+                .unwrap_or(dims);
             tracing::info!(
-                "Linux Wayland ScreenCast Portal + PipeWire active (node_id={node_id}, {}x{})",
-                dims.0,
-                dims.1
+                "Linux Wayland ScreenCast Portal + PipeWire active (virtual={virtual_monitor}, node_id={node_id}, {}x{})",
+                eff_dims.0,
+                eff_dims.1
             );
             Ok(Self {
                 api,
@@ -1986,29 +2091,32 @@ impl PortalPipewireCapturer {
                 pipeline,
                 appsink,
                 bus,
-                width: dims.0,
-                height: dims.1,
+                width: eff_dims.0,
+                height: eff_dims.1,
+                is_virtual: virtual_monitor,
                 started_at: Instant::now(),
+                dirty_tracker: TileDirtyTracker::default(),
             })
         }
     }
 
-    async fn negotiate_portal_screencast()
-        -> anyhow::Result<(zbus::Connection, OwnedFd, u32, (u32, u32))>
-    {
-        let saved_token = std::fs::read_to_string(portal_restore_token_path())
+    async fn negotiate_portal_screencast(
+        virtual_monitor: bool,
+    ) -> anyhow::Result<(zbus::Connection, OwnedFd, u32, (u32, u32))> {
+        let token_path = portal_restore_token_path(virtual_monitor);
+        let saved_token = std::fs::read_to_string(&token_path)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        match Self::negotiate_portal_screencast_once(saved_token.as_deref()).await {
+        match Self::negotiate_portal_screencast_once(saved_token.as_deref(), virtual_monitor).await {
             Ok(res) => Ok(res),
             Err(err) if saved_token.is_some() => {
                 tracing::warn!(
                     "ScreenCast Portal with saved restore_token failed ({err:#}); clearing token and retrying"
                 );
-                let _ = std::fs::remove_file(portal_restore_token_path());
-                Self::negotiate_portal_screencast_once(None).await
+                let _ = std::fs::remove_file(&token_path);
+                Self::negotiate_portal_screencast_once(None, virtual_monitor).await
             }
             Err(err) => Err(err),
         }
@@ -2016,6 +2124,7 @@ impl PortalPipewireCapturer {
 
     async fn negotiate_portal_screencast_once(
         saved_token: Option<&str>,
+        virtual_monitor: bool,
     ) -> anyhow::Result<(zbus::Connection, OwnedFd, u32, (u32, u32))> {
         use futures_util_shim::call_portal_request;
         use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, Value};
@@ -2056,11 +2165,12 @@ impl PortalPipewireCapturer {
             .context("missing session_handle from CreateSession")?;
         let session_path = OwnedObjectPath::try_from(session_handle_str)?;
 
-        // 2. SelectSources (monitor = 1, cursor_mode = 1 Hidden if supported, persist_mode = 2)
+        // 2. SelectSources (MONITOR = 1 or GNOME/KDE Plasma 6.5+ VIRTUAL = 4, cursor_mode = 1 Hidden, persist_mode = 2)
+        let source_types = if virtual_monitor { 4u32 } else { 1u32 };
         let tok2 = format!("aether_sc_s_{pid}_{seq}");
         let mut opts2: HashMap<&str, Value<'_>> = HashMap::new();
         opts2.insert("handle_token", Value::from(tok2.as_str()));
-        opts2.insert("types", Value::from(1u32));
+        opts2.insert("types", Value::from(source_types));
         opts2.insert("multiple", Value::from(false));
         opts2.insert("cursor_mode", Value::from(1u32));
         opts2.insert("persist_mode", Value::from(2u32));
@@ -2077,7 +2187,7 @@ impl PortalPipewireCapturer {
                 let tok2b = format!("aether_sc_sb_{pid}_{seq}");
                 let mut opts2b: HashMap<&str, Value<'_>> = HashMap::new();
                 opts2b.insert("handle_token", Value::from(tok2b.as_str()));
-                opts2b.insert("types", Value::from(1u32));
+                opts2b.insert("types", Value::from(source_types));
                 opts2b.insert("multiple", Value::from(false));
                 opts2b.insert("persist_mode", Value::from(2u32));
                 call_portal_request(&conn, &proxy, &tok2b, "SelectSources", &(&session_path, opts2b))
@@ -2115,7 +2225,7 @@ impl PortalPipewireCapturer {
             })
             .filter(|s| !s.is_empty())
         {
-            let p = portal_restore_token_path();
+            let p = portal_restore_token_path(virtual_monitor);
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -2223,6 +2333,10 @@ impl PortalPipewireCapturer {
                 if raw_w == self.width && raw_h == self.height && sz >= need {
                     let mut raw = vec![0u8; need];
                     (self.api.gst_buffer_extract)(buf, 0, raw.as_mut_ptr() as *mut c_void, need);
+                    let dirty_area_permille = self
+                        .dirty_tracker
+                        .compute_bgra_dirty_permille(&raw, self.width, self.height, dst_stride)
+                        .max(1);
                     Some(CapturedDesktopFrame {
                         width: self.width,
                         height: self.height,
@@ -2230,7 +2344,7 @@ impl PortalPipewireCapturer {
                         bgra_bytes: Bytes::from(raw),
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                        dirty_area_permille: 1000,
+                        dirty_area_permille,
                     })
                 } else if src_stride >= dst_stride && sz >= src_stride * even_h {
                     let mut tmp = vec![0u8; src_stride * even_h];
@@ -2245,6 +2359,10 @@ impl PortalPipewireCapturer {
                         raw[r * dst_stride..(r + 1) * dst_stride]
                             .copy_from_slice(&tmp[r * src_stride..r * src_stride + dst_stride]);
                     }
+                    let dirty_area_permille = self
+                        .dirty_tracker
+                        .compute_bgra_dirty_permille(&raw, self.width, self.height, dst_stride)
+                        .max(1);
                     Some(CapturedDesktopFrame {
                         width: self.width,
                         height: self.height,
@@ -2252,7 +2370,7 @@ impl PortalPipewireCapturer {
                         bgra_bytes: Bytes::from(raw),
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                        dirty_area_permille: 1000,
+                        dirty_area_permille,
                     })
                 } else {
                     None
@@ -2483,6 +2601,7 @@ struct X11Capturer {
     started_at: Instant,
     last_cursor_serial: c_ulong,
     last_cursor_pos: Option<(i32, i32)>,
+    dirty_tracker: TileDirtyTracker,
 }
 
 unsafe impl Send for X11Capturer {}
@@ -2525,6 +2644,7 @@ impl X11Capturer {
                 started_at: Instant::now(),
                 last_cursor_serial: 0,
                 last_cursor_pos: None,
+                dirty_tracker: TileDirtyTracker::default(),
             })
         }
     }
@@ -2571,6 +2691,10 @@ impl X11Capturer {
                             row_bytes,
                         );
                     }
+                    let dirty_area_permille = self
+                        .dirty_tracker
+                        .compute_bgra_dirty_permille(&bgra, w, h, row_bytes)
+                        .max(1);
                     Some(CapturedDesktopFrame {
                         width: w,
                         height: h,
@@ -2578,7 +2702,7 @@ impl X11Capturer {
                         bgra_bytes: Bytes::from(bgra),
                         captured_at: Instant::now(),
                         timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                        dirty_area_permille: 1000,
+                        dirty_area_permille,
                     })
                 } else {
                     None
@@ -2685,6 +2809,22 @@ impl LinuxCapturer {
             || std::env::var_os("NIRI_SOCKET").is_some();
 
         if is_wayland {
+            let want_portal_virtual = preferred_name
+                .is_some_and(|n| n.eq_ignore_ascii_case(PORTAL_VIRTUAL_DEVICE_NAME));
+            if want_portal_virtual {
+                let req_mode = read_portal_virtual_requested_mode();
+                let portal = PortalPipewireCapturer::open_with_source(true, req_mode)?;
+                let dims = (portal.width, portal.height);
+                return Ok(Self {
+                    cached_name: PORTAL_VIRTUAL_DEVICE_NAME.into(),
+                    cached_dims: dims,
+                    cached_rect: (0, 0, dims.0 as i32, dims.1 as i32),
+                    cached_index: 1,
+                    backend: LinuxCaptureBackend::Portal(portal),
+                    reacquire_gen: 1,
+                });
+            }
+
             // 1A. Modern Wayland `ext-image-copy-capture-v1` (zero-popup native path for Arch
             // Linux + Niri / COSMIC / wlroots 0.19+ with zero GStreamer/PipeWire dependency).
             let ext_err = match ExtImageCopyCapturer::open(monitor_index, preferred_name) {
@@ -2855,7 +2995,32 @@ impl LinuxCapturer {
                     self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
                 }
             }
-            LinuxCaptureBackend::Portal(_) => {}
+            LinuxCaptureBackend::Portal(cur) => {
+                let want_virtual =
+                    monitor_index > 0 && read_portal_virtual_requested_mode().is_some();
+                if cur.is_virtual != want_virtual {
+                    let req_mode = if want_virtual {
+                        read_portal_virtual_requested_mode()
+                    } else {
+                        None
+                    };
+                    if let Ok(fresh) =
+                        PortalPipewireCapturer::open_with_source(want_virtual, req_mode)
+                    {
+                        let dims = (fresh.width, fresh.height);
+                        self.cached_name = if want_virtual {
+                            PORTAL_VIRTUAL_DEVICE_NAME.into()
+                        } else {
+                            "PORTAL-PIPEWIRE".into()
+                        };
+                        self.cached_dims = dims;
+                        self.cached_rect = (0, 0, dims.0 as i32, dims.1 as i32);
+                        self.cached_index = u32::from(want_virtual);
+                        self.backend = LinuxCaptureBackend::Portal(fresh);
+                        self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2920,7 +3085,27 @@ impl LinuxCapturer {
                 self.cached_index = info.index;
                 self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
             }
-            LinuxCaptureBackend::Portal(_) => {}
+            LinuxCaptureBackend::Portal(_) => {
+                let want_virtual = device_name.eq_ignore_ascii_case(PORTAL_VIRTUAL_DEVICE_NAME);
+                let req_mode = if want_virtual {
+                    read_portal_virtual_requested_mode()
+                } else {
+                    None
+                };
+                if let Ok(fresh) = PortalPipewireCapturer::open_with_source(want_virtual, req_mode) {
+                    let dims = (fresh.width, fresh.height);
+                    self.cached_name = if want_virtual {
+                        PORTAL_VIRTUAL_DEVICE_NAME.into()
+                    } else {
+                        "PORTAL-PIPEWIRE".into()
+                    };
+                    self.cached_dims = dims;
+                    self.cached_rect = (0, 0, dims.0 as i32, dims.1 as i32);
+                    self.cached_index = u32::from(want_virtual);
+                    self.backend = LinuxCaptureBackend::Portal(fresh);
+                    self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
+                }
+            }
         }
         Ok(())
     }
@@ -2976,6 +3161,7 @@ niri:AetherVDD-1
 niri_off:DP-2
 hypr:AetherVDD-2
 sway:HEADLESS-1
+portal_vdd:PORTAL-VIRTUAL-1
 name:Legacy-1
 ";
         assert_eq!(
@@ -2989,6 +3175,7 @@ name:Legacy-1
                 "DP-2",
                 "AetherVDD-2",
                 "HEADLESS-1",
+                "PORTAL-VIRTUAL-1",
                 "Legacy-1",
             ]
         );

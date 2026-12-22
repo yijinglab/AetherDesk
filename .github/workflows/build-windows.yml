@@ -80,6 +80,9 @@ jobs:
             exit 1
           fi
 
+      - name: Run deterministic weak-net chaos benchmark gate
+        run: cargo test -p aether-media --test chaos_benchmark -- --nocapture
+
       - name: Cross-compile Windows x64 Release executables
         run: |
           set -o pipefail

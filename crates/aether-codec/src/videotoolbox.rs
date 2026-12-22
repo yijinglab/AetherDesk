@@ -128,6 +128,7 @@ extern "C" {
     static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
     static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferColorPrimaries_P3_D65: CFStringRef;
     static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
@@ -1405,6 +1406,7 @@ impl VtEncoder {
         require_hw: bool,
         enable_low_latency_rc: bool,
         bt709: bool,
+        p3_primaries: bool,
     ) -> Result<(VTCompressionSessionRef, bool), OSStatus> {
         let spec = make_cf_dict();
         if !spec.is_null() {
@@ -1520,17 +1522,24 @@ impl VtEncoder {
             );
             CFRelease(max_gop_dur);
         }
-        if bt709 {
-            let _ = VTSessionSetProperty(
-                session as VTSessionRef,
-                kVTCompressionPropertyKey_ColorPrimaries,
-                kCVImageBufferColorPrimaries_ITU_R_709_2,
-            );
-            let _ = VTSessionSetProperty(
-                session as VTSessionRef,
-                kVTCompressionPropertyKey_TransferFunction,
-                kCVImageBufferTransferFunction_ITU_R_709_2,
-            );
+        // Always stamp ITU-T H.273 / CICP VUI colorimetry so decoders & color-managed displays
+        // render Display P3 (primaries=12) and BT.709/sRGB (primaries=1) accurately.
+        let primaries = if p3_primaries {
+            kCVImageBufferColorPrimaries_P3_D65
+        } else {
+            kCVImageBufferColorPrimaries_ITU_R_709_2
+        };
+        let _ = VTSessionSetProperty(
+            session as VTSessionRef,
+            kVTCompressionPropertyKey_ColorPrimaries,
+            primaries,
+        );
+        let _ = VTSessionSetProperty(
+            session as VTSessionRef,
+            kVTCompressionPropertyKey_TransferFunction,
+            kCVImageBufferTransferFunction_ITU_R_709_2,
+        );
+        if bt709 || p3_primaries {
             let _ = VTSessionSetProperty(
                 session as VTSessionRef,
                 kVTCompressionPropertyKey_YCbCrMatrix,
@@ -1560,7 +1569,7 @@ impl VtEncoder {
         fps: u32,
         codec: VideoCodec,
     ) -> Result<Self, String> {
-        Self::new_with_colorspace(width, height, bitrate_kbps, fps, codec, false)
+        Self::new_with_colorspace(width, height, bitrate_kbps, fps, codec, false, false)
     }
 
     pub fn new_with_colorspace(
@@ -1570,6 +1579,7 @@ impl VtEncoder {
         fps: u32,
         codec: VideoCodec,
         bt709: bool,
+        p3_primaries: bool,
     ) -> Result<Self, String> {
         let codec_type = match codec {
             VideoCodec::Av1 => return Err("macOS VideoToolbox does not support hardware AV1 encoding".into()),
@@ -1609,6 +1619,7 @@ impl VtEncoder {
                     req_hw,
                     ll_rc,
                     bt709,
+                    p3_primaries,
                 ) {
                     Ok((sess, hw)) => {
                         open_session = Ok((sess, hw, ll_rc));
@@ -1632,14 +1643,15 @@ impl VtEncoder {
             };
 
             tracing::info!(
-                "macOS VideoToolbox {} encoder ready ({}x{} @ {}fps, using_hw={}, ll_rc={}, bt709={})",
+                "macOS VideoToolbox {} encoder ready ({}x{} @ {}fps, using_hw={}, ll_rc={}, bt709={}, p3={})",
                 codec.label(),
                 width,
                 height,
                 fps.max(15),
                 using_hw,
                 low_latency_rc,
-                bt709
+                bt709,
+                p3_primaries
             );
 
             Ok(Self {
@@ -1689,6 +1701,29 @@ impl VtEncoder {
         self.fps = fps.max(15);
         unsafe {
             Self::apply_rate_properties(self.session, bitrate_kbps, self.fps);
+        }
+    }
+
+    /// Temporarily prioritizes quality over speed and lifts the bitrate budget for a one-shot
+    /// post-scroll static text refinement frame, then restores low-latency speed mode immediately.
+    pub fn set_sharpness_boost(&mut self, active: bool, base_bitrate_kbps: u32) {
+        unsafe {
+            let speed_flag = if active {
+                kCFBooleanFalse
+            } else {
+                kCFBooleanTrue
+            };
+            let _ = VTSessionSetProperty(
+                self.session as VTSessionRef,
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                speed_flag,
+            );
+            let target = if active {
+                base_bitrate_kbps.saturating_mul(3) / 2
+            } else {
+                base_bitrate_kbps
+            };
+            Self::apply_rate_properties(self.session, target, self.fps);
         }
     }
 

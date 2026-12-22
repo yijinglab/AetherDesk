@@ -121,6 +121,7 @@ pub const MFX_EXTBUFF_CODING_OPTION2: u32 = 0x324F_4443; // "CDO2"
 pub const MFX_EXTBUFF_CODING_OPTION3: u32 = 0x334F_4443; // "CDO3"
 pub const MFX_EXTBUFF_CODING_OPTION_SPSPPS: u32 = 0x5053_4F43; // "COSP"
 pub const MFX_EXTBUFF_CODING_OPTION_VPS: u32 = 0x5056_4F43; // "COVP"
+pub const MFX_EXTBUFF_VIDEO_SIGNAL_INFO: u32 = 0x4E49_5356; // "VSIN"
 
 // Memory type bitflags (`mfxFrameAllocRequest::Type`)
 pub const MFX_MEMTYPE_INTERNAL_FRAME: u16 = 0x0001;
@@ -464,6 +465,39 @@ impl Default for mfxExtCodingOption2 {
         s.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
         s.Header.BufferSz = std::mem::size_of::<Self>() as u32;
         s
+    }
+}
+
+/// Exact 20-byte Intel oneVPL `mfxExtVideoSignalInfo` (`BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO`)
+/// signaling ITU-T H.273 / CICP colorimetry into H.264/HEVC VUI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mfxExtVideoSignalInfo {
+    pub Header: mfxExtBuffer,
+    pub VideoFormat: u16,
+    pub VideoFullRange: u16,
+    pub ColourDescriptionPresent: u16,
+    pub ColourPrimaries: u16,
+    pub TransferCharacteristics: u16,
+    pub MatrixCoefficients: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<mfxExtVideoSignalInfo>() == 20);
+
+impl Default for mfxExtVideoSignalInfo {
+    fn default() -> Self {
+        Self {
+            Header: mfxExtBuffer {
+                BufferId: MFX_EXTBUFF_VIDEO_SIGNAL_INFO,
+                BufferSz: std::mem::size_of::<Self>() as u32,
+            },
+            VideoFormat: 5, // Unspecified
+            VideoFullRange: 0,
+            ColourDescriptionPresent: 1,
+            ColourPrimaries: 1,         // BT.709
+            TransferCharacteristics: 1, // BT.709
+            MatrixCoefficients: 1,      // BT.709
+        }
     }
 }
 

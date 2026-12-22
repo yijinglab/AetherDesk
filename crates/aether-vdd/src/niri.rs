@@ -25,6 +25,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const NIRI_VIRTUAL_OUTPUT_NAME: &str = "AetherVDD-1";
+pub const PORTAL_VIRTUAL_OUTPUT_NAME: &str = "PORTAL-VIRTUAL-1";
 pub const DRM_VDD_HELPER_PATH: &str = "/usr/local/lib/aetherdesk/drm-vdd-helper";
 pub const DRM_VDD_SUDOERS_PATH: &str = "/etc/sudoers.d/aetherdesk-vdd";
 
@@ -43,6 +44,14 @@ enum CreatedLinuxVdd {
     NiriDormantVirtual,
     Hyprland,
     Sway,
+    /// Native zero-root GNOME Mutter / KDE Plasma 6.5+/6.8+ `org.freedesktop.portal.ScreenCast`
+    /// `VIRTUAL (4)` monitor negotiated over PipeWire without kernel DRM/VKMS side effects.
+    PortalVirtual {
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        dpi_percent: u32,
+    },
     DrmForcedConnector { card_num: u32, connector: String },
     VkmsConfigFs(String),
     VkmsModule,
@@ -146,6 +155,7 @@ fn persist_active_vdd_state() {
             CreatedLinuxVdd::NiriDormantVirtual => lines.push(format!("niri_off:{name}")),
             CreatedLinuxVdd::Hyprland => lines.push(format!("hypr:{name}")),
             CreatedLinuxVdd::Sway => lines.push(format!("sway:{name}")),
+            CreatedLinuxVdd::PortalVirtual { .. } => lines.push(format!("portal_vdd:{name}")),
         }
     }
     let _ = std::fs::write(&path, lines.join("\n") + "\n");
@@ -175,6 +185,134 @@ fn is_wayland_active() -> bool {
 
 fn is_x11_active() -> bool {
     !is_wayland_active() && std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+/// True on Wayland compositors managed through `xdg-desktop-portal` (GNOME Mutter, KDE Plasma
+/// 6.5+/6.8+, etc.) rather than direct wlroots/Niri IPC.
+pub fn is_portal_wayland_desktop() -> bool {
+    is_wayland_active() && !is_niri_active() && !is_hyprland_active() && !is_sway_active()
+}
+
+/// Ephemeral runtime descriptor file (`$XDG_RUNTIME_DIR/aetherdesk/portal_virtual_mode.json`)
+/// sharing the requested Portal virtual monitor mode `(width, height, refresh_hz, dpi_percent)`
+/// between `aether-vdd` and `aether-capture`'s PipeWire `ScreenCast` consumer.
+pub fn portal_virtual_mode_path() -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("aetherdesk").join("portal_virtual_mode.json")
+}
+
+fn write_portal_virtual_mode(width: u32, height: u32, refresh_hz: u32, dpi_percent: u32) {
+    let path = portal_virtual_mode_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({
+        "width": width,
+        "height": height,
+        "refresh_hz": refresh_hz,
+        "dpi_percent": dpi_percent,
+    });
+    let _ = std::fs::write(path, body.to_string());
+}
+
+fn clear_portal_virtual_mode() {
+    let _ = std::fs::remove_file(portal_virtual_mode_path());
+}
+
+/// Probes `org.freedesktop.portal.ScreenCast.AvailableSourceTypes` over session D-Bus to check
+/// whether the active desktop portal (GNOME Mutter 45+ / KDE Plasma 6.5+/6.8+) supports native
+/// zero-root virtual monitors (`VIRTUAL = 4`).
+pub fn probe_portal_supports_virtual_display() -> bool {
+    if !is_portal_wayland_desktop() {
+        return false;
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        let Ok(conn) = zbus::Connection::session().await else {
+            return false;
+        };
+        let Ok(proxy) = zbus::Proxy::new(
+            &conn,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast",
+        )
+        .await
+        else {
+            return false;
+        };
+        match tokio::time::timeout(
+            Duration::from_millis(800),
+            proxy.get_property::<u32>("AvailableSourceTypes"),
+        )
+        .await
+        {
+            Ok(Ok(mask)) => (mask & 4) != 0,
+            _ => false,
+        }
+    })
+}
+
+fn list_kscreen_doctor_displays() -> Vec<DisplayEntry> {
+    let Ok(out) = Command::new("kscreen-doctor").arg("-j").output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(outputs) = val.get("outputs").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut res = Vec::new();
+    for (idx, item) in outputs.iter().enumerate() {
+        if !item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("KDE-Output")
+            .to_string();
+        let w = item
+            .get("size")
+            .and_then(|s| s.get("width"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1920) as u32;
+        let h = item
+            .get("size")
+            .and_then(|s| s.get("height"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1080) as u32;
+        let is_primary = item
+            .get("primary")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(idx == 0);
+        res.push(DisplayEntry {
+            device_name: name,
+            device_string: "KDE Plasma Wayland Display".into(),
+            adapter_device_id: "kde-wayland".into(),
+            owner: DisplayOwner::Physical,
+            attached: true,
+            is_primary,
+            has_monitor: true,
+            width: w.max(640) & !1,
+            height: h.max(480) & !1,
+            refresh_hz: 60,
+        });
+    }
+    res
 }
 
 fn is_process_root() -> bool {
@@ -408,6 +546,7 @@ fn is_virtual_output_name(name: &str) -> bool {
         || lower.starts_with("headless-")
         || lower.starts_with("virtual-")
         || lower.starts_with("virtual")
+        || lower.starts_with("portal-virtual")
 }
 
 fn is_aether_virtual_model(model: &str) -> bool {
@@ -801,6 +940,49 @@ pub fn list_niri_displays() -> Vec<DisplayEntry> {
     }
     if is_x11_active() {
         return list_xrandr_displays();
+    }
+    if is_portal_wayland_desktop() {
+        let mut entries = list_kscreen_doctor_displays();
+        if entries.is_empty() {
+            entries.push(DisplayEntry {
+                device_name: "PORTAL-PIPEWIRE".into(),
+                device_string: "Wayland Portal Primary Display".into(),
+                adapter_device_id: "xdg-portal-wayland".into(),
+                owner: DisplayOwner::Physical,
+                attached: true,
+                is_primary: true,
+                has_monitor: true,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            });
+        }
+        let portal_vdd = active_linux_vdds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(PORTAL_VIRTUAL_OUTPUT_NAME)
+            .cloned();
+        if let Some(CreatedLinuxVdd::PortalVirtual {
+            width,
+            height,
+            refresh_hz,
+            ..
+        }) = portal_vdd
+        {
+            entries.push(DisplayEntry {
+                device_name: PORTAL_VIRTUAL_OUTPUT_NAME.into(),
+                device_string: "Wayland Portal Virtual Display (GNOME / KDE)".into(),
+                adapter_device_id: "xdg-portal-virtual".into(),
+                owner: DisplayOwner::Mtt,
+                attached: true,
+                is_primary: false,
+                has_monitor: true,
+                width,
+                height,
+                refresh_hz,
+            });
+        }
+        return entries;
     }
     Vec::new()
 }
@@ -1595,6 +1777,9 @@ pub fn cleanup_stale_drm_forced_connectors() -> bool {
                         .status();
                     cleaned = true;
                 }
+            } else if trimmed.starts_with("portal_vdd:") {
+                clear_portal_virtual_mode();
+                cleaned = true;
             }
         }
         let _ = std::fs::remove_file(&path);
@@ -2097,6 +2282,40 @@ fn create_virtual_output_with_policy(
         }
     }
 
+    // 3.5 Native GNOME Mutter / KDE Plasma 6.5+/6.8+ zero-root xdg-desktop-portal ScreenCast
+    //     VIRTUAL (type=4) monitor. Avoids root helpers and kernel DRM/VKMS completely.
+    if is_portal_wayland_desktop() && probe_portal_supports_virtual_display() {
+        let name = PORTAL_VIRTUAL_OUTPUT_NAME.to_string();
+        active_linux_vdds()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                name.clone(),
+                CreatedLinuxVdd::PortalVirtual {
+                    width: mode.width,
+                    height: mode.height,
+                    refresh_hz: mode.refresh_hz,
+                    dpi_percent: 100,
+                },
+            );
+        write_portal_virtual_mode(mode.width, mode.height, mode.refresh_hz, 100);
+        persist_active_vdd_state();
+        tracing::info!(
+            "Linux GNOME/KDE Portal native virtual display registered ({name}: {}x{}@{}Hz, zero-root)",
+            mode.width,
+            mode.height,
+            mode.refresh_hz
+        );
+        return Ok(VddDisplayInfo {
+            device_name: name,
+            device_string: "Wayland Portal Virtual Display (GNOME / KDE)".into(),
+            width: mode.width,
+            height: mode.height,
+            refresh_hz: mode.refresh_hz,
+            is_primary: false,
+        });
+    }
+
     // 4. Primary Hardware GPU Unused DRM Connector Takeover (`edid_override` + `status=on`):
     // Works natively on NVIDIA (`nvidia-drm`), AMD (`amdgpu`), and Intel (`i915`/`xe`) on the
     // compositor's own primary GPU with zero cross-GPU VKMS failures!
@@ -2169,6 +2388,39 @@ pub fn apply_output_mode(device_name: &str, mode: VddResolution) -> Result<(), V
         .unwrap_or_else(|e| e.into_inner())
         .get(device_name)
         .cloned();
+
+    if device_name.eq_ignore_ascii_case(PORTAL_VIRTUAL_OUTPUT_NAME) {
+        let dpi_keep = {
+            let mut map = active_linux_vdds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev_dpi = match map.get(PORTAL_VIRTUAL_OUTPUT_NAME) {
+                Some(CreatedLinuxVdd::PortalVirtual { dpi_percent, .. }) => *dpi_percent,
+                _ => 100,
+            };
+            map.insert(
+                PORTAL_VIRTUAL_OUTPUT_NAME.to_string(),
+                CreatedLinuxVdd::PortalVirtual {
+                    width: mode.width,
+                    height: mode.height,
+                    refresh_hz: mode.refresh_hz,
+                    dpi_percent: prev_dpi,
+                },
+            );
+            prev_dpi
+        };
+        write_portal_virtual_mode(mode.width, mode.height, mode.refresh_hz, dpi_keep);
+        for d in list_kscreen_doctor_displays() {
+            if is_virtual_output_name(&d.device_name) {
+                let spec = format!(
+                    "output.{}.mode.{}x{}@{}",
+                    d.device_name, mode.width, mode.height, mode.refresh_hz
+                );
+                let _ = Command::new("kscreen-doctor").arg(&spec).status();
+            }
+        }
+        return Ok(());
+    }
 
     if is_niri_active() {
         // 1. Prefer an exact advertised mode from `niri msg --json outputs` (standard DRM/EDID).
@@ -2264,6 +2516,35 @@ pub fn apply_output_mode(device_name: &str, mode: VddResolution) -> Result<(), V
 pub fn apply_output_dpi(device_name: &str, target_percent: u32) -> Result<u32, VddError> {
     let snapped = crate::dpi::snap_dpi_percent(target_percent);
     let scale = format!("{:.2}", snapped as f64 / 100.0);
+    if device_name.eq_ignore_ascii_case(PORTAL_VIRTUAL_OUTPUT_NAME) {
+        let updated = {
+            let mut map = active_linux_vdds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(CreatedLinuxVdd::PortalVirtual {
+                width,
+                height,
+                refresh_hz,
+                dpi_percent,
+            }) = map.get_mut(PORTAL_VIRTUAL_OUTPUT_NAME)
+            {
+                *dpi_percent = snapped;
+                Some((*width, *height, *refresh_hz))
+            } else {
+                None
+            }
+        };
+        if let Some((w, h, hz)) = updated {
+            write_portal_virtual_mode(w, h, hz, snapped);
+        }
+        for d in list_kscreen_doctor_displays() {
+            if is_virtual_output_name(&d.device_name) {
+                let spec = format!("output.{}.scale.{scale}", d.device_name);
+                let _ = Command::new("kscreen-doctor").arg(&spec).status();
+            }
+        }
+        return Ok(snapped);
+    }
     if is_niri_active() {
         let ok = Command::new("niri")
             .args(["msg", "output", device_name, "scale", &scale])
@@ -2328,6 +2609,9 @@ pub fn remove_virtual_output(device_name: &str) -> Result<(), VddError> {
             let _ = Command::new("swaymsg")
                 .args(["output", device_name, "unplug"])
                 .status();
+        }
+        Some(CreatedLinuxVdd::PortalVirtual { .. }) => {
+            clear_portal_virtual_mode();
         }
         Some(CreatedLinuxVdd::DrmForcedConnector {
             card_num,
@@ -2527,5 +2811,14 @@ mod tests {
         assert!(snippet.contains("vkms-unload"));
         assert!(snippet.contains("iflag=nofollow"));
         assert!(snippet.contains("[ ! -L \"$EDID\" ]"));
+    }
+
+    #[test]
+    fn recognizes_portal_virtual_output_and_runtime_mode_path() {
+        assert!(is_virtual_output_name(PORTAL_VIRTUAL_OUTPUT_NAME));
+        assert!(is_virtual_output_name("portal-virtual-1"));
+        assert!(!is_virtual_output_name("DP-1"));
+        assert!(portal_virtual_mode_path()
+            .ends_with(std::path::Path::new("aetherdesk").join("portal_virtual_mode.json")));
     }
 }

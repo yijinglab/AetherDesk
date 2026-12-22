@@ -462,6 +462,11 @@ impl AmfEncoder {
                 let _ = try_set_prop(self.encoder, "Av1GOPSize", AMFVariantStruct::from_i64(600));
                 let _ = try_set_prop(self.encoder, "Av1HeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 let _ = try_set_prop(self.encoder, "Av1QueryTimeout", AMFVariantStruct::from_i64(1));
+                // ITU-T H.273 / CICP BT.709 Studio colorimetry (primaries=1, transfer=1, matrix=1).
+                let _ = try_set_prop(self.encoder, "Av1OutColorProfile", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "Av1OutColorPrimaries", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "Av1OutColorTransferChar", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "Av1NominalRange", AMFVariantStruct::from_i64(0));
             }
             VideoCodec::Hevc => {
                 // Usage 2 = LOW_LATENCY MUST be preferred on AMD Polaris / VCE 3.4: `HevcUsage = 1`
@@ -567,6 +572,9 @@ impl AmfEncoder {
                 );
                 set_prop(self.encoder, "HevcNominalRange", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "HevcOutColorProfile", AMFVariantStruct::from_i64(1));
+                // Stamp ITU-T H.273 / CICP BT.709 primaries (1) & transfer (1) into HEVC VUI.
+                let _ = try_set_prop(self.encoder, "HevcOutColorPrimaries", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "HevcOutColorTransferChar", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcMinQP_I", AMFVariantStruct::from_i64(18));
                 set_prop(self.encoder, "HevcMinQP_P", AMFVariantStruct::from_i64(20));
                 set_prop(self.encoder, "HevcMaxQP_I", AMFVariantStruct::from_i64(init_max_qp_i));
@@ -678,6 +686,11 @@ impl AmfEncoder {
                 let _ =
                     try_set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(false));
                 set_prop(self.encoder, "DeBlockingFilter", AMFVariantStruct::from_bool(true));
+                // Stamp ITU-T H.273 / CICP BT.709 Studio colorimetry into H.264 VUI.
+                let _ = try_set_prop(self.encoder, "FullRangeColor", AMFVariantStruct::from_bool(false));
+                let _ = try_set_prop(self.encoder, "OutColorProfile", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "OutColorPrimaries", AMFVariantStruct::from_i64(1));
+                let _ = try_set_prop(self.encoder, "OutColorTransferChar", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "MinQP", AMFVariantStruct::from_i64(20));
                 set_prop(self.encoder, "MaxQP", AMFVariantStruct::from_i64(init_max_qp_p));
                 let _ = try_set_prop(
