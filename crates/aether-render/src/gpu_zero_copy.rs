@@ -227,33 +227,31 @@ pub fn try_import_mac_iosurface_textures(
                     desc.set_usage(metal::MTLTextureUsage::ShaderRead);
                     desc.set_storage_mode(storage_mode);
                     let desc_obj = desc.as_ptr() as *mut objc::runtime::Object;
-                    unsafe {
-                        #[allow(unexpected_cfgs)]
-                        let raw_tex: *mut metal::MTLTexture = msg_send![
-                            dev_obj,
-                            newTextureWithDescriptor: desc_obj
-                            iosurface: iosurf_ptr
-                            plane: plane_idx
-                        ];
-                        if raw_tex.is_null() {
-                            return None;
-                        }
-                        // `newTextureWithDescriptor:iosurface:plane:` returns a +1 retained object;
-                        // `metal::Texture::from_ptr` takes ownership of that +1 retain cleanly.
-                        let mtl_tex = metal::Texture::from_ptr(raw_tex);
-                        Some(wgpu::hal::metal::Device::texture_from_raw(
-                            mtl_tex,
-                            wgpu_fmt,
-                            metal::MTLTextureType::D2,
-                            1,
-                            1,
-                            wgpu::hal::CopyExtent {
-                                width: pw,
-                                height: ph,
-                                depth: 1,
-                            },
-                        ))
+                    #[allow(unexpected_cfgs)]
+                    let raw_tex: *mut metal::MTLTexture = msg_send![
+                        dev_obj,
+                        newTextureWithDescriptor: desc_obj
+                        iosurface: iosurf_ptr
+                        plane: plane_idx
+                    ];
+                    if raw_tex.is_null() {
+                        return None;
                     }
+                    // `newTextureWithDescriptor:iosurface:plane:` returns a +1 retained object;
+                    // `metal::Texture::from_ptr` takes ownership of that +1 retain cleanly.
+                    let mtl_tex = metal::Texture::from_ptr(raw_tex);
+                    Some(wgpu::hal::metal::Device::texture_from_raw(
+                        mtl_tex,
+                        wgpu_fmt,
+                        metal::MTLTextureType::D2,
+                        1,
+                        1,
+                        wgpu::hal::CopyExtent {
+                            width: pw,
+                            height: ph,
+                            depth: 1,
+                        },
+                    ))
                 };
 
                 let hal_y = wrap_plane(
@@ -370,24 +368,22 @@ pub fn try_request_linux_vulkan_dmabuf_device(
                 .queue_create_infos(&family_infos)
                 .enabled_extension_names(&str_ptrs);
             let create_info = enabled_phd_features.add_to_device_create(pre_info);
-            unsafe {
-                let raw_device = hal_adapter
-                    .shared_instance()
-                    .raw_instance()
-                    .create_device(hal_adapter.raw_physical_device(), &create_info, None)
-                    .ok()?;
-                hal_adapter
-                    .device_from_raw(
-                        raw_device,
-                        None,
-                        &enabled_extensions,
-                        desc.required_features,
-                        &desc.memory_hints,
-                        family_index,
-                        0,
-                    )
-                    .ok()
-            }
+            let raw_device = hal_adapter
+                .shared_instance()
+                .raw_instance()
+                .create_device(hal_adapter.raw_physical_device(), &create_info, None)
+                .ok()?;
+            hal_adapter
+                .device_from_raw(
+                    raw_device,
+                    None,
+                    &enabled_extensions,
+                    desc.required_features,
+                    &desc.memory_hints,
+                    family_index,
+                    0,
+                )
+                .ok()
         })
     }?;
 
@@ -457,113 +453,113 @@ pub fn try_import_linux_dmabuf_textures(
              -> Option<wgpu::hal::vulkan::Texture> {
                 let dup = dmabuf.dup_fd().ok()?;
                 let raw_fd = dup.into_raw_fd();
-                unsafe {
-                    let fd_props = match ext_fd.get_memory_fd_properties(
+                let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+                if ext_fd
+                    .get_memory_fd_properties(
                         vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
                         raw_fd,
-                    ) {
-                        Ok(p) => p,
-                        Err(_) => {
-                            libc::close(raw_fd);
-                            return None;
-                        }
-                    };
+                        &mut fd_props,
+                    )
+                    .is_err()
+                {
+                    libc::close(raw_fd);
+                    return None;
+                }
 
-                    let plane_layout = vk::SubresourceLayout {
-                        offset: plane_offset as u64,
-                        size: 0,
-                        row_pitch: u64::from(plane_stride),
-                        array_pitch: 0,
-                        depth_pitch: 0,
-                    };
-                    let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-                        .drm_format_modifier(drm_mod)
-                        .plane_layouts(std::slice::from_ref(&plane_layout));
-                    let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
-                        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-                    let img_info = vk::ImageCreateInfo::default()
-                        .image_type(vk::ImageType::TYPE_2D)
-                        .format(vk_fmt)
-                        .extent(vk::Extent3D {
-                            width: pw,
-                            height: ph,
-                            depth: 1,
-                        })
-                        .mip_levels(1)
-                        .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
-                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                        .usage(vk::ImageUsageFlags::SAMPLED)
-                        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                        .initial_layout(vk::ImageLayout::UNDEFINED)
-                        .push_next(&mut ext_img_info)
-                        .push_next(&mut drm_mod_info);
+                let plane_layout = vk::SubresourceLayout {
+                    offset: plane_offset as u64,
+                    size: 0,
+                    row_pitch: u64::from(plane_stride),
+                    array_pitch: 0,
+                    depth_pitch: 0,
+                };
+                let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                    .drm_format_modifier(drm_mod)
+                    .plane_layouts(std::slice::from_ref(&plane_layout));
+                let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let img_info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk_fmt)
+                    .extent(vk::Extent3D {
+                        width: pw,
+                        height: ph,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(vk::ImageUsageFlags::SAMPLED)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut ext_img_info)
+                    .push_next(&mut drm_mod_info);
 
-                    let vk_image = match raw_dev.create_image(&img_info, None) {
-                        Ok(img) => img,
-                        Err(_) => {
-                            libc::close(raw_fd);
-                            return None;
-                        }
-                    };
+                let vk_image = match raw_dev.create_image(&img_info, None) {
+                    Ok(img) => img,
+                    Err(_) => {
+                        libc::close(raw_fd);
+                        return None;
+                    }
+                };
 
-                    let mem_reqs = raw_dev.get_image_memory_requirements(vk_image);
-                    let usable_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
-                    if usable_bits == 0 {
+                let mem_reqs = raw_dev.get_image_memory_requirements(vk_image);
+                let usable_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
+                if usable_bits == 0 {
+                    raw_dev.destroy_image(vk_image, None);
+                    libc::close(raw_fd);
+                    return None;
+                }
+                let mem_type_idx = usable_bits.trailing_zeros();
+
+                let mut import_fd_info = vk::ImportMemoryFdInfoKHR::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                    .fd(raw_fd);
+                let alloc_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(mem_reqs.size.max(total_size))
+                    .memory_type_index(mem_type_idx)
+                    .push_next(&mut import_fd_info);
+
+                let vk_mem = match raw_dev.allocate_memory(&alloc_info, None) {
+                    Ok(mem) => mem, // Vulkan now owns `raw_fd`!
+                    Err(_) => {
                         raw_dev.destroy_image(vk_image, None);
                         libc::close(raw_fd);
                         return None;
                     }
-                    let mem_type_idx = usable_bits.trailing_zeros();
-
-                    let mut import_fd_info = vk::ImportMemoryFdInfoKHR::default()
-                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                        .fd(raw_fd);
-                    let alloc_info = vk::MemoryAllocateInfo::default()
-                        .allocation_size(mem_reqs.size.max(total_size))
-                        .memory_type_index(mem_type_idx)
-                        .push_next(&mut import_fd_info);
-
-                    let vk_mem = match raw_dev.allocate_memory(&alloc_info, None) {
-                        Ok(mem) => mem, // Vulkan now owns `raw_fd`!
-                        Err(_) => {
-                            raw_dev.destroy_image(vk_image, None);
-                            libc::close(raw_fd);
-                            return None;
-                        }
-                    };
-                    if raw_dev.bind_image_memory(vk_image, vk_mem, 0).is_err() {
-                        raw_dev.destroy_image(vk_image, None);
-                        raw_dev.free_memory(vk_mem, None);
-                        return None;
-                    }
-
-                    let hal_desc = wgpu::hal::TextureDescriptor {
-                        label: Some(label),
-                        size: wgpu::Extent3d {
-                            width: pw,
-                            height: ph,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu_fmt,
-                        usage: wgpu::hal::TextureUses::RESOURCE,
-                        memory_flags: wgpu::hal::MemoryFlags::empty(),
-                        view_formats: Vec::new(),
-                    };
-                    let dev_for_drop = raw_dev.clone();
-                    let drop_cb: wgpu::hal::DropCallback = Box::new(move || unsafe {
-                        dev_for_drop.destroy_image(vk_image, None);
-                        dev_for_drop.free_memory(vk_mem, None);
-                    });
-                    Some(wgpu::hal::vulkan::Device::texture_from_raw(
-                        vk_image,
-                        &hal_desc,
-                        Some(drop_cb),
-                    ))
+                };
+                if raw_dev.bind_image_memory(vk_image, vk_mem, 0).is_err() {
+                    raw_dev.destroy_image(vk_image, None);
+                    raw_dev.free_memory(vk_mem, None);
+                    return None;
                 }
+
+                let hal_desc = wgpu::hal::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: pw,
+                        height: ph,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu_fmt,
+                    usage: wgpu::hal::TextureUses::RESOURCE,
+                    memory_flags: wgpu::hal::MemoryFlags::empty(),
+                    view_formats: Vec::new(),
+                };
+                let dev_for_drop = raw_dev.clone();
+                let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+                    dev_for_drop.destroy_image(vk_image, None);
+                    dev_for_drop.free_memory(vk_mem, None);
+                });
+                Some(wgpu::hal::vulkan::Device::texture_from_raw(
+                    vk_image,
+                    &hal_desc,
+                    Some(drop_cb),
+                ))
             };
 
             let hal_y = import_plane(

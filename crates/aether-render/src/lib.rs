@@ -2173,13 +2173,16 @@ impl WgpuRenderCore {
         );
         (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
     }
+}
 
-    fn active_bind_groups(&self) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(ref imp) = self.imported_frame {
-            return (&imp.bind_group, &imp.bind_group_nearest);
+impl RenderBackend {
+    #[inline]
+    fn as_wgpu_mut(&mut self) -> Option<&mut WgpuRenderCore> {
+        match self {
+            Self::Wgpu(w) => Some(w),
+            #[cfg(target_os = "windows")]
+            Self::WinD3d11(_) => None,
         }
-        (&self.bind_group, &self.bind_group_nearest)
     }
 }
 
@@ -2670,7 +2673,7 @@ impl GpuVideoState {
                     self.video_height = frame.height;
                     self.chroma = frame.chroma;
                     self.bt709 = frame.bt709;
-                    if let RenderBackend::Wgpu(w) = &mut self.backend {
+                    if let Some(w) = self.backend.as_wgpu_mut() {
                         let (ty, tuv, tv, bg, bg_nearest) = WgpuRenderCore::allocate_planes(
                             &w.device,
                             &w.bind_group_layout,
@@ -2692,7 +2695,8 @@ impl GpuVideoState {
                     self.refresh_uniforms();
                 }
 
-                if let RenderBackend::Wgpu(w) = &mut self.backend {
+                if let Some(w) = self.backend.as_wgpu_mut() {
+                    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
                     let mut direct_imported = false;
 
                     #[cfg(target_os = "macos")]
@@ -2854,23 +2858,19 @@ impl GpuVideoState {
             }
             RenderBackend::Wgpu(_) => {
                 let output = {
-                    let RenderBackend::Wgpu(w) = &mut self.backend else {
-                        unreachable!()
-                    };
+                    let w = self.backend.as_wgpu_mut().expect("wgpu backend");
                     match w.surface.get_current_texture() {
                         Ok(tex) => tex,
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                             let sz = self.live_client_size();
                             if sz.width > 0 && sz.height > 0 {
-                                if let RenderBackend::Wgpu(w2) = &mut self.backend {
+                                if let Some(w2) = self.backend.as_wgpu_mut() {
                                     w2.surface_config.width = sz.width;
                                     w2.surface_config.height = sz.height;
                                 }
                                 self.refresh_uniforms();
                             }
-                            let RenderBackend::Wgpu(w2) = &mut self.backend else {
-                                unreachable!()
-                            };
+                            let w2 = self.backend.as_wgpu_mut().expect("wgpu backend");
                             w2.surface.configure(&w2.device, &w2.surface_config);
                             match w2.surface.get_current_texture() {
                                 Ok(tex) => tex,
@@ -2884,7 +2884,7 @@ impl GpuVideoState {
                 let tex_w = output.texture.width().max(1);
                 let tex_h = output.texture.height().max(1);
                 if tex_w != self.surface_width() || tex_h != self.surface_height() {
-                    if let RenderBackend::Wgpu(w) = &mut self.backend {
+                    if let Some(w) = self.backend.as_wgpu_mut() {
                         w.surface_config.width = tex_w;
                         w.surface_config.height = tex_h;
                     }
@@ -2911,9 +2911,7 @@ impl GpuVideoState {
                     .min(tex_h.saturating_sub(1));
                 let showing_terminal = self.active_terminal_id.is_some();
 
-                let RenderBackend::Wgpu(w) = &mut self.backend else {
-                    unreachable!()
-                };
+                let w = self.backend.as_wgpu_mut().expect("wgpu backend");
                 if let Some(tid) = self.active_terminal_id {
                     let tr = self.terminal_renderer.get_or_insert_with(|| {
                         terminal_win::TerminalCanvasRenderer::new(
@@ -2954,7 +2952,16 @@ impl GpuVideoState {
                         label: Some("Viewport Present Encoder"),
                     });
 
-                let (active_bg, active_bg_nearest) = w.active_bind_groups();
+                // Borrow disjoint bind-group fields directly so `maybe_backdrop` (`&w.overlay_renderer`)
+                // stays live across both render passes without conflicting with `&w`.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let (active_bg, active_bg_nearest) = if let Some(ref imp) = w.imported_frame {
+                    (&imp.bind_group, &imp.bind_group_nearest)
+                } else {
+                    (&w.bind_group, &w.bind_group_nearest)
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let (active_bg, active_bg_nearest) = (&w.bind_group, &w.bind_group_nearest);
 
                 if let Some((bd_view, bd_w, bd_h)) = maybe_backdrop {
                     let mut bd_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
