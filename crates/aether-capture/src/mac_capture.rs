@@ -1772,6 +1772,7 @@ pub struct MacCapturer {
     started_at: Instant,
     last_mode_check_at: Instant,
     last_cursor_pos: Option<(i32, i32)>,
+    last_cursor_sample_at: Instant,
 }
 
 impl MacCapturer {
@@ -1857,6 +1858,7 @@ impl MacCapturer {
             started_at: now,
             last_mode_check_at: now,
             last_cursor_pos: None,
+            last_cursor_sample_at: now - Duration::from_secs(1),
         })
     }
 
@@ -2201,7 +2203,14 @@ impl MacCapturer {
         if let Some(ref mut f) = frame {
             f.timestamp_us = self.started_at.elapsed().as_micros() as u64;
         }
-        let cursor = self.sample_cursor();
+        let cursor = if frame.is_some()
+            || self.last_cursor_sample_at.elapsed() >= Duration::from_millis(16)
+        {
+            self.last_cursor_sample_at = Instant::now();
+            self.sample_cursor()
+        } else {
+            None
+        };
         Ok(CaptureTick { frame, cursor })
     }
 

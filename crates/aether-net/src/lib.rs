@@ -3949,6 +3949,9 @@ pub struct FastMoveSender {
     sent_fast: Arc<AtomicU64>,
     /// Newest position already confirmed through the reliable path ([`NO_POS`] = none yet).
     settled: Arc<AtomicU64>,
+    /// Event-driven wakeup signaled whenever [`Self::send_move`] records a new pointer position,
+    /// allowing the settle task to sleep with zero periodic timer wakeups while the cursor is idle.
+    move_notify: Arc<tokio::sync::Notify>,
     epoch: Instant,
 }
 
@@ -3962,6 +3965,7 @@ impl FastMoveSender {
         self.settled.store(NO_POS, Ordering::Relaxed);
         let now_us = self.epoch.elapsed().as_micros() as u64;
         self.last_move_us.store(now_us, Ordering::Relaxed);
+        self.move_notify.notify_one();
         let prev_sent = self.last_sent_us.load(Ordering::Relaxed);
         if prev_sent != 0 && now_us.saturating_sub(prev_sent) < FAST_MOVE_MIN_INTERVAL_US {
             return;
@@ -4017,6 +4021,20 @@ impl FastMoveSender {
         self.sent_fast.store(latest, Ordering::Relaxed);
         self.settled.store(latest, Ordering::Relaxed);
         Some(unpack_pos(latest as u32))
+    }
+
+    /// Returns `true` when there is a trailing rate-limited fast move or unsettled resting position
+    /// still waiting to be flushed. When `false`, the input settle task needs zero periodic ticks.
+    pub fn has_pending_work(&self) -> bool {
+        let latest = self.latest.load(Ordering::Relaxed);
+        latest != NO_POS
+            && (self.sent_fast.load(Ordering::Relaxed) != latest
+                || self.settled.load(Ordering::Relaxed) != latest)
+    }
+
+    /// Completes when [`Self::send_move`] records a new pointer position.
+    pub async fn wait_for_move(&self) {
+        self.move_notify.notified().await;
     }
 }
 
@@ -4191,6 +4209,7 @@ impl DualPathInputSender {
             last_sent_us: Arc::new(AtomicU64::new(0)),
             sent_fast: Arc::new(AtomicU64::new(NO_POS)),
             settled: Arc::new(AtomicU64::new(NO_POS)),
+            move_notify: Arc::new(tokio::sync::Notify::new()),
             epoch: Instant::now(),
         }
     }

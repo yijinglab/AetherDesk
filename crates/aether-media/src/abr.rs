@@ -657,9 +657,31 @@ impl AbrController {
         // Compute dynamic RS-FEC ratio up front so ABR can budget `video * (1 + fec)` cleanly
         // inside path capacity under 25-30% cross-ISP packet loss without self-inflicted queues.
         // Uses Binomial / Gilbert-Elliott safety margin: at 25% loss -> ~64% FEC; at 30% -> ~78%.
-        let fec_floor: f32 = if is_direct || severe_congestion { 0.15 } else { 0.08 };
-        let fec_redundancy_ratio = if loss_rate_permille <= 5 {
+        // On zero-loss Gigabit LAN (<5 ms) or lossless TCP L5 Relay, drop FEC to 0.0 (zero CPU
+        // FFT work and zero wasted parity bandwidth; NACK handles rare flukes and any loss >0
+        // immediately re-arms adaptive FEC). WAN UDP / L4-XDP retain a light 2% floor at 0% loss.
+        let zero_loss_exempt = loss_rate_permille == 0
+            && !severe_congestion
+            && !moderate_congestion
+            && ((is_direct
+                && ((rtt_us > 0 && rtt_us < 5_000)
+                    || (matches!(self.active_tier, Some(NetworkTier::Tier1Lan))
+                        && baseline_rtt_us > 0
+                        && baseline_rtt_us < 5_000)))
+                || matches!(self.active_tier, Some(NetworkTier::Tier5PublicRelay)));
+        let fec_floor: f32 = if severe_congestion {
+            0.15
+        } else if zero_loss_exempt {
+            0.0
+        } else if loss_rate_permille == 0 && !moderate_congestion {
+            0.02
+        } else {
+            0.08
+        };
+        let fec_redundancy_ratio = if loss_rate_permille == 0 {
             fec_floor
+        } else if loss_rate_permille <= 5 {
+            fec_floor.max(0.08)
         } else if loss_rate_permille <= 50 {
             (loss_ratio * 1.85 + 0.08).clamp(fec_floor.max(0.10), 0.20)
         } else if loss_rate_permille <= 150 {
@@ -1800,5 +1822,35 @@ mod tests {
             "30% loss should hold FEC-budgeted crisp bitrate instead of 1.5M collapse, got {} kbps",
             d30.target_bitrate_kbps
         );
+    }
+
+    #[test]
+    fn test_zero_loss_fec_disabled_on_lan_and_tcp_relay_but_rearms_on_first_loss() {
+        let t0 = Instant::now();
+
+        // 1. Clean Gigabit LAN (<5 ms, 0% loss) -> 0.0 FEC; first 0.1% loss immediately re-arms >= 8%.
+        let mut lan = AbrController::new(40_000, 60);
+        lan.set_network_tier(NetworkTier::Tier1Lan);
+        let d_lan_clean = lan.on_path_sample_at(t0, 0, 500, 1_200, true);
+        assert_eq!(d_lan_clean.fec_redundancy_ratio, 0.0);
+        let d_lan_loss = lan.on_path_sample_at(t0 + Duration::from_millis(100), 1, 500, 1_200, true);
+        assert!(d_lan_loss.fec_redundancy_ratio >= 0.08);
+
+        // 2. Clean lossless TCP L5 Relay (0% loss) -> 0.0 FEC.
+        let mut tcp_relay = AbrController::new(15_000, 60);
+        tcp_relay.set_network_tier(NetworkTier::Tier5PublicRelay);
+        let d_tcp_clean = tcp_relay.on_path_sample_at(t0, 0, 1_000, 35_000, false);
+        assert_eq!(d_tcp_clean.fec_redundancy_ratio, 0.0);
+
+        // 3. Clean WAN UDP / L4-XDP (0% loss) -> light 2% floor (not 0%, not 15%).
+        let mut wan = AbrController::new(20_000, 60);
+        wan.set_network_tier(NetworkTier::Tier4XdpRelay);
+        let d_wan_clean = wan.on_path_sample_at(t0, 0, 1_000, 25_000, false);
+        assert!((d_wan_clean.fec_redundancy_ratio - 0.02).abs() < 1e-6);
+
+        let mut p2p_wan = AbrController::new(20_000, 60);
+        p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+        let d_p2p_clean = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
+        assert!((d_p2p_clean.fec_redundancy_ratio - 0.02).abs() < 1e-6);
     }
 }

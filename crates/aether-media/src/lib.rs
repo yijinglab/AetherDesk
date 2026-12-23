@@ -173,4 +173,67 @@ mod tests {
         assert_eq!(frame.frame_seq, 100);
         assert_eq!(frame.bitstream.as_ref(), payload.as_slice());
     }
+
+    #[test]
+    fn test_single_slab_zero_fec_and_trailing_parity_does_not_rearm_incomplete_slot() {
+        // 1. Zero-FEC (0.0 ratio): single-slab packetizer emits exact data_shards (0 parity),
+        //    and roundtrips bit-identically via `push_datagram_with_header`.
+        let payload: Vec<u8> = (0..50_010usize)
+            .map(|i| ((i * 29 + 11) & 0xFF) as u8)
+            .collect();
+        let zero_dgrams =
+            packetize_frame_with_fec(&payload, 1, 7, 10_000, false, false, false, 1200, 0.0)
+                .unwrap();
+        let first_hdr = aether_proto::VideoShardHeader::decode(&zero_dgrams[0]).unwrap();
+        assert_eq!(first_hdr.data_shards, first_hdr.total_shards);
+        assert_eq!(zero_dgrams.len(), usize::from(first_hdr.data_shards));
+
+        let mut reasm = FrameReassembler::new(8);
+        let mut assembled = None;
+        for d in zero_dgrams {
+            let hdr = aether_proto::VideoShardHeader::decode(&d).unwrap();
+            if let Some(f) = reasm.push_datagram_with_header(hdr, d, 10_500).unwrap() {
+                assembled = Some(f);
+            }
+        }
+        let frame = assembled.expect("zero-FEC frame must reassemble");
+        assert_eq!(frame.bitstream.as_ref(), payload.as_slice());
+        assert!(!reasm.has_incomplete_slots());
+
+        // 2. With FEC parity shards present: once all K data shards arrive and emit frame #8,
+        //    subsequent trailing parity shards MUST be silently dropped without creating an
+        //    incomplete slot (prevents re-arming 3 ms NACK polling & active_path_stats storm).
+        let fec_dgrams =
+            packetize_frame_with_fec(&payload, 1, 8, 26_000, false, false, false, 1200, 0.15)
+                .unwrap();
+        let fec_hdr = aether_proto::VideoShardHeader::decode(&fec_dgrams[0]).unwrap();
+        let k = usize::from(fec_hdr.data_shards);
+        assert!(fec_dgrams.len() > k);
+
+        let mut emitted = None;
+        for d in &fec_dgrams[..k] {
+            let hdr = aether_proto::VideoShardHeader::decode(d).unwrap();
+            if let Some(f) = reasm
+                .push_datagram_with_header(hdr, d.clone(), 26_500)
+                .unwrap()
+            {
+                emitted = Some(f);
+            }
+        }
+        let f8 = emitted.expect("frame #8 should emit immediately upon K original shards");
+        assert_eq!(f8.bitstream.as_ref(), payload.as_slice());
+        assert!(!reasm.has_incomplete_slots());
+
+        for trailing_parity in &fec_dgrams[k..] {
+            let hdr = aether_proto::VideoShardHeader::decode(trailing_parity).unwrap();
+            assert!(reasm
+                .push_datagram_with_header(hdr, trailing_parity.clone(), 26_600)
+                .unwrap()
+                .is_none());
+            assert!(
+                !reasm.has_incomplete_slots(),
+                "trailing parity shard must never re-arm incomplete slot state"
+            );
+        }
+    }
 }

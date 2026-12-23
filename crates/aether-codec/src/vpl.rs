@@ -1393,8 +1393,16 @@ impl VplEncoder {
                 return Ok(None);
             }
             let mut out = self.bitstream_buf[offset..offset + len].to_vec();
-            let is_kf = (bs.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0
-                || is_annexb_keyframe(&out, self.codec);
+            // Trust `MFX_FRAMETYPE_P` to skip full-bitstream Annex-B NAL scanning (which allocates
+            // 2 temporary Vecs) on steady-state P-frames; fall back to NAL scan only when the
+            // driver leaves FrameType unspecified (0).
+            let is_kf = if (bs.FrameType & (MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_I)) != 0 {
+                true
+            } else if (bs.FrameType & MFX_FRAMETYPE_P) != 0 {
+                false
+            } else {
+                is_annexb_keyframe(&out, self.codec)
+            };
             if is_kf {
                 let inband_hdrs = extract_parameter_sets_from_annexb(&out, self.codec);
                 if self.cached_headers.is_empty() && !inband_hdrs.is_empty() {

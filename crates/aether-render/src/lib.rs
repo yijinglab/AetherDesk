@@ -5231,12 +5231,21 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         gpu.window.set_title(&full_title);
                         gpu.last_window_title = full_title;
                     }
-                    let bar_changed = gpu.overlay_state.hud_pill_text != pill_text
-                        || gpu.overlay_state.hud_warn != warn
-                        || gpu.overlay_state.status_details.signal_level != details.signal_level
-                        || gpu.overlay_state.status_details.session_timer_text
-                            != details.session_timer_text
-                        || gpu.overlay_state.status_details.active_note != details.active_note;
+                    // Fullscreen mode hides the top bar (including `session_timer_text`,
+                    // `hud_pill_text`, and `active_note`) and only renders the small corner FAB
+                    // signal indicator. Do not mark the 33 MB fullscreen overlay dirty on hidden
+                    // 1 Hz timer ticks when signal/warn state hasn't changed!
+                    let bar_changed = if gpu.overlay_state.is_fullscreen {
+                        gpu.overlay_state.hud_warn != warn
+                            || gpu.overlay_state.status_details.signal_level != details.signal_level
+                    } else {
+                        gpu.overlay_state.hud_pill_text != pill_text
+                            || gpu.overlay_state.hud_warn != warn
+                            || gpu.overlay_state.status_details.signal_level != details.signal_level
+                            || gpu.overlay_state.status_details.session_timer_text
+                                != details.session_timer_text
+                            || gpu.overlay_state.status_details.active_note != details.active_note
+                    };
                     let details_changed = gpu.overlay_state.status_details != details;
                     gpu.overlay_state.hud_pill_text = pill_text;
                     gpu.overlay_state.hud_warn = warn;
@@ -6052,7 +6061,7 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                                 position.y.max(0.0).round() as u32,
                             ));
                             gpu.overlay_state.dirty = true;
-                            gpu.render_current();
+                            gpu.window.request_redraw();
                         }
                         self.cursor_over_ui = true;
                         self.apply_native_cursor_icon(CursorIcon::Move);

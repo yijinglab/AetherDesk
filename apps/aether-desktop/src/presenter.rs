@@ -2760,6 +2760,8 @@ pub async fn serve_authenticated_peer(
         let fake_online_awake_streak = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let fake_online_probe_inflight = Arc::new(AtomicBool::new(false));
         let mut last_fake_online_probe_at = Instant::now();
+        let mon_count_probe_inflight = Arc::new(AtomicBool::new(false));
+        let mon_count_probe_result = Arc::new(std::sync::atomic::AtomicU8::new(last_topology_mon_count));
 
         let publish_topology = |cap: &DesktopCapturer, sess: &Option<SessionDisplay>| {
             let has_sec_vdd = sess.as_ref().is_some_and(SessionDisplay::has_second_vdd);
@@ -3286,7 +3288,13 @@ pub async fn serve_authenticated_peer(
                 capturer.request_cursor_shape_refresh();
             }
 
-            let mut tick = match capturer.poll_next(0) {
+            let wake_gen_before_poll = wake_cap.generation();
+            // Windows DXGI uses non-blocking `timeout_ms = 0` so `AcquireNextFrame` never holds
+            // the shared `ID3D11Device` critical section; macOS `SCStream` uses an event-driven
+            // `Condvar` with zero encoder lock contention, so waiting up to 8 ms inside `poll_next`
+            // delivers incoming frames in <0.1 ms instead of falling into an 8 ms blind poll sleep.
+            let poll_timeout_ms: u32 = if cfg!(target_os = "macos") { 8 } else { 0 };
+            let mut tick = match capturer.poll_next(poll_timeout_ms) {
                 Ok(tick) => {
                     consecutive_poll_errors = 0;
                     tick
@@ -3742,7 +3750,19 @@ pub async fn serve_authenticated_peer(
                     if session_display.as_ref().is_some_and(SessionDisplay::has_second_vdd) {
                         let _ = aether_vdd::display::ensure_physical_primary_if_present();
                     }
-                    let live_mon_count = DesktopCapturer::monitor_count().max(1);
+                    // Run `DesktopCapturer::monitor_count()` off the capture thread so synchronous
+                    // OS/compositor probes (e.g. Linux Niri `niri msg` subprocess or Wayland
+                    // roundtrips) never stall live video capture.
+                    if !mon_count_probe_inflight.swap(true, Ordering::AcqRel) {
+                        let inflight = mon_count_probe_inflight.clone();
+                        let out_cnt = mon_count_probe_result.clone();
+                        std::thread::spawn(move || {
+                            let cnt = DesktopCapturer::monitor_count().max(1);
+                            out_cnt.store(cnt, Ordering::Release);
+                            inflight.store(false, Ordering::Release);
+                        });
+                    }
+                    let live_mon_count = mon_count_probe_result.load(Ordering::Acquire).max(1);
                     if live_mon_count != last_topology_mon_count {
                         last_topology_mon_count = live_mon_count;
                         publish_topology(&capturer, &session_display);
@@ -3821,18 +3841,22 @@ pub async fn serve_authenticated_peer(
                 }
                 last_pixel_store_at = Instant::now();
                 slot_producer.store(desktop);
-            } else {
+            } else if cfg!(target_os = "windows") {
                 // Sleep completely outside DXGI `AcquireNextFrame` with ZERO `ID3D11Device` lock held:
                 // 1 ms during active interaction, or 8 ms low-power wait when idle that wakes in
                 // <15 us via `wake_cap` the instant a remote click, keystroke, or drag arrives!
+                // Passing `wake_gen_before_poll` prevents losing notifications fired during `poll_next`.
                 let last_in = last_input_cap.load(Ordering::Relaxed);
                 let now_ms = session_input_epoch.elapsed().as_millis() as u64;
                 let input_active = last_in > 0 && now_ms.saturating_sub(last_in) <= 1_500;
-                wake_cap.wait_timeout(Duration::from_millis(if input_active || has_cursor_tick {
-                    1
-                } else {
-                    8
-                }));
+                wake_cap.wait_since_timeout(
+                    wake_gen_before_poll,
+                    Duration::from_millis(if input_active || has_cursor_tick {
+                        1
+                    } else {
+                        8
+                    }),
+                );
             }
         }
         stop_cap.store(true, Ordering::Relaxed);
@@ -3886,6 +3910,7 @@ pub async fn serve_authenticated_peer(
         .name("aether-video-pacer".into())
         .spawn(move || {
             let _mmcss = MmcssGuard::games();
+            let pacer_waiter = PreciseWaiter::new();
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut last_drop_warn = Instant::now() - Duration::from_secs(10);
 
@@ -3893,7 +3918,7 @@ pub async fn serve_authenticated_peer(
                 if stop_pacer.load(Ordering::Relaxed) || conn_pacer.close_reason().is_some() {
                     break;
                 }
-                let job = match pacer_rx.recv_timeout(Duration::from_millis(20)) {
+                let job = match pacer_rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(j) => j,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3905,18 +3930,14 @@ pub async fn serve_authenticated_peer(
                     job.active_tier,
                     NetworkTier::Tier4XdpRelay | NetworkTier::Tier5PublicRelay
                 );
-                let eff_fec_ratio = if job.encoded.is_keyframe {
-                    // Keyframe super-protection: 1.25x FEC boost (up to 110% parity at 30% loss)
-                    // guarantees first-shot IDR completion and prevents catastrophic PLI storms.
-                    (job.fec_ratio * 1.25).clamp(
-                        if job.low_rtt_direct { 0.25 } else { 0.30 },
-                        1.10,
-                    )
-                } else if job.fast_direct_path && job.path_rtt < Duration::from_millis(5) {
-                    job.fec_ratio.min(0.05)
-                } else {
-                    job.fec_ratio
-                };
+                let eff_fec_ratio = compute_effective_fec_ratio(
+                    job.fec_ratio,
+                    job.encoded.is_keyframe,
+                    job.low_rtt_direct,
+                    job.fast_direct_path,
+                    job.path_rtt,
+                    job.active_tier,
+                );
                 let high_loss_mode = eff_fec_ratio >= 0.35 && !job.low_rtt_direct;
                 let raw_mtu = conn_pacer.max_datagram_size().unwrap_or(1200);
                 // Under heavy cross-ISP packet loss, cap datagram MTU at 1050 B to avoid PPPoE /
@@ -4017,10 +4038,11 @@ pub async fn serve_authenticated_peer(
                             let max_p_pace = (job.min_interval * 3 / 4)
                                 .clamp(Duration::from_millis(4), Duration::from_millis(16));
                             Some((wan_chunk.min(8), max_p_pace))
-                        } else if job.low_rtt_direct && total_dgram_bytes > 131_072 {
-                            Some((12usize, Duration::from_millis(12)))
-                        } else if job.low_rtt_direct && datagrams.len() > 36 {
-                            Some((12usize, Duration::from_millis(6)))
+                        } else if job.low_rtt_direct
+                            && job.encoded.is_keyframe
+                            && total_dgram_bytes > 131_072
+                        {
+                            Some((16usize, Duration::from_millis(8)))
                         } else {
                             None
                         };
@@ -4068,25 +4090,13 @@ pub async fn serve_authenticated_peer(
                         } else {
                             raw_window.min(job.min_interval).min(max_pace)
                         };
-                        let chunks: Vec<&[bytes::Bytes]> = datagrams.chunks(chunk_size).collect();
-                        let num_chunks = chunks.len().max(1) as u32;
+                        let num_chunks = datagrams.len().div_ceil(chunk_size).max(1) as u32;
                         let step = pace_window / num_chunks;
                         let burst_start = Instant::now();
-                        for (idx, chunk) in chunks.into_iter().enumerate() {
+                        for (idx, chunk) in datagrams.chunks(chunk_size).enumerate() {
                             if idx > 0 && !step.is_zero() {
                                 let target_at = burst_start + step * (idx as u32);
-                                loop {
-                                    let now = Instant::now();
-                                    if now >= target_at {
-                                        break;
-                                    }
-                                    if target_at - now >= Duration::from_millis(4) {
-                                        std::thread::sleep(Duration::from_millis(1));
-                                    } else {
-                                        std::hint::spin_loop();
-                                        std::thread::yield_now();
-                                    }
-                                }
+                                pacer_waiter.sleep_until(target_at);
                             }
                             if !send_frame(chunk) {
                                 frame_dropped = true;
@@ -4193,6 +4203,10 @@ pub async fn serve_authenticated_peer(
             let mut hw_fps_cap: u8 = 60;
             let mut last_hw_fps_step_at = Instant::now();
             let mut held_async_encoded: Option<aether_codec::EncodedVideoFrame> = None;
+            let enc_waiter = PreciseWaiter::new();
+            let mut cached_enc_path_stats: Option<aether_net::ActivePathStats> = None;
+            let mut cached_enc_relay_rtt: Option<Duration> = None;
+            let mut last_enc_path_stats_at: Option<Instant> = None;
             let mut last_encoded_epoch: u32 = 1;
             let mut was_video_paused = false;
             #[cfg(target_os = "windows")]
@@ -4424,12 +4438,7 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us,
                             &reported_backend,
                         );
-                        let rem = gate - now;
-                        if rem > Duration::from_millis(2) {
-                            std::thread::sleep(rem.min(Duration::from_millis(2)));
-                        } else {
-                            std::thread::yield_now();
-                        }
+                        enc_waiter.sleep_until(gate);
                         continue;
                     }
                 }
@@ -4438,10 +4447,18 @@ pub async fn serve_authenticated_peer(
                 // (uncongested loop delay incl. reassembly + hardware decode). Using the smoothed
                 // RTT let queueing grow the window, which queued more frames (positive feedback,
                 // seen as ~2s latency at relay session start). Keep a 4-frame floor for LAN jitter.
+                if last_enc_path_stats_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
+                    cached_enc_path_stats = aether_net::active_path_stats(&conn_enc);
+                    cached_enc_relay_rtt = aether_net::best_relay_path_rtt(&conn_enc);
+                    last_enc_path_stats_at = Some(Instant::now());
+                }
                 let ack_rtt_us = if state_snap.min_ack_rtt_us > 0 {
                     state_snap.min_ack_rtt_us
                 } else {
-                    aether_net::active_path_stats(&conn_enc)
+                    cached_enc_path_stats
+                        .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
                         .unwrap_or(20_000)
                 };
@@ -4584,11 +4601,10 @@ pub async fn serve_authenticated_peer(
                     continue;
                 }
 
-                let path_stats = aether_net::active_path_stats(&conn_enc);
+                let path_stats = cached_enc_path_stats.as_ref();
                 let is_lan_path = path_stats
-                    .as_ref()
                     .is_some_and(|s| s.is_direct && s.mode_label == "LAN");
-                let path_rtt = path_stats.as_ref().map(|s| s.rtt).unwrap_or_default();
+                let quic_path_rtt = path_stats.map(|s| s.rtt).unwrap_or_default();
                 let (udp_fp_route, xdp_relay_rtt) = {
                     let g = udp_fp_enc.lock();
                     let r = g.as_ref().and_then(|fp| fp.active_route_snapshot());
@@ -4598,10 +4614,17 @@ pub async fn serve_authenticated_peer(
                     });
                     (r, rtt)
                 };
-                let effective_relay_rtt =
-                    xdp_relay_rtt.or_else(|| aether_net::best_relay_path_rtt(&conn_enc));
+                // Prefer direct UdpFastPath RTT over QUIC relay RTT when UdpFastPath direct P2P is
+                // carrying live video so LAN (<5 ms) zero-loss FEC & pacing see the real link RTT.
+                let path_rtt = match &udp_fp_route {
+                    Some(UdpFastPathRoute::DirectP2p { rtt_us, .. }) if *rtt_us > 0 => {
+                        Duration::from_micros(u64::from(*rtt_us))
+                    }
+                    _ => quic_path_rtt,
+                };
+                let effective_relay_rtt = xdp_relay_rtt.or(cached_enc_relay_rtt);
                 let fast_direct_path = aether_net::should_prefer_quic_direct(
-                    path_stats.as_ref(),
+                    path_stats,
                     effective_relay_rtt,
                     loss_pm_enc,
                 );
@@ -4737,10 +4760,21 @@ pub async fn serve_authenticated_peer(
                     continue;
                 }
 
-                // Pure event-driven desktop capture wait (OpenUU / CrossDesk / RustDesk pattern):
-                // mouse & keyboard events ride dedicated out-of-band input/cursor channels and must
-                // NEVER synthesize fake 4K video re-encodes when desktop pixels haven't changed.
-                let slot_wait = Duration::from_millis(2);
+                // Pure event-driven desktop capture wait (`LatestFrameSlot::store` wakes the
+                // Condvar in <10 us the instant a frame arrives). Keep 2 ms polling ONLY while
+                // draining in-flight async HW encoder output; 8 ms during active settle/motion;
+                // 50 ms (20 Hz vs 500 Hz = 25x fewer wakeups) when genuinely idle.
+                let slot_wait = if encoder.has_pending_hw_output() {
+                    Duration::from_millis(2)
+                } else if pending_static_idr_companion
+                    || had_motion_burst
+                    || state_snap.force_keyframe
+                    || last_frame_sent.elapsed() < Duration::from_millis(250)
+                {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_millis(50)
+                };
 
                 let epoch_switched = state_snap.capture_epoch != last_encoded_epoch;
                 if epoch_switched {

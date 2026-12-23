@@ -211,15 +211,38 @@ impl FrameReassembler {
         self.push_datagram_inner(datagram, Some(arrival_now_us))
     }
 
+    /// Inserts an incoming video shard whose fixed 20-byte [`VideoShardHeader`] was already
+    /// decoded by the caller, avoiding redundant header parsing on the per-packet hot path.
+    pub fn push_datagram_with_header(
+        &mut self,
+        hdr: VideoShardHeader,
+        datagram: Bytes,
+        arrival_now_us: u32,
+    ) -> Result<Option<ReassembledFrame>, MediaError> {
+        self.push_datagram_decoded(hdr, datagram, Some(arrival_now_us))
+    }
+
     fn push_datagram_inner(
         &mut self,
+        datagram: Bytes,
+        arrival_now_us: Option<u32>,
+    ) -> Result<Option<ReassembledFrame>, MediaError> {
+        let hdr = VideoShardHeader::decode(&datagram)?;
+        self.push_datagram_decoded(hdr, datagram, arrival_now_us)
+    }
+
+    fn push_datagram_decoded(
+        &mut self,
+        hdr: VideoShardHeader,
         mut datagram: Bytes,
         arrival_now_us: Option<u32>,
     ) -> Result<Option<ReassembledFrame>, MediaError> {
         if let Some(t) = arrival_now_us {
             self.latest_arrival_us = Some(t);
         }
-        let hdr = VideoShardHeader::decode(&datagram)?;
+        if datagram.len() < VIDEO_HEADER_LEN {
+            return Ok(None);
+        }
         let payload = datagram.split_off(VIDEO_HEADER_LEN);
 
         if let Some(emitted) = self.highest_emitted_seq {

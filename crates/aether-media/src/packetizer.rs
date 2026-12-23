@@ -2,7 +2,7 @@ use aether_proto::{
     ProtoError, VideoShardHeader, FLAG_KEYFRAME, FLAG_PARITY, FLAG_SYNTHETIC, FLAG_YUV444,
     VIDEO_HEADER_LEN,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use reed_solomon_simd::ReedSolomonEncoder;
 use thiserror::Error;
 
@@ -78,8 +78,12 @@ pub fn packetize_frame_with_fec(
         base_flags |= FLAG_SYNTHETIC;
     }
 
+    let shard_packet_len = VIDEO_HEADER_LEN + shard_size;
     let mut datagrams = Vec::with_capacity(total_shards);
-    let mut aligned_originals: Vec<Vec<u8>> = Vec::with_capacity(data_shards);
+    // Single contiguous slab for all data + parity datagrams: eliminates `2K + M` per-shard heap
+    // allocations, eliminates `aligned_originals: Vec<Vec<u8>>`, and eliminates one full-frame
+    // memcpy before Reed-Solomon encoding.
+    let mut slab = BytesMut::with_capacity(total_shards.saturating_mul(shard_packet_len));
 
     for idx in 0..data_shards {
         let start = idx * shard_size;
@@ -90,17 +94,6 @@ pub fn packetize_frame_with_fec(
             &[]
         };
 
-        // Store exact 2-byte length prefix inside the last shard if parity is used so recovered
-        // last shard knows exact unpadded byte count even when original last shard is lost!
-        let mut shard_buf = vec![0u8; shard_size];
-        shard_buf[..slice.len()].copy_from_slice(slice);
-        if idx + 1 == data_shards && slice.len() + 2 <= shard_size {
-            let len_bytes = (slice.len() as u16).to_be_bytes();
-            shard_buf[shard_size - 2] = len_bytes[0];
-            shard_buf[shard_size - 1] = len_bytes[1];
-        }
-
-        let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + shard_size);
         let hdr = VideoShardHeader {
             flags: base_flags,
             stream_id,
@@ -111,23 +104,25 @@ pub fn packetize_frame_with_fec(
             payload_len: slice.len() as u16,
             capture_ts_us,
         };
-        hdr.encode(&mut buf);
-        buf.extend_from_slice(&shard_buf);
-        datagrams.push(buf.freeze());
-        aligned_originals.push(shard_buf);
+        hdr.encode(&mut slab);
+        slab.extend_from_slice(slice);
+        let pad = shard_size - slice.len();
+        if pad > 0 {
+            slab.put_bytes(0, pad);
+        }
+        datagrams.push(slab.split().freeze());
     }
 
     if parity_shards > 0 {
         let mut encoder = ReedSolomonEncoder::new(data_shards, parity_shards, shard_size)?;
-        for orig in &aligned_originals {
-            encoder.add_original_shard(orig)?;
+        for dgram in &datagrams {
+            encoder.add_original_shard(&dgram[VIDEO_HEADER_LEN..])?;
         }
         let encoded = encoder.encode()?;
+        // Encode last-shard true byte length in parity `payload_len` field so receiver always
+        // knows exact tail byte length even when the last original shard was lost.
+        let tail_real_len = bitstream.len().saturating_sub((data_shards - 1) * shard_size);
         for (p_idx, parity_bytes) in encoded.recovery_iter().enumerate() {
-            let mut buf = BytesMut::with_capacity(VIDEO_HEADER_LEN + shard_size);
-            // Encode last-shard true byte length in parity `payload_len` field so receiver always
-            // knows exact tail byte length even when the last original shard was lost!
-            let tail_real_len = bitstream.len().saturating_sub((data_shards - 1) * shard_size);
             let hdr = VideoShardHeader {
                 flags: base_flags | FLAG_PARITY,
                 stream_id,
@@ -138,9 +133,9 @@ pub fn packetize_frame_with_fec(
                 payload_len: tail_real_len as u16,
                 capture_ts_us,
             };
-            hdr.encode(&mut buf);
-            buf.extend_from_slice(parity_bytes);
-            datagrams.push(buf.freeze());
+            hdr.encode(&mut slab);
+            slab.extend_from_slice(parity_bytes);
+            datagrams.push(slab.split().freeze());
         }
     }
 

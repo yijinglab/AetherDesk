@@ -63,80 +63,109 @@ pub use d3d11_csc::D3d11FrameInput;
 /// Hardware decoding is used when available unless `AETHER_HW_DECODER` is `0`, `off` or `false`.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn hardware_decoding_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_HW_DECODER")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_HW_DECODER")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Hardware encoding is used when available unless `AETHER_HW_ENCODER` is `0`, `off` or `false`.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn hardware_encoding_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_HW_ENCODER")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_HW_ENCODER")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// GPU `D3D11VideoProcessor` scaling + `BGRA -> NV12` conversion is used unless `AETHER_GPU_CSC=0`.
 #[cfg(target_os = "windows")]
 fn gpu_csc_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_GPU_CSC")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_GPU_CSC")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Direct `nvEncodeAPI64.dll` hardware encoding is preferred on NVIDIA GPUs unless `AETHER_NVENC=0`.
 #[cfg(target_os = "windows")]
 fn nvenc_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_NVENC")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_NVENC")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Direct `amfrt64.dll` hardware encoding is preferred on AMD GPUs unless `AETHER_AMF=0`.
 #[cfg(target_os = "windows")]
 fn amf_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_AMF")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_AMF")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Direct Intel oneVPL / MediaSDK (`libmfx64-gen.dll` / `libmfxhw64.dll`) hardware encoding and
 /// decoding is preferred on Intel GPUs unless `AETHER_VPL=0`.
 #[cfg(target_os = "windows")]
 fn vpl_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_VPL")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_VPL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Optional opt-in (`AETHER_NVENC_RAW_BGRA=1`) to bypass `D3D11VideoProcessor` on 4:2:0 NVENC.
+#[cfg(target_os = "windows")]
+fn nvenc_raw_bgra_env_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("AETHER_NVENC_RAW_BGRA")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -975,6 +1004,10 @@ pub struct ScreenEncoder {
     amf_failed_device_key: Option<usize>,
     #[cfg(target_os = "windows")]
     vpl_failed_device_key: Option<usize>,
+    /// Cached `(device_ptr_key, is_intel_vendor_id)` so `ensure_gpu_pipeline` never calls COM
+    /// `IDXGIDevice::GetAdapter()::GetDesc()` on every encoded frame.
+    #[cfg(target_os = "windows")]
+    cached_intel_adapter: Option<(usize, bool)>,
     #[cfg(target_os = "windows")]
     last_d3d11_surface: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     #[cfg(target_os = "windows")]
@@ -1081,6 +1114,8 @@ impl ScreenEncoder {
             amf_failed_device_key: None,
             #[cfg(target_os = "windows")]
             vpl_failed_device_key: None,
+            #[cfg(target_os = "windows")]
+            cached_intel_adapter: None,
             #[cfg(target_os = "windows")]
             last_d3d11_surface: None,
             #[cfg(target_os = "windows")]
@@ -1760,14 +1795,21 @@ impl ScreenEncoder {
         }
 
         let dev_key_probe = input.device.as_raw() as usize;
-        let is_intel_adapter = unsafe {
-            input
-                .device
-                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
-                .ok()
-                .and_then(|d| d.GetAdapter().ok())
-                .and_then(|a| a.GetDesc().ok())
-                .is_some_and(|desc| desc.VendorId == 0x8086)
+        let is_intel_adapter = match self.cached_intel_adapter {
+            Some((k, val)) if k == dev_key_probe => val,
+            _ => {
+                let val = unsafe {
+                    input
+                        .device
+                        .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                        .ok()
+                        .and_then(|d| d.GetAdapter().ok())
+                        .and_then(|a| a.GetDesc().ok())
+                        .is_some_and(|desc| desc.VendorId == 0x8086)
+                };
+                self.cached_intel_adapter = Some((dev_key_probe, val));
+                val
+            }
         };
         let want_hw_yuv444 = self.yuv444 && self.hevc_requested && !self.hevc_failed;
         let preserve_exact_dims = want_hw_yuv444
@@ -2508,10 +2550,7 @@ impl ScreenEncoder {
             } else {
                 false
             };
-            let allow_nvenc_raw_bgra = nvenc_direct_444_ok
-                || std::env::var("AETHER_NVENC_RAW_BGRA")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+            let allow_nvenc_raw_bgra = nvenc_direct_444_ok || nvenc_raw_bgra_env_enabled();
             if allow_nvenc_raw_bgra
                 && self.hw.as_ref().is_some_and(HwEncoder::is_nvenc)
                 && input.width == enc_w
@@ -4220,7 +4259,8 @@ impl ScreenDecoder {
                 }
 
                 #[cfg(target_os = "windows")]
-                {
+                let mut recycle_slot = {
+                    let mut recycle = recycle;
                     if is_keyframe && self.active_stream != Some(stream_sig) {
                         self.h264_tracker.on_stream_reset();
                     }
@@ -4230,7 +4270,7 @@ impl ScreenDecoder {
                         height,
                         bt709,
                         is_keyframe,
-                        recycle,
+                        &mut recycle,
                     ) {
                         if matches!(&result, Ok(Some(_)))
                             || (is_keyframe
@@ -4241,9 +4281,9 @@ impl ScreenDecoder {
                         }
                         return result;
                     }
-                }
-                #[cfg(target_os = "windows")]
-                let mut recycle_slot = None;
+                    // Hardware decode bypassed/disabled: preserve `recycle` for OpenH264 reuse!
+                    recycle
+                };
                 #[cfg(target_os = "macos")]
                 let mut recycle_slot = {
                     if !self.force_openh264 && hardware_decoding_allowed() && !self.vt_h264_failed {
@@ -4404,6 +4444,7 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "windows")]
                 {
+                    let mut recycle = recycle;
                     if is_keyframe && self.active_stream != Some(stream_sig) {
                         self.hevc_tracker.on_stream_reset();
                     }
@@ -4414,7 +4455,7 @@ impl ScreenDecoder {
                         height,
                         bt709,
                         is_keyframe,
-                        recycle,
+                        &mut recycle,
                     ) {
                         if matches!(&result, Ok(Some(_)))
                             || (is_keyframe
@@ -4532,6 +4573,7 @@ impl ScreenDecoder {
                 }
                 #[cfg(target_os = "windows")]
                 {
+                    let mut recycle = recycle;
                     if is_keyframe && self.active_stream != Some(stream_sig) {
                         self.av1_tracker.on_stream_reset();
                     }
@@ -4542,7 +4584,7 @@ impl ScreenDecoder {
                         height,
                         bt709,
                         is_keyframe,
-                        recycle,
+                        &mut recycle,
                     ) {
                         if matches!(&result, Ok(Some(_)))
                             || (is_keyframe
@@ -4789,7 +4831,7 @@ impl ScreenDecoder {
         height: u32,
         bt709: bool,
         is_keyframe: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        recycle: &mut Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
         self.decode_mf_hardware(
             VideoCodec::H264,
@@ -4811,7 +4853,7 @@ impl ScreenDecoder {
         height: u32,
         bt709: bool,
         is_keyframe: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        recycle: &mut Option<DecodedYuvPlanes>,
     ) -> Option<Result<Option<DecodedYuvPlanes>, CodecError>> {
         if self.force_openh264 || !hardware_decoding_allowed() {
             return None;
@@ -4885,7 +4927,7 @@ impl ScreenDecoder {
 
         let result = slot
             .as_mut()?
-            .decode_into(annexb, width, height, bt709, recycle);
+            .decode_into(annexb, width, height, bt709, recycle.take());
         let (mut failure_err, is_stall) = match result {
             Ok(Some(planes)) => {
                 self.awaiting_keyframe = false;
@@ -5615,5 +5657,44 @@ mod tests {
             format_hw_decoder_open_errors(&errs),
             "MF-DXVA: HEVC hardware MFT unavailable"
         );
+    }
+
+    #[test]
+    fn test_openh264_decode_preserves_recycled_plane_allocations() {
+        // Regression proof: forcing OpenH264 decode (especially on Windows where `decode_h264_hardware`
+        // previously consumed and dropped `recycle` on early `None` return) MUST reuse the caller's
+        // existing `y_plane` heap allocation across consecutive frames with zero reallocation.
+        let (w, h) = (320u32, 180u32);
+        let bgra1 = vec![0x44u8; (w * h * 4) as usize];
+        let mut bgra2 = bgra1.clone();
+        for px in bgra2.chunks_exact_mut(4).take(4096) {
+            px[0] = 0xAA;
+            px[1] = 0x55;
+            px[2] = 0xCC;
+        }
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
+        let f1 = enc.encode_bgra(w, h, &bgra1).unwrap().unwrap();
+        let f2 = enc.encode_bgra(w, h, &bgra2).unwrap().unwrap();
+
+        let mut dec = ScreenDecoder::new();
+        dec.set_force_openh264(true);
+        let p1 = dec
+            .decode_packet_with_recycle(&f1.payload, None)
+            .unwrap()
+            .expect("first OpenH264 frame");
+        let y_ptr_1 = p1.y_plane.as_ptr();
+        let y_cap_1 = p1.y_plane.capacity();
+
+        let p2 = dec
+            .decode_packet_with_recycle(&f2.payload, Some(p1))
+            .unwrap()
+            .expect("second OpenH264 frame reusing recycled buffer");
+        assert_eq!(
+            p2.y_plane.as_ptr(),
+            y_ptr_1,
+            "OpenH264 decode failed to reuse recycled y_plane buffer (dropped recycle)"
+        );
+        assert_eq!(p2.y_plane.capacity(), y_cap_1);
     }
 }

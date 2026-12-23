@@ -2393,8 +2393,10 @@ impl AmfDecoder {
                     let reuse = latest.take().or_else(|| recycle_slot.take());
                     match self.drain_one_surface(out_data, req_w, req_h, bt709, reuse) {
                         Ok(Some(planes)) => {
-                            latest = Some(planes);
-                            continue;
+                            // Immediately return the decoded surface instead of looping into a
+                            // second `QueryOutput` that blocks for the full `QueryTimeout = 2 ms`
+                            // waiting on a non-existent second frame.
+                            return Ok(Some(planes));
                         }
                         Ok(None) => continue,
                         Err(err) if err.contains("smaller than stream") && reinit_count < 3 => {

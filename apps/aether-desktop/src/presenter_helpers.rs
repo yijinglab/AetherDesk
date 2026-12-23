@@ -3,8 +3,12 @@
 
 use aether_capture::CapturedDesktopFrame;
 use aether_input::is_windows_system_profile_path;
+use aether_media::NetworkTier;
 use parking_lot::{Condvar, Mutex};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 /// Standing-queue drain: when a frame's send->ACK time exceeds its 30 s floor by more than
 /// `DRAIN_ENTER_US`, throttle in-flight frames down to 1-2 until the excess drops below `DRAIN_EXIT_US`.
@@ -40,18 +44,180 @@ impl CaptureWakeSignal {
         }
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        *self.gen.lock()
+    }
+
     pub(crate) fn notify(&self) {
         let mut g = self.gen.lock();
         *g = g.wrapping_add(1);
         self.cv.notify_one();
     }
 
-    pub(crate) fn wait_timeout(&self, timeout: Duration) {
+    /// Waits up to `timeout` ONLY if `notify()` has not been called since `seen_gen` was sampled.
+    /// Prevents lost wakeups when input or control events fire while the capture thread is inside
+    /// `poll_next(0)`.
+    pub(crate) fn wait_since_timeout(&self, seen_gen: u64, timeout: Duration) {
         let mut g = self.gen.lock();
-        let seen = *g;
-        if *g == seen {
+        if *g == seen_gen {
             let _ = self.cv.wait_for(&mut g, timeout);
         }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: Duration) {
+        let seen = self.generation();
+        self.wait_since_timeout(seen, timeout);
+    }
+}
+
+/// Zero-busy-spin sub-millisecond timer used by the video pacer and frame-rate gate.
+/// Uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` on Windows 10 1803+ (~0.5 ms kernel sleep accuracy
+/// with 0% CPU burn) and `std::thread::sleep` (`nanosleep`) on macOS/Linux.
+#[cfg(target_os = "windows")]
+pub(crate) struct PreciseWaiter {
+    handle: isize,
+}
+
+#[cfg(target_os = "windows")]
+impl PreciseWaiter {
+    pub(crate) fn new() -> Self {
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateWaitableTimerExW(
+                attrs: *const std::ffi::c_void,
+                name: *const u16,
+                flags: u32,
+                access: u32,
+            ) -> isize;
+        }
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self { handle }
+    }
+
+    pub(crate) fn sleep_until(&self, target: Instant) {
+        let now = Instant::now();
+        if now >= target {
+            return;
+        }
+        let rem = target - now;
+        if rem < Duration::from_micros(250) {
+            return;
+        }
+        if self.handle != 0 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetWaitableTimer(
+                    timer: isize,
+                    due_time: *const i64,
+                    period: i32,
+                    completion: *const std::ffi::c_void,
+                    arg: *const std::ffi::c_void,
+                    resume: i32,
+                ) -> i32;
+                fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+            }
+            let due_100ns = -((rem.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64);
+            let ok = unsafe {
+                SetWaitableTimer(
+                    self.handle,
+                    &due_100ns,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    WaitForSingleObject(self.handle, 0xFFFF_FFFF);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(rem);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for PreciseWaiter {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CloseHandle(handle: isize) -> i32;
+            }
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) struct PreciseWaiter;
+
+#[cfg(not(target_os = "windows"))]
+impl PreciseWaiter {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn sleep_until(&self, target: Instant) {
+        let now = Instant::now();
+        if now >= target {
+            return;
+        }
+        let rem = target - now;
+        if rem >= Duration::from_micros(250) {
+            std::thread::sleep(rem);
+        }
+    }
+}
+
+/// Computes the final per-frame RS-FEC redundancy ratio from ABR's recommendation:
+/// - Clean zero-loss Gigabit LAN (`< 5 ms`) or lossless TCP L5 Relay (`Tier5PublicRelay`): `0.0`
+///   for both P-frames and IDRs (zero FFT CPU / zero parity overhead; NACK handles rare flukes and
+///   any non-zero loss immediately re-arms ABR FEC).
+/// - Clean zero-loss WAN UDP / L4-XDP (`fec_ratio <= 0.03`): keeps light `0.02` P-frame / `0.10`
+///   IDR floor to absorb sudden first-burst ISP drops.
+/// - Lossy links (`fec_ratio > 0.03`): full adaptive FEC + 1.25× IDR super-protection (`0.25..=1.10`).
+pub(crate) fn compute_effective_fec_ratio(
+    abr_fec_ratio: f32,
+    is_keyframe: bool,
+    low_rtt_direct: bool,
+    fast_direct_path: bool,
+    path_rtt: Duration,
+    active_tier: NetworkTier,
+) -> f32 {
+    let clean_zero_loss_lan = abr_fec_ratio <= 0.001
+        && (low_rtt_direct || fast_direct_path)
+        && path_rtt > Duration::ZERO
+        && path_rtt < Duration::from_millis(5);
+    let clean_zero_loss_tcp_relay =
+        abr_fec_ratio <= 0.001 && active_tier == NetworkTier::Tier5PublicRelay;
+    if clean_zero_loss_lan || clean_zero_loss_tcp_relay {
+        return 0.0;
+    }
+    if is_keyframe {
+        if abr_fec_ratio <= 0.03 {
+            // Light IDR baseline on zero-loss WAN UDP / L4-XDP links.
+            0.10
+        } else {
+            (abr_fec_ratio * 1.25).clamp(if low_rtt_direct { 0.25 } else { 0.30 }, 1.10)
+        }
+    } else if fast_direct_path && path_rtt > Duration::ZERO && path_rtt < Duration::from_millis(5) {
+        abr_fec_ratio.min(0.05)
+    } else {
+        abr_fec_ratio
     }
 }
 
@@ -317,5 +483,108 @@ mod tests {
         assert!(is_motion_burst_frame(13));
         assert!(is_motion_burst_frame(250));
         assert!(is_motion_burst_frame(1000));
+    }
+
+    #[test]
+    fn test_capture_wake_signal_does_not_lose_pre_wait_notify() {
+        let sig = CaptureWakeSignal::new();
+        let seen = sig.generation();
+        // Notify fires BEFORE `wait_since_timeout` (e.g. while capture thread was inside poll_next).
+        sig.notify();
+        let t0 = Instant::now();
+        sig.wait_since_timeout(seen, Duration::from_millis(500));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "pre-wait notify must wake immediately instead of sleeping 500 ms"
+        );
+    }
+
+    #[test]
+    fn test_compute_effective_fec_ratio_policy() {
+        // 0% loss LAN (<5 ms): 0.0 for both P-frame and IDR.
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                false,
+                true,
+                true,
+                Duration::from_millis(1),
+                NetworkTier::Tier1Lan,
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                true,
+                true,
+                true,
+                Duration::from_millis(1),
+                NetworkTier::Tier1Lan,
+            ),
+            0.0
+        );
+
+        // 0% loss TCP L5 Relay: 0.0 for both P-frame and IDR.
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                false,
+                false,
+                false,
+                Duration::from_millis(35),
+                NetworkTier::Tier5PublicRelay,
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                true,
+                false,
+                false,
+                Duration::from_millis(35),
+                NetworkTier::Tier5PublicRelay,
+            ),
+            0.0
+        );
+
+        // 0% loss WAN UDP / L4-XDP: light 2% P-frame / 10% IDR baseline.
+        assert!(
+            (compute_effective_fec_ratio(
+                0.02,
+                false,
+                false,
+                false,
+                Duration::from_millis(25),
+                NetworkTier::Tier4XdpRelay,
+            ) - 0.02)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (compute_effective_fec_ratio(
+                0.02,
+                true,
+                false,
+                false,
+                Duration::from_millis(25),
+                NetworkTier::Tier4XdpRelay,
+            ) - 0.10)
+                .abs()
+                < 1e-6
+        );
+
+        // Lossy WAN link: full keyframe super-protection preserved.
+        assert!(
+            compute_effective_fec_ratio(
+                0.25,
+                true,
+                false,
+                false,
+                Duration::from_millis(45),
+                NetworkTier::Tier4XdpRelay,
+            ) >= 0.30
+        );
     }
 }

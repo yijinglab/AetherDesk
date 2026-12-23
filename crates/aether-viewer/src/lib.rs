@@ -32,7 +32,7 @@ use bytes::Bytes;
 use clipboard_hub::{ClipboardHub, ClipboardSessionEndpoint, RemoteModifierState};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
@@ -4260,7 +4260,6 @@ async fn run_viewer_streams(
         spawn_fetch_host_terminal_shells(conn_files.clone(), proxy.clone());
     }
     let conn_ctrl_files = session.conn.clone();
-    let conn_decode = session.conn.clone();
     let conn_hud = session.conn.clone();
     let proxy_decode = proxy.clone();
     let proxy_stats = proxy.clone();
@@ -4531,7 +4530,9 @@ async fn run_viewer_streams(
     let neg_decode = setup.negotiator.clone();
     let note_decode = transfer_note.clone();
     let hud_wake_decode = hud_notify.clone();
-    let rtt_decode = latest_rtt_us.clone();
+    let last_fast_fb_seq = Arc::new(AtomicU32::new(0));
+    let last_fast_fb_seq_decode = last_fast_fb_seq.clone();
+    let last_fast_fb_seq_fb = last_fast_fb_seq.clone();
     let udp_fp_decode = viewer_udp_fp.clone();
     let conn_ack_decode = session.conn.clone();
     let loss_decode = loss_permille_shared.clone();
@@ -4547,7 +4548,6 @@ async fn run_viewer_streams(
         // hardware decoder before reference frame #1 is established in DPB.
         let mut awaiting_recovery_keyframe = true;
         let mut decode_samples = 0u32;
-        let mut pending: BTreeMap<u32, (Bytes, Instant)> = BTreeMap::new();
         let mut last_stall_check = Instant::now();
         let mut paused_since: Option<Instant> = None;
         let mut idle_decoders_released = false;
@@ -4600,7 +4600,8 @@ async fn run_viewer_streams(
             let _ = deg_tx.send(tr);
         };
 
-        let decode_one = move |decoder: &mut ScreenDecoder,
+        let mut last_reliable_fb_notify = Instant::now() - Duration::from_secs(1);
+        let mut decode_one = move |decoder: &mut ScreenDecoder,
                                seq: u32,
                                payload: &[u8],
                                is_keyframe: bool,
@@ -4665,7 +4666,11 @@ async fn run_viewer_streams(
                             &qdelay_one,
                             false,
                         );
-                        notify_one.notify_one();
+                        last_fast_fb_seq_decode.store(seq, Ordering::Relaxed);
+                        if last_reliable_fb_notify.elapsed() >= Duration::from_millis(120) {
+                            last_reliable_fb_notify = Instant::now();
+                            notify_one.notify_one();
+                        }
                         true
                     } else if !decoder.is_awaiting_keyframe() {
                         // Hardware decoder cleanly accepted the IDR / warm-up frame into its DPB
@@ -4679,7 +4684,11 @@ async fn run_viewer_streams(
                             &qdelay_one,
                             false,
                         );
-                        notify_one.notify_one();
+                        last_fast_fb_seq_decode.store(seq, Ordering::Relaxed);
+                        if last_reliable_fb_notify.elapsed() >= Duration::from_millis(120) {
+                            last_reliable_fb_notify = Instant::now();
+                            notify_one.notify_one();
+                        }
                         true
                     } else {
                         *awaiting_recovery = true;
@@ -4720,10 +4729,15 @@ async fn run_viewer_streams(
 
         loop {
             let is_paused = decode_paused_worker.load(Ordering::Acquire);
+            // Event-driven Condvar wait: `BoundedDecodeQueue::push` wakes this thread in <10 us
+            // whenever a reassembled frame arrives. Keep idle wakeups <=4 Hz (250 ms) unless
+            // actively retrying a recovery PLI every 120 ms.
             let wait_dur = if is_paused {
-                Duration::from_millis(80)
+                Duration::from_millis(250)
+            } else if awaiting_recovery_keyframe {
+                Duration::from_millis(40)
             } else {
-                Duration::from_millis(10)
+                Duration::from_millis(250)
             };
             let (maybe_item, closed_empty) = decode_queue_worker.pop_wait(wait_dur);
             if closed_empty {
@@ -4732,7 +4746,6 @@ async fn run_viewer_streams(
             if decode_paused_worker.load(Ordering::Acquire) {
                 let since = *paused_since.get_or_insert_with(Instant::now);
                 awaiting_recovery_keyframe = true;
-                pending.clear();
                 if let Some((seq, _)) = maybe_item {
                     ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                 }
@@ -4751,11 +4764,9 @@ async fn run_viewer_streams(
             if paused_since.take().is_some() {
                 idle_decoders_released = false;
                 awaiting_recovery_keyframe = true;
-                pending.clear();
             }
             if decode_queue_worker.take_overflow() {
                 awaiting_recovery_keyframe = true;
-                pending.clear();
                 if last_pli_at.elapsed() >= Duration::from_millis(120) {
                     last_pli_at = Instant::now();
                     pli_decode.store(true, Ordering::Relaxed);
@@ -4780,7 +4791,6 @@ async fn run_viewer_streams(
                         &mut decode_samples,
                     ) {
                         last_decoded_seq = seq;
-                        pending.retain(|&s, _| s > last_decoded_seq);
                     } else {
                         ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
                         skip_drain = true;
@@ -4799,11 +4809,9 @@ async fn run_viewer_streams(
                     skip_drain = true;
                 } else if last_decoded_seq == 0 || seq > last_decoded_seq + 1 {
                     // `FrameReassembler` already ran reorder + NACK recovery and permanently
-                    // pruned any skipped `< seq` frames. Fire PLI at 0 ms immediately instead of
-                    // stacking a redundant second 130 ms `pending` stall waiting for a deleted seq!
+                    // pruned any skipped `< seq` frames. Fire PLI at 0 ms immediately.
                     awaiting_recovery_keyframe = true;
                     ack_seq_decode.fetch_max(seq, Ordering::Relaxed);
-                    pending.clear();
                     if last_pli_at.elapsed() >= Duration::from_millis(120) {
                         last_pli_at = Instant::now();
                         pli_decode.store(true, Ordering::Relaxed);
@@ -4834,23 +4842,6 @@ async fn run_viewer_streams(
                 }
 
                 if !skip_drain {
-                    while let Some((next_payload, _)) = pending.remove(&(last_decoded_seq + 1)) {
-                        let next_seq = last_decoded_seq + 1;
-                        if decode_one(
-                            &mut decoder,
-                            next_seq,
-                            &next_payload[..],
-                            false,
-                            &mut last_pli_at,
-                            &mut awaiting_recovery_keyframe,
-                            &mut decode_samples,
-                        ) {
-                            last_decoded_seq = next_seq;
-                        } else {
-                            break;
-                        }
-                    }
-
                     let mut label = decoder_label.lock();
                     if label.as_str() != decoder.backend_name() {
                         *label = decoder.backend_name().to_string();
@@ -4865,7 +4856,6 @@ async fn run_viewer_streams(
                             .on_packet_observed(c, is_kf, yuv_now, Instant::now());
                     if let Some(tr) = maybe_tr {
                         awaiting_recovery_keyframe = true;
-                        pending.clear();
                         commit_degrade(
                             tr,
                             &mut decoder,
@@ -4880,13 +4870,12 @@ async fn run_viewer_streams(
                 }
             }
 
-            if last_stall_check.elapsed() >= Duration::from_millis(10) {
+            if last_stall_check.elapsed() >= Duration::from_millis(40) {
                 last_stall_check = Instant::now();
                 let yuv_now = prefs_decode.yuv444.load(Ordering::Relaxed);
                 let maybe_timeout_tr = neg_decode.lock().poll_probe_timeout(yuv_now, Instant::now());
                 if let Some(tr) = maybe_timeout_tr {
                     awaiting_recovery_keyframe = true;
-                    pending.clear();
                     commit_degrade(
                         tr,
                         &mut decoder,
@@ -4897,45 +4886,6 @@ async fn run_viewer_streams(
                         &notify_decode,
                         &degrade_tx_decode,
                     );
-                }
-                if let Some((&oldest_seq, (_, queued_at))) = pending.iter().next() {
-                    let path_stats = aether_net::active_path_stats(&conn_decode);
-                    let (is_direct, is_lan, path_rtt_ms) =
-                        path_stats.map_or((false, false, 0u32), |p| {
-                            (p.is_direct, p.mode_label == "LAN", p.rtt.as_millis() as u32)
-                        });
-                    let live_rtt_ms = (rtt_decode.load(Ordering::Relaxed) / 1_000)
-                        .max(path_rtt_ms)
-                        .clamp(2, 200);
-                    let timeout = if last_decoded_seq == 0 {
-                        Duration::from_millis(1_100)
-                    } else if is_lan && live_rtt_ms < 8 {
-                        Duration::from_millis(14)
-                    } else if is_direct && live_rtt_ms < 20 {
-                        Duration::from_millis(28)
-                    } else {
-                        Duration::from_millis(u64::from(live_rtt_ms) * 3 / 2 + 22)
-                            .clamp(Duration::from_millis(28), Duration::from_millis(130))
-                    };
-                    if queued_at.elapsed() >= timeout {
-                        awaiting_recovery_keyframe = true;
-                        let max_pending = pending.keys().next_back().copied().unwrap_or(oldest_seq);
-                        ack_seq_decode.fetch_max(max_pending, Ordering::Relaxed);
-                        pending.clear();
-                        if last_pli_at.elapsed() >= Duration::from_millis(120) {
-                            last_pli_at = Instant::now();
-                            pli_decode.store(true, Ordering::Relaxed);
-                            send_fast_feedback_dgram(
-                                &udp_fp_decode,
-                                &conn_ack_decode,
-                                max_pending,
-                                &loss_decode,
-                                &qdelay_decode,
-                                true,
-                            );
-                            notify_decode.notify_one();
-                        }
-                    }
                 }
                 if awaiting_recovery_keyframe && last_pli_at.elapsed() >= Duration::from_millis(120)
                 {
@@ -4978,13 +4928,22 @@ async fn run_viewer_streams(
             let mut last_clock_frame_seq: u32 = 0;
             let mut shards_seen_since_decay = false;
             let mut was_paused_reasm = false;
+            // Cache QUIC `active_path_stats` for 250 ms instead of locking `conn.paths()` +
+            // formatting remote IP strings on every incoming video shard (~2,820 calls/s -> 4/s).
+            let mut cached_path_stats: Option<aether_net::ActivePathStats> = None;
+            let mut last_path_stats_at: Option<Instant> = None;
 
-            let compute_nack_grace = || -> (bool, u32, u16, Duration) {
-                let path_stats = aether_net::active_path_stats(&conn_nack);
-                let is_lan_nack = path_stats
+            let mut compute_nack_grace = || -> (bool, u32, u16, Duration) {
+                let refresh = last_path_stats_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
+                if refresh {
+                    cached_path_stats = aether_net::active_path_stats(&conn_nack);
+                    last_path_stats_at = Some(Instant::now());
+                }
+                let is_lan_nack = cached_path_stats
                     .as_ref()
                     .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
-                let path_rtt_ms = path_stats
+                let path_rtt_ms = cached_path_stats
                     .as_ref()
                     .map(|p| p.rtt.as_millis() as u32)
                     .unwrap_or(0);
@@ -5028,7 +4987,7 @@ async fn run_viewer_streams(
                         reassembler.clear_for_resume();
                         gap_flush_deadline = None;
                     }
-                    match shard_rx.recv_timeout(Duration::from_millis(80)) {
+                    match shard_rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -5042,12 +5001,19 @@ async fn run_viewer_streams(
                     Some(dl) => dl
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(3)),
-                    None => Duration::from_millis(20),
+                    None => Duration::from_millis(100),
                 };
-                match shard_rx.recv_timeout(wait) {
-                    Ok((raw, now_us)) => {
-                        // Sample one-way queuing delay immediately on the first arriving shard of
-                        // each new non-synthetic frame so mid-burst loss stalls never blind ABR!
+                let first_shard = match shard_rx.recv_timeout(wait) {
+                    Ok(item) => Some(item),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if let Some(first) = first_shard {
+                    // Drain any already-queued shards in a batch (up to 64) before polling NACK
+                    // timers, avoiding per-shard wakeup and grace-calculation overhead during bursts.
+                    let mut next = Some(first);
+                    let mut processed = 0usize;
+                    while let Some((raw, now_us)) = next {
                         if let Ok(hdr) = VideoShardHeader::decode(&raw) {
                             if (hdr.flags & FLAG_SYNTHETIC) == 0
                                 && hdr.frame_seq > last_clock_frame_seq
@@ -5056,26 +5022,35 @@ async fn run_viewer_streams(
                                 shards_seen_since_decay = true;
                                 reassembler.update_arrival_clock(now_us, hdr.capture_ts_us);
                             }
-                        }
-                        if let Ok(Some(assembled)) = reassembler.push_datagram_at(raw, now_us) {
-                            push_reassembled(assembled);
-                            for ready in reassembler.drain_ready_frames(false) {
-                                push_reassembled(ready);
+                            if let Ok(Some(assembled)) =
+                                reassembler.push_datagram_with_header(hdr, raw, now_us)
+                            {
+                                push_reassembled(assembled);
+                                for ready in reassembler.drain_ready_frames(false) {
+                                    push_reassembled(ready);
+                                }
                             }
-                            if !reassembler.has_inflight_nack() {
-                                gap_flush_deadline = None;
-                            }
-                        } else if gap_flush_deadline.is_none() {
-                            let (_, _, _, nack_grace) = compute_nack_grace();
-                            gap_flush_deadline = Some(Instant::now() + nack_grace);
                         }
+                        processed += 1;
+                        if processed >= 64 {
+                            break;
+                        }
+                        next = shard_rx.try_recv().ok();
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+
+                    // Only arm `gap_flush_deadline` when an actual incomplete frame slot exists —
+                    // trailing parity shards for already-emitted frames return `Ok(None)` without
+                    // creating a slot and must NEVER re-arm a 3 ms poll timer!
+                    if !reassembler.has_incomplete_slots() && !reassembler.has_inflight_nack() {
+                        gap_flush_deadline = None;
+                    } else if gap_flush_deadline.is_none() && reassembler.has_incomplete_slots() {
+                        let (_, _, _, nack_grace) = compute_nack_grace();
+                        gap_flush_deadline = Some(Instant::now() + nack_grace);
+                    }
                 }
                 if gap_flush_deadline.is_some() {
                     let now_us = epoch_reasm.elapsed().as_micros() as u32;
-                    let (is_lan_nack, live_rtt_ms, cur_loss_pm, nack_grace) = compute_nack_grace();
+                    let (is_lan_nack, live_rtt_ms, cur_loss_pm, _nack_grace) = compute_nack_grace();
                     let nack_delay_us = if is_lan_nack { 2_500 } else { 6_000 };
                     let nacks = reassembler.poll_nack_requests_adaptive(
                         now_us,
@@ -5084,10 +5059,6 @@ async fn run_viewer_streams(
                         cur_loss_pm,
                     );
                     if !nacks.is_empty() {
-                        // Never push an existing older frame's deadline further into the future!
-                        if gap_flush_deadline.is_none() {
-                            gap_flush_deadline = Some(Instant::now() + nack_grace);
-                        }
                         let nack_copies = if cur_loss_pm >= 100 { 2 } else { 1 };
                         for nack in nacks {
                             let encoded_nack = nack.encode();
@@ -5612,17 +5583,20 @@ async fn run_viewer_streams(
                     let seq = ack_seq_fb.load(Ordering::Relaxed);
                     let loss_pm = loss_fb.load(Ordering::Relaxed).min(u32::from(u16::MAX)) as u16;
                     let qd_us = qdelay_fb.load(Ordering::Relaxed);
-                    // Per-frame credit ACKs always ride the zero-HoL UDP/XDP fast-path; only
-                    // mirror onto TCP `:3340` BiStream #0 on PLI requests or at >=120 ms cadence
-                    // so TCP delayed-ACK/loss never stalls the Host encoder credit window.
-                    send_fast_feedback_dgram(
-                        &udp_fp_hud,
-                        &conn_hud,
-                        seq,
-                        &loss_fb,
-                        &qdelay_fb,
-                        req_kf,
-                    );
+                    // Per-frame credit ACKs already ride the zero-HoL UDP/XDP fast-path directly
+                    // from `decode_one`; only re-send a fast datagram here for PLI or a newer seq
+                    // so we never double-emit identical ReceiverFeedbackDatagrams per frame.
+                    if req_kf || seq != last_fast_fb_seq_fb.load(Ordering::Relaxed) {
+                        send_fast_feedback_dgram(
+                            &udp_fp_hud,
+                            &conn_hud,
+                            seq,
+                            &loss_fb,
+                            &qdelay_fb,
+                            req_kf,
+                        );
+                        last_fast_fb_seq_fb.store(seq, Ordering::Relaxed);
+                    }
                     if req_kf || last_reliable_fb_at.elapsed() >= Duration::from_millis(120) {
                         last_reliable_fb_at = Instant::now();
                         let fb = ControlMessage::ReceiverFeedback {
@@ -5859,10 +5833,12 @@ async fn run_viewer_streams(
         }
 
         const SETTLE_QUIET: Duration = Duration::from_millis(12);
-        let mut settle_tick = tokio::time::interval(Duration::from_millis(8));
-        settle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        const SETTLE_POLL: Duration = Duration::from_millis(8);
 
+        // Pure event-driven settle loop: when the pointer is idle/settled (`!has_pending_work()`),
+        // wait on `fast_sender.wait_for_move()` with ZERO periodic timer wakeups (0 Hz vs 125 Hz).
         loop {
+            let need_settle_tick = fast_sender.has_pending_work();
             tokio::select! {
                 maybe = input_rx.recv() => {
                     let Some(first) = maybe else {
@@ -5932,7 +5908,10 @@ async fn run_viewer_streams(
                         }
                     }
                 }
-                _ = settle_tick.tick() => {
+                _ = fast_sender.wait_for_move(), if !need_settle_tick => {
+                    // Pointer just moved; loop around to arm the short 8 ms settle sleep.
+                }
+                _ = tokio::time::sleep(SETTLE_POLL), if need_settle_tick => {
                     if prefs_in_task.view_only.load(Ordering::Acquire) {
                         continue;
                     }

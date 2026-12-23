@@ -794,8 +794,14 @@ impl MfH264Decoder {
         width: u32,
         height: u32,
         bt709: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        mut recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<DecodedYuvPlanes, String>> {
+        // Release any previous zero-copy `Arc<ID3D11Texture2D>` carried by the recycled frame
+        // BEFORE scanning `self.staging_ring` for `Arc::strong_count == 1`, otherwise the recycled
+        // slot itself starves the 3-slot staging ring and forces a premature Lock2D CPU fallback.
+        if let Some(prev) = recycle.as_mut() {
+            prev.gpu_surface = None;
+        }
         let device = self.device.as_ref()?.clone();
         let ctx = self.d3d_context.as_ref()?.clone();
         let (src_tex, subresource, desc) = extract_dxgi_texture_slice(buffer)?;

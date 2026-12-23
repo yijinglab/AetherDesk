@@ -14,14 +14,17 @@ pub const GPU_ROW_ALIGNMENT: usize = 256;
 
 /// Returns whether Viewer GPU zero-copy surface handoff is enabled (`AETHER_GPU_ZERO_COPY != 0`).
 pub fn gpu_zero_copy_allowed() -> bool {
-    !matches!(
-        std::env::var("AETHER_GPU_ZERO_COPY")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "off" | "false" | "no"
-    )
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        !matches!(
+            std::env::var("AETHER_GPU_ZERO_COPY")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }
 
 /// Rounds `bytes` up to the next multiple of [`GPU_ROW_ALIGNMENT`] (256 bytes).
