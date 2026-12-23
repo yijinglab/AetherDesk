@@ -674,6 +674,8 @@ impl AbrController {
             0.15
         } else if zero_loss_exempt {
             0.0
+        } else if is_direct {
+            0.15
         } else {
             0.08
         };
@@ -1841,8 +1843,8 @@ mod tests {
         let d_tcp_clean = tcp_relay.on_path_sample_at(t0, 0, 1_000, 35_000, false);
         assert_eq!(d_tcp_clean.fec_redundancy_ratio, 0.0);
 
-        // 3. Clean WAN UDP / L4-XDP (0% loss) -> proven 8% baseline (eliminates inverted 15% P2P
-        //    floor while preserving cold-start IDR resilience under sudden 5% loss / cliff drops).
+        // 3. Clean WAN UDP / L4-XDP & WAN P2P (rtt >= 5 ms, 0% loss) retain proven 8% / 15%
+        //    baselines to protect cold-start IDRs and high-RTT VPN tunnels against 0-RTT loss.
         let mut wan = AbrController::new(20_000, 60);
         wan.set_network_tier(NetworkTier::Tier4XdpRelay);
         let d_wan_clean = wan.on_path_sample_at(t0, 0, 1_000, 25_000, false);
@@ -1851,6 +1853,6 @@ mod tests {
         let mut p2p_wan = AbrController::new(20_000, 60);
         p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
         let d_p2p_clean = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
-        assert!((d_p2p_clean.fec_redundancy_ratio - 0.08).abs() < 1e-6);
+        assert!((d_p2p_clean.fec_redundancy_ratio - 0.15).abs() < 1e-6);
     }
 }
