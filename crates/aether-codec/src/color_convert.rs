@@ -177,6 +177,13 @@ struct SendMutPtr(*mut u8);
 unsafe impl Send for SendMutPtr {}
 unsafe impl Sync for SendMutPtr {}
 
+impl SendMutPtr {
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut u8 {
+        self.0
+    }
+}
+
 // ============================================================================
 // Area-Span Helper (Downscale Path)
 // ============================================================================
@@ -1058,9 +1065,9 @@ pub fn bgra_to_nv12_area_scaled_strided(
                 let row1 = &bgra[(sy + 1) * src_row_bytes..(sy + 2) * src_row_bytes];
                 let (y0_s, y1_s, uv_s) = unsafe {
                     (
-                        std::slice::from_raw_parts_mut(y_base.0.add(sy * y_stride), dst_w),
-                        std::slice::from_raw_parts_mut(y_base.0.add((sy + 1) * y_stride), dst_w),
-                        std::slice::from_raw_parts_mut(uv_base.0.add(p * uv_stride), dst_w),
+                        std::slice::from_raw_parts_mut(y_base.as_ptr().add(sy * y_stride), dst_w),
+                        std::slice::from_raw_parts_mut(y_base.as_ptr().add((sy + 1) * y_stride), dst_w),
+                        std::slice::from_raw_parts_mut(uv_base.as_ptr().add(p * uv_stride), dst_w),
                     )
                 };
                 convert_pair_rows_nv12(backend, row0, row1, y0_s, y1_s, uv_s, dst_w);
@@ -1089,9 +1096,9 @@ pub fn bgra_to_nv12_area_scaled_strided(
             sample_row(bgra, src_w, &x_spans, y_spans[dy + 1], &mut row1);
             let (y0_s, y1_s, uv_s) = unsafe {
                 (
-                    std::slice::from_raw_parts_mut(y_base.0.add(dy * y_stride), dst_w),
-                    std::slice::from_raw_parts_mut(y_base.0.add((dy + 1) * y_stride), dst_w),
-                    std::slice::from_raw_parts_mut(uv_base.0.add(p * uv_stride), dst_w),
+                    std::slice::from_raw_parts_mut(y_base.as_ptr().add(dy * y_stride), dst_w),
+                    std::slice::from_raw_parts_mut(y_base.as_ptr().add((dy + 1) * y_stride), dst_w),
+                    std::slice::from_raw_parts_mut(uv_base.as_ptr().add(p * uv_stride), dst_w),
                 )
             };
             for (dst, px) in y0_s.iter_mut().zip(&row0) {
@@ -1199,10 +1206,10 @@ pub fn bgra_to_i420_area_scaled(
                 let row1 = &bgra[(sy + 1) * src_row_bytes..(sy + 2) * src_row_bytes];
                 let (y0_s, y1_s, u_s, v_s) = unsafe {
                     (
-                        std::slice::from_raw_parts_mut(y_base.0.add(sy * dst_w), dst_w),
-                        std::slice::from_raw_parts_mut(y_base.0.add((sy + 1) * dst_w), dst_w),
-                        std::slice::from_raw_parts_mut(u_base.0.add(p * half_w), half_w),
-                        std::slice::from_raw_parts_mut(v_base.0.add(p * half_w), half_w),
+                        std::slice::from_raw_parts_mut(y_base.as_ptr().add(sy * dst_w), dst_w),
+                        std::slice::from_raw_parts_mut(y_base.as_ptr().add((sy + 1) * dst_w), dst_w),
+                        std::slice::from_raw_parts_mut(u_base.as_ptr().add(p * half_w), half_w),
+                        std::slice::from_raw_parts_mut(v_base.as_ptr().add(p * half_w), half_w),
                     )
                 };
                 convert_pair_rows_i420(backend, row0, row1, y0_s, y1_s, u_s, v_s, dst_w);
@@ -1229,10 +1236,10 @@ pub fn bgra_to_i420_area_scaled(
             sample_row(bgra, src_w, &x_spans, y_spans[dy + 1], &mut row1);
             let (y0_s, y1_s, u_s, v_s) = unsafe {
                 (
-                    std::slice::from_raw_parts_mut(y_base.0.add(dy * dst_w), dst_w),
-                    std::slice::from_raw_parts_mut(y_base.0.add((dy + 1) * dst_w), dst_w),
-                    std::slice::from_raw_parts_mut(u_base.0.add(p * half_w), half_w),
-                    std::slice::from_raw_parts_mut(v_base.0.add(p * half_w), half_w),
+                    std::slice::from_raw_parts_mut(y_base.as_ptr().add(dy * dst_w), dst_w),
+                    std::slice::from_raw_parts_mut(y_base.as_ptr().add((dy + 1) * dst_w), dst_w),
+                    std::slice::from_raw_parts_mut(u_base.as_ptr().add(p * half_w), half_w),
+                    std::slice::from_raw_parts_mut(v_base.as_ptr().add(p * half_w), half_w),
                 )
             };
             for (dst, px) in y0_s.iter_mut().zip(&row0) {
