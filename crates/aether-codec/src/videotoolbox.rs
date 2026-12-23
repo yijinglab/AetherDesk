@@ -116,6 +116,7 @@ extern "C" {
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFGetRetainCount(cf: CFTypeRef) -> isize;
     fn CFBooleanGetTypeID() -> usize;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFRelease(cf: CFTypeRef);
@@ -395,6 +396,9 @@ pub(crate) struct RetainedCvPixelBuffer {
     pb: CVPixelBufferRef,
     width: u32,
     height: u32,
+    src_w: usize,
+    src_h: usize,
+    fourcc: u32,
     bt709: bool,
 }
 
@@ -402,28 +406,42 @@ unsafe impl Send for RetainedCvPixelBuffer {}
 unsafe impl Sync for RetainedCvPixelBuffer {}
 
 impl RetainedCvPixelBuffer {
-    /// Copies `src_pb` into a newly allocated detached `CVPixelBuffer` (outside `SCStream`'s
-    /// finite IOSurface pool so ScreenCaptureKit never starves on Intel Macs).
+    /// Copies `src_pb` into `slot`, reusing the existing detached `CVPixelBuffer` in-place
+    /// whenever dimensions & pixel format match (eliminating per-frame `CVPixelBufferCreate`
+    /// IOSurface allocations during 24-30 FPS playback while keeping zero `SCStream` surfaces pinned).
     /// Safety: `src_pb` must be a valid non-null `CVPixelBufferRef`.
-    pub(crate) unsafe fn copy_detached(
+    pub(crate) unsafe fn copy_from_or_alloc(
+        slot: &mut Option<Self>,
         src_pb: *mut c_void,
         width: u32,
         height: u32,
         bt709: bool,
-    ) -> Option<Self> {
+    ) -> bool {
         if src_pb.is_null() {
-            return None;
+            *slot = None;
+            return false;
         }
         let src = src_pb as CVPixelBufferRef;
         if CVPixelBufferLockBaseAddress(src, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
-            return None;
+            return false;
         }
         let w = CVPixelBufferGetWidth(src);
         let h = CVPixelBufferGetHeight(src);
         let fourcc = CVPixelBufferGetPixelFormatType(src);
         let planes = CVPixelBufferGetPlaneCount(src);
-        let mut dst: CVPixelBufferRef = ptr::null_mut();
-        let ok = if w >= 2 && h >= 2 {
+
+        // Reuse existing detached IOSurface iff dimensions, fourcc, and sole ownership match.
+        let can_reuse = slot.as_ref().is_some_and(|cur| {
+            !cur.pb.is_null()
+                && cur.src_w == w
+                && cur.src_h == h
+                && cur.fourcc == fourcc
+                && CFGetRetainCount(cur.pb as CFTypeRef) == 1
+        });
+        let (dst, allocated_new) = if can_reuse {
+            (slot.as_ref().unwrap().pb, false)
+        } else if w >= 2 && h >= 2 {
+            let mut new_dst: CVPixelBufferRef = ptr::null_mut();
             let pb_attrs = make_cf_dict();
             let iosurf = make_cf_dict();
             if !pb_attrs.is_null() && !iosurf.is_null() {
@@ -439,7 +457,7 @@ impl RetainedCvPixelBuffer {
                 h,
                 fourcc,
                 pb_attrs as CFDictionaryRef,
-                &mut dst,
+                &mut new_dst,
             );
             if !iosurf.is_null() {
                 CFRelease(iosurf as CFTypeRef);
@@ -447,26 +465,41 @@ impl RetainedCvPixelBuffer {
             if !pb_attrs.is_null() {
                 CFRelease(pb_attrs as CFTypeRef);
             }
-            if st == 0 && !dst.is_null() && CVPixelBufferLockBaseAddress(dst, 0) == 0 {
-                let mut copied = false;
-                if planes >= 2 && CVPixelBufferGetPlaneCount(dst) >= 2 {
-                    let sy = CVPixelBufferGetBaseAddressOfPlane(src, 0) as *const u8;
-                    let suv = CVPixelBufferGetBaseAddressOfPlane(src, 1) as *const u8;
-                    let dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0) as *mut u8;
-                    let duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1) as *mut u8;
-                    let s_ystride = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
-                    let s_uvstride = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
-                    let d_ystride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
-                    let d_uvstride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
-                    if !sy.is_null()
-                        && !suv.is_null()
-                        && !dy.is_null()
-                        && !duv.is_null()
-                        && s_ystride >= w
-                        && d_ystride >= w
-                        && s_uvstride >= w
-                        && d_uvstride >= w
-                    {
+            if st == 0 && !new_dst.is_null() {
+                (new_dst, true)
+            } else {
+                if !new_dst.is_null() {
+                    CVPixelBufferRelease(new_dst);
+                }
+                (ptr::null_mut(), false)
+            }
+        } else {
+            (ptr::null_mut(), false)
+        };
+
+        let copied = if !dst.is_null() && CVPixelBufferLockBaseAddress(dst, 0) == 0 {
+            let mut ok = false;
+            if planes >= 2 && CVPixelBufferGetPlaneCount(dst) >= 2 {
+                let sy = CVPixelBufferGetBaseAddressOfPlane(src, 0) as *const u8;
+                let suv = CVPixelBufferGetBaseAddressOfPlane(src, 1) as *const u8;
+                let dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0) as *mut u8;
+                let duv = CVPixelBufferGetBaseAddressOfPlane(dst, 1) as *mut u8;
+                let s_ystride = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
+                let s_uvstride = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
+                let d_ystride = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+                let d_uvstride = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+                if !sy.is_null()
+                    && !suv.is_null()
+                    && !dy.is_null()
+                    && !duv.is_null()
+                    && s_ystride >= w
+                    && d_ystride >= w
+                    && s_uvstride >= w
+                    && d_uvstride >= w
+                {
+                    if s_ystride == d_ystride {
+                        ptr::copy_nonoverlapping(sy, dy, s_ystride * h);
+                    } else {
                         for row in 0..h {
                             ptr::copy_nonoverlapping(
                                 sy.add(row * s_ystride),
@@ -474,6 +507,10 @@ impl RetainedCvPixelBuffer {
                                 w,
                             );
                         }
+                    }
+                    if s_uvstride == d_uvstride {
+                        ptr::copy_nonoverlapping(suv, duv, s_uvstride * (h / 2));
+                    } else {
                         for row in 0..(h / 2) {
                             ptr::copy_nonoverlapping(
                                 suv.add(row * s_uvstride),
@@ -481,15 +518,19 @@ impl RetainedCvPixelBuffer {
                                 w,
                             );
                         }
-                        copied = true;
                     }
-                } else if planes == 0 {
-                    let sb = CVPixelBufferGetBaseAddress(src) as *const u8;
-                    let db = CVPixelBufferGetBaseAddress(dst) as *mut u8;
-                    let ss = CVPixelBufferGetBytesPerRow(src);
-                    let ds = CVPixelBufferGetBytesPerRow(dst);
-                    let row_bytes = w * 4;
-                    if !sb.is_null() && !db.is_null() && ss >= row_bytes && ds >= row_bytes {
+                    ok = true;
+                }
+            } else if planes == 0 {
+                let sb = CVPixelBufferGetBaseAddress(src) as *const u8;
+                let db = CVPixelBufferGetBaseAddress(dst) as *mut u8;
+                let ss = CVPixelBufferGetBytesPerRow(src);
+                let ds = CVPixelBufferGetBytesPerRow(dst);
+                let row_bytes = w * 4;
+                if !sb.is_null() && !db.is_null() && ss >= row_bytes && ds >= row_bytes {
+                    if ss == ds {
+                        ptr::copy_nonoverlapping(sb, db, ss * h);
+                    } else {
                         for row in 0..h {
                             ptr::copy_nonoverlapping(
                                 sb.add(row * ss),
@@ -497,30 +538,39 @@ impl RetainedCvPixelBuffer {
                                 row_bytes,
                             );
                         }
-                        copied = true;
                     }
+                    ok = true;
                 }
-                let _ = CVPixelBufferUnlockBaseAddress(dst, 0);
-                copied
-            } else {
-                false
             }
+            let _ = CVPixelBufferUnlockBaseAddress(dst, 0);
+            ok
         } else {
             false
         };
         let _ = CVPixelBufferUnlockBaseAddress(src, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
-        if ok && !dst.is_null() {
-            Some(Self {
-                pb: dst,
-                width,
-                height,
-                bt709,
-            })
+
+        if copied {
+            if allocated_new {
+                *slot = Some(Self {
+                    pb: dst,
+                    width,
+                    height,
+                    src_w: w,
+                    src_h: h,
+                    fourcc,
+                    bt709,
+                });
+            } else if let Some(cur) = slot.as_mut() {
+                cur.width = width;
+                cur.height = height;
+                cur.bt709 = bt709;
+            }
+            true
         } else {
-            if !dst.is_null() {
+            if allocated_new && !dst.is_null() {
                 CVPixelBufferRelease(dst);
             }
-            None
+            false
         }
     }
 
@@ -1184,17 +1234,16 @@ unsafe fn extract_annexb_packet(
     if total_len == 0 {
         return None;
     }
-    let mut raw = vec![0u8; total_len];
-    if CMBlockBufferCopyDataBytes(data_buf, 0, total_len, raw.as_mut_ptr() as *mut c_void) != 0 {
-        return None;
-    }
-
-    let mut annexb = Vec::with_capacity(total_len + 256);
+    // Allocate ONE output buffer pre-headed with `CODEC_HEADER_LEN` bytes, copy `CMBlockBuffer`
+    // bytes once directly into it, and patch 4-byte AVCC/HVCC length prefixes in-place into
+    // Annex-B `[0, 0, 0, 1]` start codes (cutting VideoToolbox encode bitstream copies 3x -> 1x).
+    let mut annexb = Vec::with_capacity(crate::CODEC_HEADER_LEN + total_len + 256);
+    annexb.resize(crate::CODEC_HEADER_LEN, 0);
+    let mut nal_hdr_len: i32 = 4;
     if is_keyframe {
         let fdesc = CMSampleBufferGetFormatDescription(sample_buffer);
         if !fdesc.is_null() {
             let mut count: usize = 0;
-            let mut nal_hdr_len: i32 = 4;
             match codec {
                 VideoCodec::H264 => {
                     let _ = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -1257,20 +1306,59 @@ unsafe fn extract_annexb_packet(
         }
     }
 
-    let mut pos = 0usize;
-    while pos + 4 <= raw.len() {
-        let nal_len =
-            u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
-        pos += 4;
-        if nal_len == 0 || pos + nal_len > raw.len() {
-            break;
+    if nal_hdr_len == 4 {
+        let body_start = annexb.len();
+        annexb.resize(body_start + total_len, 0);
+        if CMBlockBufferCopyDataBytes(
+            data_buf,
+            0,
+            total_len,
+            annexb.as_mut_ptr().add(body_start) as *mut c_void,
+        ) != 0
+        {
+            return None;
         }
-        annexb.extend_from_slice(&[0, 0, 0, 1]);
-        annexb.extend_from_slice(&raw[pos..pos + nal_len]);
-        pos += nal_len;
+        let mut pos = body_start;
+        let end = body_start + total_len;
+        let mut valid_end = body_start;
+        while pos + 4 <= end {
+            let nal_len = u32::from_be_bytes([
+                annexb[pos],
+                annexb[pos + 1],
+                annexb[pos + 2],
+                annexb[pos + 3],
+            ]) as usize;
+            if nal_len == 0 || pos + 4 + nal_len > end {
+                break;
+            }
+            annexb[pos] = 0;
+            annexb[pos + 1] = 0;
+            annexb[pos + 2] = 0;
+            annexb[pos + 3] = 1;
+            pos += 4 + nal_len;
+            valid_end = pos;
+        }
+        annexb.truncate(valid_end);
+    } else {
+        let mut raw = vec![0u8; total_len];
+        if CMBlockBufferCopyDataBytes(data_buf, 0, total_len, raw.as_mut_ptr() as *mut c_void) != 0 {
+            return None;
+        }
+        let mut pos = 0usize;
+        while pos + 4 <= raw.len() {
+            let nal_len =
+                u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+            pos += 4;
+            if nal_len == 0 || pos + nal_len > raw.len() {
+                break;
+            }
+            annexb.extend_from_slice(&[0, 0, 0, 1]);
+            annexb.extend_from_slice(&raw[pos..pos + nal_len]);
+            pos += nal_len;
+        }
     }
 
-    if annexb.is_empty() {
+    if annexb.len() <= crate::CODEC_HEADER_LEN {
         None
     } else {
         Some((annexb, is_keyframe))
@@ -1359,6 +1447,9 @@ pub struct VtEncoder {
     last_pts_us: i64,
     last_pts: CMTime,
     last_submit_at: Option<Instant>,
+    /// Reusable IOSurface-backed NV12 pixel buffers for the CPU `encode_nv12` fallback when
+    /// `VTCompressionSessionGetPixelBufferPool` is NULL (avoids per-frame `CVPixelBufferCreate`).
+    nv12_pb_ring: [CVPixelBufferRef; 3],
 }
 
 unsafe impl Send for VtEncoder {}
@@ -1673,6 +1764,7 @@ impl VtEncoder {
                 last_pts_us: 0,
                 last_pts: K_CM_TIME_INVALID,
                 last_submit_at: None,
+                nv12_pb_ring: [ptr::null_mut(); 3],
             })
         }
     }
@@ -2038,10 +2130,22 @@ impl VtEncoder {
 
         unsafe {
             let mut pb: CVPixelBufferRef = ptr::null_mut();
+            let mut from_local_ring = false;
             let pool = VTCompressionSessionGetPixelBufferPool(self.session);
             let mut pb_st = -1;
             if !pool.is_null() {
                 pb_st = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &mut pb);
+            }
+            if pb_st != 0 || pb.is_null() {
+                // First look for an unreferenced slot in our local 3-slot reusable NV12 ring.
+                for slot in &mut self.nv12_pb_ring {
+                    if !slot.is_null() && CFGetRetainCount(*slot as CFTypeRef) == 1 {
+                        pb = CVPixelBufferRetain(*slot);
+                        from_local_ring = true;
+                        pb_st = 0;
+                        break;
+                    }
+                }
             }
             if pb_st != 0 || pb.is_null() {
                 let pb_attrs = make_cf_dict();
@@ -2069,6 +2173,11 @@ impl VtEncoder {
                 }
                 if pb_st != 0 || pb.is_null() {
                     return Err(format!("CVPixelBufferCreate failed (CVReturn={pb_st})"));
+                }
+                if !from_local_ring {
+                    if let Some(empty_slot) = self.nv12_pb_ring.iter_mut().find(|s| s.is_null()) {
+                        *empty_slot = CVPixelBufferRetain(pb);
+                    }
                 }
             }
 
@@ -2128,6 +2237,12 @@ impl Drop for VtEncoder {
                 VTCompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
+            }
+            for slot in &mut self.nv12_pb_ring {
+                if !slot.is_null() {
+                    CVPixelBufferRelease(*slot);
+                    *slot = ptr::null_mut();
+                }
             }
             if !self.cb_refcon.is_null() {
                 let _ = Box::from_raw(self.cb_refcon as *mut Arc<EncodeCallbackContext>);

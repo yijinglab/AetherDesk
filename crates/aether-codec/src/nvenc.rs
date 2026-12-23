@@ -1183,10 +1183,11 @@ impl NvencEncoder {
         if size == 0 || lock_bs.bitstream_buffer_ptr.is_null() {
             return Ok(None);
         }
-        let bytes = unsafe {
+        let mut bytes = Vec::with_capacity(crate::CODEC_HEADER_LEN + size);
+        bytes.resize(crate::CODEC_HEADER_LEN, 0);
+        bytes.extend_from_slice(unsafe {
             core::slice::from_raw_parts(lock_bs.bitstream_buffer_ptr as *const u8, size)
-        }
-        .to_vec();
+        });
         let is_keyframe =
             matches!(lock_bs.picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I)
                 || force_keyframe;

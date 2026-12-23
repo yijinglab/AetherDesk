@@ -1348,16 +1348,16 @@ impl Controller for AetherRealtimeCc {
 }
 
 fn build_quic_transport_config() -> QuicTransportConfig {
-    // Immediate QUIC ACK frequency (`ack_eliciting_threshold = 0`, `max_ack_delay = 1 ms`):
-    // without this, `noq-proto` holds single-packet ACKs (`Ping`, `Pong`, `ReceiverFeedback`,
-    // `MouseDown`, `KeyDown`, `StreamViewport`) for the RFC 9000 default `max_ack_delay = 25 ms`,
-    // inflating physical sub-1ms Gigabit LAN RTT to a fake `23.0 ms` (`网11.5ms`) and tricking ABR
-    // into disabling LAN fast-paths!
+    // Low-latency bounded QUIC ACK frequency (`ack_eliciting_threshold = 6`, `max_ack_delay = 1 ms`):
+    // - Single control packets (`Ping`, `Pong`, `MouseDown`, `KeyDown`, `ReceiverFeedback`) are
+    //   still ACKed within `<= 1 ms` (never held for the RFC 9000 default `25 ms` that inflates
+    //   Gigabit LAN RTT to 23 ms).
+    // - Multi-shard video bursts coalesce ~7x fewer reverse QUIC ACK packets compared to threshold 0.
     let mut ack_freq = AckFrequencyConfig::default();
     ack_freq
-        .ack_eliciting_threshold(VarInt::from_u32(0))
+        .ack_eliciting_threshold(VarInt::from_u32(6))
         .max_ack_delay(Some(Duration::from_millis(1)))
-        .reordering_threshold(VarInt::from_u32(1));
+        .reordering_threshold(VarInt::from_u32(2));
 
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(64))

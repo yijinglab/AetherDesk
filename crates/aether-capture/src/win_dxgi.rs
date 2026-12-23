@@ -51,7 +51,7 @@ use windows::{
 /// Number of VRAM textures in the capture ring. Using 4 reference-counted (`Arc`) slots allocated
 /// lazily keeps integrated-GPU unified memory low (~42 MB steady-state at 2.8K) while preventing
 /// `CopyResource` from overwriting a texture still held in `LatestFrameSlot` or `VideoProcessorBlt`.
-const GPU_RING_SLOTS: usize = 4;
+const GPU_RING_SLOTS: usize = 5;
 
 const DXGI_ERROR_INVALID_CALL_HR: HRESULT = HRESULT(0x887A0001u32 as i32);
 const DXGI_ERROR_UNSUPPORTED_HR: HRESULT = HRESULT(0x887A0004u32 as i32);
@@ -511,12 +511,12 @@ static NEXT_DEVICE_GEN: AtomicU64 = AtomicU64::new(1);
 /// RAII guard ensuring `IDXGIOutputDuplication::ReleaseFrame` is always invoked under the
 /// shared `ID3D11Multithread` lock once `AcquireNextFrame` succeeds, preventing WDDM/UMD
 /// (`atidxx64.dll`) surface-unmap races against `VideoProcessorBlt` and `AMF::SubmitInput`.
-struct FrameReleaseGuard(Option<IDXGIOutputDuplication>, ID3D11Device);
+struct FrameReleaseGuard(Option<IDXGIOutputDuplication>, Option<ID3D11Multithread>);
 
 impl FrameReleaseGuard {
     fn release_explicit(&mut self) -> windows::core::Result<()> {
         if let Some(dupl) = self.0.take() {
-            let _lock = D3d11LockGuard::acquire(&self.1);
+            let _lock = D3d11LockGuard::acquire_cached(self.1.as_ref());
             unsafe { dupl.ReleaseFrame() }
         } else {
             Ok(())
@@ -527,7 +527,7 @@ impl FrameReleaseGuard {
 impl Drop for FrameReleaseGuard {
     fn drop(&mut self) {
         if let Some(dupl) = self.0.take() {
-            let _lock = D3d11LockGuard::acquire(&self.1);
+            let _lock = D3d11LockGuard::acquire_cached(self.1.as_ref());
             unsafe {
                 let _ = dupl.ReleaseFrame();
             }
@@ -538,14 +538,15 @@ impl Drop for FrameReleaseGuard {
 struct D3d11LockGuard(Option<ID3D11Multithread>);
 
 impl D3d11LockGuard {
-    fn acquire(device: &ID3D11Device) -> Self {
-        let mt = device.cast::<ID3D11Multithread>().ok();
-        if let Some(ref lock) = mt {
+    #[inline]
+    fn acquire_cached(mt: Option<&ID3D11Multithread>) -> Self {
+        let cloned = mt.cloned();
+        if let Some(ref lock) = cloned {
             unsafe {
                 lock.Enter();
             }
         }
-        Self(mt)
+        Self(cloned)
     }
 }
 
@@ -650,6 +651,7 @@ fn query_monitor_sdr_white_scale(device_name: &str) -> f32 {
 pub struct GpuDesktopTexture {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     pub texture: Arc<ID3D11Texture2D>,
     pub adapter_luid: LUID,
     pub device_generation: u64,
@@ -661,7 +663,7 @@ pub struct GpuDesktopTexture {
 impl GpuDesktopTexture {
     /// Lazily copies the VRAM texture into a reusable staging surface and maps it to CPU memory.
     pub fn read_bgra_bytes(&self, width: u32, height: u32) -> anyhow::Result<Bytes> {
-        let _lock = D3d11LockGuard::acquire(&self.device);
+        let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
         let mut cache = self
             .staging_cache
             .lock()
@@ -869,6 +871,7 @@ pub struct DxgiCapturer {
     monitor_index: u32,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
     device_generation: u64,
     output: IDXGIOutput1,
     dupl: Option<IDXGIOutputDuplication>,
@@ -1162,10 +1165,12 @@ impl DxgiCapturer {
             init_flags,
             sdr_white_scale
         );
+        let multithread = device.cast::<ID3D11Multithread>().ok();
         Ok(Self {
             monitor_index: target_monitor_index,
             device,
             context,
+            multithread,
             device_generation,
             output,
             dupl,
@@ -2131,7 +2136,7 @@ impl DxgiCapturer {
             st_desc.BindFlags = 0;
             st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE.0 as u32;
             let mut new_st: Option<ID3D11Texture2D> = None;
-            let _lock = D3d11LockGuard::acquire(&self.device);
+            let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
             if self
                 .device
                 .CreateTexture2D(&st_desc, None, Some(&mut new_st))
@@ -2148,7 +2153,7 @@ impl DxgiCapturer {
             self.ensure_gpu_ring_slot(&ring_desc),
         ) {
             let uploaded = (|| -> anyhow::Result<()> {
-                let _lock = D3d11LockGuard::acquire(&self.device);
+                let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
                 let staging_res: ID3D11Resource = staging.cast()?;
                 let dst_res: ID3D11Resource = ring_tex.as_ref().cast()?;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -2177,6 +2182,7 @@ impl DxgiCapturer {
                 let gpu_handle = GpuDesktopTexture {
                     device: self.device.clone(),
                     context: self.context.clone(),
+                    multithread: self.multithread.clone(),
                     texture: ring_tex,
                     adapter_luid: self.adapter_luid,
                     device_generation: self.device_generation,
@@ -2249,6 +2255,7 @@ impl DxgiCapturer {
                 desktop_rect,
                 secure_desktop_blocked,
             )) => {
+                self.multithread = device.cast::<ID3D11Multithread>().ok();
                 self.device = device;
                 self.context = context;
                 self.device_generation = NEXT_DEVICE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2508,7 +2515,7 @@ impl DxgiCapturer {
 
             // Guarantee `ReleaseFrame()` runs on every exit path under `ID3D11Multithread`,
             // preventing `DXGI_ERROR_INVALID_CALL` deadlocks and shared-device UMD races.
-            let mut release_guard = FrameReleaseGuard(Some(dupl.clone()), self.device.clone());
+            let mut release_guard = FrameReleaseGuard(Some(dupl.clone()), self.multithread.clone());
 
             let captured_at = Instant::now();
             let timestamp_us = captured_at.duration_since(self.epoch).as_micros() as u64;
@@ -2711,7 +2718,7 @@ impl DxgiCapturer {
     }
 
     unsafe fn create_ring_texture(&self, src_desc: &D3D11_TEXTURE2D_DESC) -> Option<Arc<ID3D11Texture2D>> {
-        let _lock = D3d11LockGuard::acquire(&self.device);
+        let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
         let mut desc = *src_desc;
         desc.MipLevels = 1;
         desc.ArraySize = 1;
@@ -2900,7 +2907,7 @@ impl DxgiCapturer {
                 self.canvas_valid = false;
             }
             {
-                let _lock = D3d11LockGuard::acquire(&self.device);
+                let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
                 let dst_res: ID3D11Resource = ring_tex.as_ref().cast()?;
                 let src_res: ID3D11Resource = src_tex.cast()?;
                 if use_partial_dirty_copy {
@@ -2967,6 +2974,7 @@ impl DxgiCapturer {
             let gpu_handle = GpuDesktopTexture {
                 device: self.device.clone(),
                 context: self.context.clone(),
+                multithread: self.multithread.clone(),
                 texture: ring_tex,
                 adapter_luid: self.adapter_luid,
                 device_generation: self.device_generation,
@@ -2986,7 +2994,7 @@ impl DxgiCapturer {
         }
 
         // Fallback if VRAM ring surface creation was refused by a software adapter.
-        let _lock = D3d11LockGuard::acquire(&self.device);
+        let _lock = D3d11LockGuard::acquire_cached(self.multithread.as_ref());
         let mut cache = self
             .staging_cache
             .lock()

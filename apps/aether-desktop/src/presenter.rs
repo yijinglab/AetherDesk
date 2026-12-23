@@ -3939,7 +3939,18 @@ pub async fn serve_authenticated_peer(
                     job.active_tier,
                 );
                 let high_loss_mode = eff_fec_ratio >= 0.35 && !job.low_rtt_direct;
-                let raw_mtu = conn_pacer.max_datagram_size().unwrap_or(1200);
+                let active_udp_fp = udp_fp_pacer
+                    .lock()
+                    .as_ref()
+                    .filter(|fp| fp.is_ready() && (!job.fast_direct_path || fp.is_direct_active()))
+                    .cloned();
+                // Use UdpFastPath's own route-aware payload MTU (1400B LAN / 1340B IPv4 / 1180B
+                // IPv6-VPN) instead of borrowing QUIC's conservative 1176-1200B MTU.
+                let raw_mtu = if let Some(ref fp) = active_udp_fp {
+                    fp.recommended_max_payload()
+                } else {
+                    conn_pacer.max_datagram_size().unwrap_or(1200)
+                };
                 // Under heavy cross-ISP packet loss, cap datagram MTU at 1050 B to avoid PPPoE /
                 // GRE / IPv6 path-MTU fragmentation drops while keeping RS shard counts tight.
                 let max_dgram = if high_loss_mode {
@@ -3963,26 +3974,23 @@ pub async fn serve_authenticated_peer(
                 ) {
                     nack_cache_pacer.lock().insert(job.seq, &datagrams);
                     let total_dgram_bytes: usize = datagrams.iter().map(|d| d.len()).sum();
-                    let active_udp_fp = udp_fp_pacer
-                        .lock()
-                        .as_ref()
-                        .filter(|fp| fp.is_ready() && (!job.fast_direct_path || fp.is_direct_active()))
-                        .cloned();
 
                     const CURSOR_INPUT_DGRAM_RESERVE_BYTES: usize = 128 * 1024;
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
                         if let Some(ref fp) = active_udp_fp {
-                            for dgram in dgrams {
-                                let mut sent = false;
-                                for _ in 0..3 {
-                                    if fp.try_send_datagram(dgram) {
-                                        sent = true;
-                                        break;
+                            let mut sent_total = 0usize;
+                            let mut retries = 0u32;
+                            while sent_total < dgrams.len() {
+                                let n = fp.try_send_datagrams_batch(&dgrams[sent_total..]);
+                                if n > 0 {
+                                    sent_total += n;
+                                    retries = 0;
+                                } else {
+                                    retries += 1;
+                                    if retries >= 3 {
+                                        return false;
                                     }
                                     std::thread::sleep(Duration::from_micros(150));
-                                }
-                                if !sent {
-                                    return false;
                                 }
                             }
                             return true;

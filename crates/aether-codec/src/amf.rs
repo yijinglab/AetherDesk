@@ -162,13 +162,15 @@ unsafe fn extract_amf_packet(out_data: *mut AMFData, codec: VideoCodec) -> Optio
     let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
     let mut payload = Vec::new();
     if !ptr.is_null() && size > 0 {
+        payload.reserve_exact(crate::CODEC_HEADER_LEN + size);
+        payload.resize(crate::CODEC_HEADER_LEN, 0);
         payload.extend_from_slice(std::slice::from_raw_parts(ptr, size));
     }
     let _ = ((*(*buf).pVtbl).Release)(buf);
-    if payload.is_empty() {
+    if payload.len() <= crate::CODEC_HEADER_LEN {
         return None;
     }
-    let is_key = is_annexb_keyframe(&payload, codec);
+    let is_key = is_annexb_keyframe(&payload[crate::CODEC_HEADER_LEN..], codec);
     Some((payload, is_key))
 }
 

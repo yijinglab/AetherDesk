@@ -150,7 +150,8 @@ mod win_text {
         dib_w: u32,
         dib_h: u32,
         fonts: HashMap<(u16, TextWeight, bool), isize>,
-        cache: HashMap<(String, u16, TextWeight, bool), GlyphRun>,
+        cache: HashMap<(String, u16, TextWeight, bool), (u64, GlyphRun)>,
+        cache_tick: u64,
     }
 
     unsafe impl Send for TextEngine {}
@@ -166,6 +167,7 @@ mod win_text {
                 dib_h: 0,
                 fonts: HashMap::new(),
                 cache: HashMap::with_capacity(384),
+                cache_tick: 0,
             }
         }
     }
@@ -277,15 +279,28 @@ mod win_text {
             weight: TextWeight,
             mono: bool,
         ) -> &GlyphRun {
+            const MAX_CACHE_ENTRIES: usize = 256;
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            let tick = self.cache_tick;
             let key = (text.to_string(), px_height.max(10), weight, mono);
-            if !self.cache.contains_key(&key) {
-                if self.cache.len() >= 192 {
-                    self.cache.clear();
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.0 = tick;
+            } else {
+                if self.cache.len() >= MAX_CACHE_ENTRIES {
+                    // True LRU single-entry eviction (avoids wiping all 256 cached UI labels).
+                    if let Some(oldest_key) = self
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.cache.remove(&oldest_key);
+                    }
                 }
                 let run = self.rasterize_uncached(text, key.1, weight, mono);
-                self.cache.insert(key.clone(), run);
+                self.cache.insert(key.clone(), (tick, run));
             }
-            self.cache.get(&key).expect("cached glyph run")
+            &self.cache.get(&key).expect("cached glyph run").1
         }
 
         pub fn clear_cache(&mut self) {
@@ -387,6 +402,7 @@ mod win_text {
 mod fallback_text {
     use super::{GlyphRun, TextWeight};
     use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
@@ -565,7 +581,10 @@ mod fallback_text {
     }
 
     #[derive(Default)]
-    pub struct TextEngine;
+    pub struct TextEngine {
+        cache: HashMap<(String, u16, TextWeight, bool), (u64, GlyphRun)>,
+        cache_tick: u64,
+    }
 
     impl TextEngine {
         #[inline(never)]
@@ -575,22 +594,46 @@ mod fallback_text {
             px_height: u16,
             weight: TextWeight,
             mono: bool,
-        ) -> GlyphRun {
-            let fonts = init_system_fonts();
-            if let Some(ref primary) = fonts.primary {
-                return rasterize_truetype(
-                    primary,
-                    fonts.fallback.as_ref(),
-                    text,
-                    px_height,
-                    weight,
-                    mono,
-                );
+        ) -> &GlyphRun {
+            const MAX_CACHE_ENTRIES: usize = 256;
+            self.cache_tick = self.cache_tick.wrapping_add(1);
+            let tick = self.cache_tick;
+            let key = (text.to_string(), px_height.max(10), weight, mono);
+            if let Some(entry) = self.cache.get_mut(&key) {
+                entry.0 = tick;
+            } else {
+                if self.cache.len() >= MAX_CACHE_ENTRIES {
+                    if let Some(oldest_key) = self
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.cache.remove(&oldest_key);
+                    }
+                }
+                let fonts = init_system_fonts();
+                let run = if let Some(ref primary) = fonts.primary {
+                    rasterize_truetype(
+                        primary,
+                        fonts.fallback.as_ref(),
+                        text,
+                        key.1,
+                        weight,
+                        mono,
+                    )
+                } else {
+                    rasterize_ascii_fallback(text, key.1)
+                };
+                self.cache.insert(key.clone(), (tick, run));
             }
-            rasterize_ascii_fallback(text, px_height)
+            &self.cache.get(&key).expect("cached glyph run").1
         }
 
-        pub fn clear_cache(&mut self) {}
+        pub fn clear_cache(&mut self) {
+            self.cache.clear();
+            self.cache.shrink_to_fit();
+        }
     }
 
     fn rasterize_truetype(
@@ -872,13 +915,29 @@ use win_text::TextEngine;
 #[cfg(not(target_os = "windows"))]
 use fallback_text::TextEngine;
 
-/// Returns `true` when any UI element may render below the docked top bar (popovers, file
-/// transfer drawer, disconnect confirmation modal, reconnect banner, action toast, or the
-/// draggable fullscreen capsule). When `false`, the overlay only allocates & uploads a thin top
-/// strip (~0.6 MB at 4K instead of 33.2 MB CPU + 33.2 MB GPU + 2.1 MB backdrop).
-pub fn overlay_needs_full_canvas(state: &OverlayState) -> bool {
+/// Returns `true` when the viewport is in fullscreen with ONLY the draggable floating `"控制"`
+/// capsule visible (no open popover, file drawer, disconnect modal, reconnect banner, or toast).
+/// In this steady-state fullscreen mode, `OverlayRenderer` allocates a tiny local ~160x64 quad
+/// (~40 KB vs 33.2 MB at 4K) and skips the 1/4-res `Glass Backdrop Pass` (3 GPU passes -> 1).
+pub fn overlay_is_fullscreen_fab_only(state: &OverlayState) -> bool {
     state.is_fullscreen
-        || state.open_popover.is_some()
+        && state.open_popover.is_none()
+        && !state.show_files
+        && !state.confirm_disconnect_open
+        && state.reconnect_banner.is_none()
+        && !state
+            .status_details
+            .active_note
+            .as_deref()
+            .is_some_and(|n| !n.is_empty())
+}
+
+/// Returns `true` when any UI element requires a full-surface canvas (popovers, file transfer
+/// drawer, disconnect confirmation modal, reconnect banner, or active action toast). Steady
+/// docked mode uses a thin top strip (~0.6 MB at 4K), while steady fullscreen uses a tiny local
+/// FAB quad (~40 KB at 4K).
+pub fn overlay_needs_full_canvas(state: &OverlayState) -> bool {
+    state.open_popover.is_some()
         || state.show_files
         || state.confirm_disconnect_open
         || state.reconnect_banner.is_some()
@@ -914,6 +973,9 @@ pub struct OverlayRenderer {
     pixels: Vec<u8>,
     tex_w: u32,
     tex_h: u32,
+    draw_x: u32,
+    draw_y: u32,
+    fab_only_mode: bool,
     backdrop_w: u32,
     backdrop_h: u32,
     text_engine: TextEngine,
@@ -1053,6 +1115,9 @@ impl OverlayRenderer {
             pixels: vec![0; 16 * 16 * 4],
             tex_w: 16,
             tex_h: 16,
+            draw_x: 0,
+            draw_y: 0,
+            fab_only_mode: false,
             backdrop_w: 4,
             backdrop_h: 4,
             text_engine: TextEngine::default(),
@@ -1155,6 +1220,117 @@ impl OverlayRenderer {
         let h = surf_h.max(1);
         let clamped_s = ui_scale.clamp(1.0, 2.25);
         let scale_q = (clamped_s * 100.0).round() as u32;
+
+        if overlay_is_fullscreen_fab_only(state) {
+            let (fab_x, fab_y, fab_w, fab_h, _, _) =
+                compute_fullscreen_fab_layout(&mut self.text_engine, w, h, clamped_s, state);
+            let pad = sc(14, clamped_s);
+            let box_x = fab_x.saturating_sub(pad);
+            let box_y = fab_y.saturating_sub(pad);
+            let box_r = (fab_x + fab_w + pad).min(w);
+            let box_b = (fab_y + fab_h + pad).min(h);
+            let target_w = box_r.saturating_sub(box_x).max(1);
+            let target_h = box_b.saturating_sub(box_y).max(1);
+            let (target_bw, target_bh) = (4u32, 4u32);
+
+            if self.tex_w != target_w
+                || self.tex_h != target_h
+                || self.backdrop_w != target_bw
+                || self.backdrop_h != target_bh
+            {
+                self.tex_w = target_w;
+                self.tex_h = target_h;
+                self.backdrop_w = target_bw;
+                self.backdrop_h = target_bh;
+                let need_bytes = (target_w * target_h * 4) as usize;
+                self.pixels.resize(need_bytes, 0);
+                if self.pixels.capacity() > need_bytes.saturating_mul(2).max(262_144) {
+                    self.pixels.shrink_to_fit();
+                }
+                let (t, bdt, bdv, bg) = Self::alloc_textures(
+                    device,
+                    self.surface_format,
+                    &self.bind_group_layout,
+                    &self.sampler,
+                    &self.backdrop_sampler,
+                    &self.glass_uniform_buf,
+                    target_w,
+                    target_h,
+                    target_bw,
+                    target_bh,
+                );
+                self.texture = t;
+                self.backdrop_texture = bdt;
+                self.backdrop_view = bdv;
+                self.bind_group = bg;
+                state.dirty = true;
+            }
+            if state.dirty
+                || !self.fab_only_mode
+                || self.draw_x != box_x
+                || self.draw_y != box_y
+                || state.tex_w != w
+                || state.tex_h != h
+                || state.ui_scale_q != scale_q
+            {
+                self.draw_x = box_x;
+                self.draw_y = box_y;
+                self.fab_only_mode = true;
+                state.tex_w = w;
+                state.tex_h = h;
+                state.ui_scale_q = scale_q;
+                state.dirty = false;
+                rasterize_fullscreen_fab_local(
+                    &mut self.pixels,
+                    &mut self.text_engine,
+                    target_w,
+                    target_h,
+                    box_x,
+                    box_y,
+                    w,
+                    h,
+                    clamped_s,
+                    state,
+                );
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(target_w * 4),
+                        rows_per_image: Some(target_h),
+                    },
+                    wgpu::Extent3d {
+                        width: target_w,
+                        height: target_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let mut words = [0.0f32; 24];
+                words[0] = target_w as f32;
+                words[1] = target_h as f32;
+                words[2] = 16.0 * clamped_s;
+                words[3] = 0.0;
+                let mut ubytes = [0u8; 96];
+                for (i, f) in words.iter().enumerate() {
+                    ubytes[i * 4..i * 4 + 4].copy_from_slice(&f.to_ne_bytes());
+                }
+                queue.write_buffer(&self.glass_uniform_buf, 0, &ubytes);
+            }
+            return None;
+        }
+
+        if self.fab_only_mode {
+            self.fab_only_mode = false;
+            self.draw_x = 0;
+            self.draw_y = 0;
+            state.dirty = true;
+        }
         let full_canvas = overlay_needs_full_canvas(state);
         let target_h = overlay_target_height_px(h, clamped_s, full_canvas);
         let (target_bw, target_bh) = if full_canvas {
@@ -1263,6 +1439,9 @@ impl OverlayRenderer {
         }
         self.tex_w = 16;
         self.tex_h = 16;
+        self.draw_x = 0;
+        self.draw_y = 0;
+        self.fab_only_mode = false;
         self.backdrop_w = 4;
         self.backdrop_h = 4;
         self.pixels = vec![0u8; 16 * 16 * 4];
@@ -1287,10 +1466,12 @@ impl OverlayRenderer {
 
     pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>, surf_w: u32, surf_h: u32) {
         let _ = &self.backdrop_texture;
-        let draw_w = self.tex_w.min(surf_w).max(1);
-        let draw_h = self.tex_h.min(surf_h).max(1);
-        rpass.set_viewport(0.0, 0.0, draw_w as f32, draw_h as f32, 0.0, 1.0);
-        rpass.set_scissor_rect(0, 0, draw_w, draw_h);
+        let dx = self.draw_x.min(surf_w.saturating_sub(1));
+        let dy = self.draw_y.min(surf_h.saturating_sub(1));
+        let draw_w = self.tex_w.min(surf_w.saturating_sub(dx)).max(1);
+        let draw_h = self.tex_h.min(surf_h.saturating_sub(dy)).max(1);
+        rpass.set_viewport(dx as f32, dy as f32, draw_w as f32, draw_h as f32, 0.0, 1.0);
+        rpass.set_scissor_rect(dx, dy, draw_w, draw_h);
         rpass.set_pipeline(&self.pipeline);
         rpass.set_bind_group(0, &self.bind_group, &[]);
         rpass.draw(0..3, 0..1);
@@ -1376,6 +1557,229 @@ fn rect_hovered(hover: Option<(u32, u32)>, x: u32, y: u32, w: u32, h: u32) -> bo
     hover.is_some_and(|(hx, hy)| hx >= x && hx < x + w && hy >= y && hy < y + h)
 }
 
+fn compute_fullscreen_fab_layout(
+    te: &mut TextEngine,
+    surf_w: u32,
+    surf_h: u32,
+    s: f32,
+    state: &OverlayState,
+) -> (u32, u32, u32, u32, u32, u32) {
+    let f_md = sc(13, s) as u16;
+    let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
+    let pad_x = sc(10, s);
+    let grip_w = sc(7, s);
+    let sig_w = sc(15, s);
+    let sliders_w = sc(14, s);
+    let chev_w = sc(8, s);
+    let fab_h = sc(32, s).min(surf_h.saturating_sub(4)).max(1);
+    let fab_w = (pad_x
+        + grip_w
+        + sc(7, s)
+        + sig_w
+        + sc(8, s)
+        + sliders_w
+        + sc(6, s)
+        + ctrl_tw
+        + sc(6, s)
+        + chev_w
+        + pad_x)
+        .min(surf_w.saturating_sub(sc(16, s)));
+    let margin = sc(8, s);
+    let max_x = surf_w.saturating_sub(fab_w + margin).max(margin);
+    let max_y = surf_h.saturating_sub(fab_h + margin).max(margin);
+    let default_x = surf_w.saturating_sub(fab_w + sc(185, s)).clamp(margin, max_x);
+    let default_y = sc(10, s).clamp(margin, max_y);
+    let (fab_x, fab_y) = match state.fullscreen_fab_pos {
+        Some((ux, uy)) => (ux.clamp(margin, max_x), uy.clamp(margin, max_y)),
+        None => (default_x, default_y),
+    };
+    (fab_x, fab_y, fab_w, fab_h, ctrl_tw, ctrl_th)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_fullscreen_fab_into(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    buf_w: u32,
+    buf_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    surf_w: u32,
+    surf_h: u32,
+    s: f32,
+    hover: Option<(u32, u32)>,
+    register_glass: bool,
+    state: &mut OverlayState,
+) -> (u32, u32, u32, u32) {
+    let f_md = sc(13, s) as u16;
+    let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
+    let (fab_x, fab_y, fab_w, fab_h, ctrl_tw, ctrl_th) =
+        compute_fullscreen_fab_layout(te, surf_w, surf_h, s, state);
+    let pad_x = sc(10, s);
+    let grip_w = sc(7, s);
+    let sig_w = sc(15, s);
+    let sliders_w = sc(14, s);
+    let chev_w = sc(8, s);
+    let fab_rad = fab_h / 2;
+
+    state.fullscreen_fab_rect = (fab_x, fab_y, fab_w, fab_h);
+    state.control_btn_right_x = fab_x + fab_w;
+    state.status_pill_x = fab_x + fab_w;
+
+    let fab_hov =
+        state.fullscreen_fab_dragging || rect_hovered(hover, fab_x, fab_y, fab_w, fab_h);
+    let (fab_bg, fab_bd, fab_fg, icon_col) = if ctrl_open || state.fullscreen_fab_dragging {
+        (
+            [238, 242, 255, if register_glass { 226 } else { 242 }],
+            ACCENT_INDIGO_BORDER,
+            ACCENT_INDIGO,
+            ACCENT_INDIGO,
+        )
+    } else if fab_hov {
+        (
+            [255, 255, 255, if register_glass { 232 } else { 244 }],
+            HAIRLINE_BORDER,
+            TEXT_PRIMARY,
+            ACCENT_INDIGO,
+        )
+    } else {
+        (
+            [255, 255, 255, if register_glass { 198 } else { 232 }],
+            HAIRLINE_BORDER,
+            TEXT_PRIMARY,
+            ACCENT_INDIGO,
+        )
+    };
+
+    let lx = fab_x.saturating_sub(origin_x);
+    let ly = fab_y.saturating_sub(origin_y);
+    if register_glass {
+        draw_glass_card(
+            buf,
+            &mut state.glass_rects,
+            buf_w,
+            buf_h,
+            lx,
+            ly,
+            fab_w,
+            fab_h,
+            fab_rad,
+            s,
+            fab_bg,
+            fab_bd,
+        );
+    } else {
+        draw_soft_shadow(buf, buf_w, buf_h, lx, ly, fab_w, fab_h, fab_rad, s, 40);
+        blend_rounded_rect(buf, buf_w, buf_h, lx, ly, fab_w, fab_h, fab_rad, fab_bg);
+        if fab_w > fab_rad * 2 + 2 && fab_h >= 3 {
+            blend_rounded_rect(
+                buf,
+                buf_w,
+                buf_h,
+                lx + fab_rad,
+                ly + 1,
+                fab_w.saturating_sub(fab_rad * 2),
+                1,
+                0,
+                CARD_SPECULAR_TOP,
+            );
+        }
+        stroke_rounded_rect(buf, buf_w, buf_h, lx, ly, fab_w, fab_h, fab_rad, fab_bd);
+    }
+
+    let fab_cy = ly as f32 + fab_h as f32 * 0.5;
+    let grip_col = if state.fullscreen_fab_dragging || ctrl_open {
+        ACCENT_INDIGO
+    } else if fab_hov {
+        TEXT_MUTED
+    } else {
+        TEXT_DISABLED
+    };
+    let grip_cx = (lx + pad_x) as f32 + grip_w as f32 * 0.5;
+    draw_icon_drag_grip(buf, buf_w, buf_h, grip_cx, fab_cy, s, grip_col);
+
+    let sig_x = lx + pad_x + grip_w + sc(7, s);
+    let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
+    draw_icon_signal_bars(
+        buf,
+        buf_w,
+        buf_h,
+        sig_x,
+        ly + (fab_h.saturating_sub(sc(13, s))) / 2,
+        s,
+        state.status_details.signal_level,
+        sig_col,
+    );
+    let sliders_x = sig_x + sig_w + sc(8, s);
+    let sliders_cx = sliders_x as f32 + sliders_w as f32 * 0.5;
+    draw_icon_sliders(buf, buf_w, buf_h, sliders_cx, fab_cy, s, icon_col);
+    draw_label(
+        buf,
+        te,
+        buf_w,
+        buf_h,
+        sliders_x + sliders_w + sc(6, s),
+        ly + (fab_h.saturating_sub(ctrl_th)) / 2,
+        ctrl_tw + sc(2, s),
+        "控制",
+        f_md,
+        if ctrl_open || state.fullscreen_fab_dragging {
+            TextWeight::Semibold
+        } else {
+            TextWeight::Medium
+        },
+        false,
+        fab_fg,
+    );
+    draw_icon_chevron_down(
+        buf,
+        buf_w,
+        buf_h,
+        (lx + fab_w - pad_x) as f32 - chev_w as f32 * 0.5,
+        fab_cy,
+        s,
+        ctrl_open,
+        if ctrl_open { ACCENT_INDIGO } else { TEXT_MUTED },
+    );
+    state.hits.push(HitTarget {
+        x: fab_x,
+        y: fab_y,
+        w: fab_w,
+        h: fab_h,
+        action: OverlayClick::FullscreenFab,
+    });
+    (fab_x, fab_y, fab_w, fab_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn rasterize_fullscreen_fab_local(
+    buf: &mut [u8],
+    te: &mut TextEngine,
+    buf_w: u32,
+    buf_h: u32,
+    origin_x: u32,
+    origin_y: u32,
+    surf_w: u32,
+    surf_h: u32,
+    s: f32,
+    state: &mut OverlayState,
+) {
+    buf.fill(0);
+    state.hits.clear();
+    state.glass_rects.clear();
+    state.file_drawer_rect = (0, 0, 0, 0);
+    let hover = if state.confirm_disconnect_open {
+        None
+    } else {
+        state.hover_pos
+    };
+    let _ = draw_fullscreen_fab_into(
+        buf, te, buf_w, buf_h, origin_x, origin_y, surf_w, surf_h, s, hover, false, state,
+    );
+}
+
 #[inline(never)]
 fn rasterize_scene(
     buf: &mut [u8],
@@ -1404,131 +1808,20 @@ fn rasterize_scene(
     // 1. Fullscreen Top-Right Floating Frosted Pill  OR  Windowed Top Bar
     // ========================================================================
     let (pop_y, toast_y, drawer_top_y) = if state.is_fullscreen {
-        let ctrl_open = state.open_popover == Some(OverlayPopover::Control);
-        let (ctrl_tw, ctrl_th) = measure_text(te, "控制", f_md, TextWeight::Medium, false);
-        let pad_x = sc(10, s);
-        let grip_w = sc(7, s);
-        let sig_w = sc(15, s);
-        let sliders_w = sc(14, s);
-        let chev_w = sc(8, s);
-        let fab_h = sc(32, s).min(h.saturating_sub(4)).max(1);
-        let fab_w = (pad_x
-            + grip_w
-            + sc(7, s)
-            + sig_w
-            + sc(8, s)
-            + sliders_w
-            + sc(6, s)
-            + ctrl_tw
-            + sc(6, s)
-            + chev_w
-            + pad_x)
-            .min(w.saturating_sub(sc(16, s)));
-        let margin = sc(8, s);
-        let max_x = w.saturating_sub(fab_w + margin).max(margin);
-        let max_y = h.saturating_sub(fab_h + margin).max(margin);
-        // Shift default position cleanly left of OS top-right caption buttons ([—][□][×] ~138-180px)
-        // so it never obscures close/maximize/minimize buttons, and honor user drag position.
-        let default_x = w.saturating_sub(fab_w + sc(185, s)).clamp(margin, max_x);
-        let default_y = sc(10, s).clamp(margin, max_y);
-        let (fab_x, fab_y) = match state.fullscreen_fab_pos {
-            Some((ux, uy)) => (ux.clamp(margin, max_x), uy.clamp(margin, max_y)),
-            None => (default_x, default_y),
-        };
-        let fab_rad = fab_h / 2;
-        state.fullscreen_fab_rect = (fab_x, fab_y, fab_w, fab_h);
-        state.control_btn_right_x = fab_x + fab_w;
-        state.status_pill_x = fab_x + fab_w;
-
-        let fab_hov = state.fullscreen_fab_dragging || rect_hovered(hover, fab_x, fab_y, fab_w, fab_h);
-        let (fab_bg, fab_bd, fab_fg, icon_col) = if ctrl_open || state.fullscreen_fab_dragging {
-            (
-                [238, 242, 255, 226],
-                ACCENT_INDIGO_BORDER,
-                ACCENT_INDIGO,
-                ACCENT_INDIGO,
-            )
-        } else if fab_hov {
-            ([255, 255, 255, 232], HAIRLINE_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
-        } else {
-            ([255, 255, 255, 198], HAIRLINE_BORDER, TEXT_PRIMARY, ACCENT_INDIGO)
-        };
-        draw_glass_card(
-            buf,
-            &mut state.glass_rects,
-            w,
-            h,
-            fab_x,
-            fab_y,
-            fab_w,
-            fab_h,
-            fab_rad,
-            s,
-            fab_bg,
-            fab_bd,
-        );
-
-        let fab_cy = fab_y as f32 + fab_h as f32 * 0.5;
-        let grip_col = if state.fullscreen_fab_dragging || ctrl_open {
-            ACCENT_INDIGO
-        } else if fab_hov {
-            TEXT_MUTED
-        } else {
-            TEXT_DISABLED
-        };
-        let grip_cx = (fab_x + pad_x) as f32 + grip_w as f32 * 0.5;
-        draw_icon_drag_grip(buf, w, h, grip_cx, fab_cy, s, grip_col);
-
-        let sig_x = fab_x + pad_x + grip_w + sc(7, s);
-        let sig_col = signal_color(state.status_details.signal_level, state.hud_warn);
-        draw_icon_signal_bars(
-            buf,
-            w,
-            h,
-            sig_x,
-            fab_y + (fab_h.saturating_sub(sc(13, s))) / 2,
-            s,
-            state.status_details.signal_level,
-            sig_col,
-        );
-        let sliders_x = sig_x + sig_w + sc(8, s);
-        let sliders_cx = sliders_x as f32 + sliders_w as f32 * 0.5;
-        draw_icon_sliders(buf, w, h, sliders_cx, fab_cy, s, icon_col);
-        draw_label(
+        let (_, fab_y, _, fab_h) = draw_fullscreen_fab_into(
             buf,
             te,
             w,
             h,
-            sliders_x + sliders_w + sc(6, s),
-            fab_y + (fab_h.saturating_sub(ctrl_th)) / 2,
-            ctrl_tw + sc(2, s),
-            "控制",
-            f_md,
-            if ctrl_open || state.fullscreen_fab_dragging {
-                TextWeight::Semibold
-            } else {
-                TextWeight::Medium
-            },
-            false,
-            fab_fg,
-        );
-        draw_icon_chevron_down(
-            buf,
+            0,
+            0,
             w,
             h,
-            (fab_x + fab_w - pad_x) as f32 - chev_w as f32 * 0.5,
-            fab_cy,
             s,
-            ctrl_open,
-            if ctrl_open { ACCENT_INDIGO } else { TEXT_MUTED },
+            hover,
+            !overlay_is_fullscreen_fab_only(state),
+            state,
         );
-        state.hits.push(HitTarget {
-            x: fab_x,
-            y: fab_y,
-            w: fab_w,
-            h: fab_h,
-            action: OverlayClick::FullscreenFab,
-        });
 
         (fab_y + fab_h + sc(8, s), sc(12, s), sc(12, s))
     } else {
@@ -8403,8 +8696,15 @@ mod tests {
         assert!(overlay_needs_full_canvas(&st));
         st.show_files = false;
 
+        // Fullscreen FAB-only uses a tiny local ~160x60 quad (0 backdrop passes, <0.2% of 4K canvas),
+        // and expands seamlessly to the full frosted-glass canvas once a popover/modal opens.
         st.is_fullscreen = true;
+        assert!(overlay_is_fullscreen_fab_only(&st));
+        assert!(!overlay_needs_full_canvas(&st));
+        st.open_popover = Some(OverlayPopover::Control);
+        assert!(!overlay_is_fullscreen_fab_only(&st));
         assert!(overlay_needs_full_canvas(&st));
+        st.open_popover = None;
         st.is_fullscreen = false;
 
         st.status_details.active_note = Some("已连接".into());

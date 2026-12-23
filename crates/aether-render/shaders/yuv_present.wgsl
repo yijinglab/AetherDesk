@@ -108,8 +108,11 @@ fn nominal_luma(v: f32) -> f32 {
 
 fn sample_uv_raw(p: vec2<f32>, is_nv12: bool) -> vec2<f32> {
     let uv_s = textureSampleLevel(tex_u, linear_sampler, p, 0.0);
+    if (is_nv12) {
+        return uv_s.rg;
+    }
     let v_p = textureSampleLevel(tex_v, linear_sampler, p, 0.0).r;
-    return vec2<f32>(uv_s.r, select(v_p, uv_s.g, is_nv12));
+    return vec2<f32>(uv_s.r, v_p);
 }
 
 fn sample_uv_area(uv: vec2<f32>, foot_uv: vec2<f32>, ratio: f32, is_nv12: bool) -> vec2<f32> {
@@ -136,9 +139,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ratio = max(params.texels_per_px_x, params.texels_per_px_y);
     let foot_uv = vec2<f32>(params.texels_per_px_x, params.texels_per_px_y) / tex_size;
 
-    var y_base = sample_y_area(in.uv, foot_uv, ratio);
+    var y_base: f32;
     if (params.catmull_upscale > 0.5 && ratio < 0.99) {
         y_base = sample_y_catmull(in.uv, tex_size);
+    } else {
+        y_base = sample_y_area(in.uv, foot_uv, ratio);
     }
     let chroma = sample_uv_area(in.uv, foot_uv, ratio, params.color_mode >= 3u);
     let u_raw = chroma.x;

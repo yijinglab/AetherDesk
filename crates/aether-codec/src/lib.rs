@@ -23,7 +23,9 @@ pub mod negotiation;
 pub mod nv12_layout;
 pub mod rate_plan;
 
-pub use color_convert::bgra_to_i420_area_scaled;
+pub use color_convert::{
+    bgra_to_i420_area_scaled, bgra_to_nv12_area_scaled, bgra_to_nv12_area_scaled_strided,
+};
 use color_convert::bgra_to_yuv444_bt709;
 pub use colorimetry::{
     f16_bits_to_f32, linear_to_srgb_oetf, parse_h264_sps_vui_cicp,
@@ -480,7 +482,7 @@ const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
 /// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
 const CODEC_FLAG_BT709: u8 = 0x02;
-const CODEC_HEADER_LEN: usize = 10;
+pub(crate) const CODEC_HEADER_LEN: usize = 10;
 const TILE_DIM: usize = 32;
 
 /// Video codec used by the hardware MFT pipeline.
@@ -1243,6 +1245,51 @@ impl ScreenEncoder {
                 enc_w,
                 enc_h,
                 &bitstream,
+                false,
+                bt709,
+                self.active_codec,
+                self.hw_yuv444_active,
+            ))
+        }
+    }
+
+    /// Zero-copy wrapper for hardware encoders whose output `Vec<u8>` already reserves
+    /// `CODEC_HEADER_LEN` leading bytes: writes the 10-byte codec header in-place and hands
+    /// ownership directly to `Bytes::from(prefixed)` (0 extra allocation, 0 memcpy).
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+        allow(dead_code)
+    )]
+    fn filter_hw_output_prefixed(
+        &mut self,
+        prefixed: Vec<u8>,
+        is_keyframe: bool,
+        enc_w: u32,
+        enc_h: u32,
+        bt709: bool,
+    ) -> Option<EncodedVideoFrame> {
+        if is_keyframe {
+            self.discard_until_idr = false;
+            self.idr_submitted_since_drop = false;
+            Some(wrap_h264_packet_prefixed(
+                enc_w,
+                enc_h,
+                prefixed,
+                true,
+                bt709,
+                self.active_codec,
+                self.hw_yuv444_active,
+            ))
+        } else if self.discard_until_idr {
+            if !self.idr_submitted_since_drop {
+                self.force_next_idr = true;
+            }
+            None
+        } else {
+            Some(wrap_h264_packet_prefixed(
+                enc_w,
+                enc_h,
+                prefixed,
                 false,
                 bt709,
                 self.active_codec,
@@ -2590,7 +2637,7 @@ impl ScreenEncoder {
                         self.idr_submitted_since_drop |= force_idr;
                         self.last_d3d11_surface = Some(input.texture.clone());
                         if let Some(pkt) =
-                            self.filter_hw_output(bitstream, is_keyframe, enc_w, enc_h, true)
+                            self.filter_hw_output_prefixed(bitstream, is_keyframe, enc_w, enc_h, true)
                         {
                             return Ok(Some(pkt));
                         }
@@ -2659,7 +2706,7 @@ impl ScreenEncoder {
                             self.last_d3d11_surface = Some(nv12_tex.clone());
                             let (out_w, out_h) = self.h264_dims;
                             if let Some(pkt) =
-                                self.filter_hw_output(bitstream, is_keyframe, out_w, out_h, true)
+                                self.filter_hw_output_prefixed(bitstream, is_keyframe, out_w, out_h, true)
                             {
                                 return Ok(Some(pkt));
                             }
@@ -2821,20 +2868,15 @@ impl ScreenEncoder {
             if self.ensure_hardware_cpu(hw_w, hw_h) && self.hw.is_some() {
                 let t_cpu_hw = std::time::Instant::now();
                 let (ew, eh) = (hw_w as usize, hw_h as usize);
-                self.i420_y.resize(ew * eh, 0);
-                self.i420_u.resize((ew / 2) * (eh / 2), 0);
-                self.i420_v.resize((ew / 2) * (eh / 2), 0);
-                bgra_to_i420_area_scaled(
+                self.nv12.resize(ew * eh + ew * (eh / 2), 0);
+                bgra_to_nv12_area_scaled(
                     bgra,
                     width as usize,
                     even_h as usize,
                     ew,
                     eh,
-                    &mut self.i420_y,
-                    &mut self.i420_u,
-                    &mut self.i420_v,
+                    &mut self.nv12,
                 );
-                self.fill_nv12(ew, eh);
                 let result = match self.hw.as_mut() {
                     Some(hw) => hw.encode_nv12(&self.nv12, force_idr),
                     None => Ok(None),
@@ -2848,7 +2890,7 @@ impl ScreenEncoder {
                         }
                         self.idr_submitted_since_drop |= force_idr;
                         if let Some(pkt) =
-                            self.filter_hw_output(bitstream, is_keyframe, hw_w, hw_h, false)
+                            self.filter_hw_output_prefixed(bitstream, is_keyframe, hw_w, hw_h, false)
                         {
                             return Ok(Some(pkt));
                         }
@@ -2895,20 +2937,15 @@ impl ScreenEncoder {
 
                 if self.vt_hw.is_some() {
                     let (ew, eh) = (hw_w as usize, hw_h as usize);
-                    self.i420_y.resize(ew * eh, 0);
-                    self.i420_u.resize((ew / 2) * (eh / 2), 0);
-                    self.i420_v.resize((ew / 2) * (eh / 2), 0);
-                    bgra_to_i420_area_scaled(
+                    self.nv12.resize(ew * eh + ew * (eh / 2), 0);
+                    bgra_to_nv12_area_scaled(
                         bgra,
                         width as usize,
                         even_h as usize,
                         ew,
                         eh,
-                        &mut self.i420_y,
-                        &mut self.i420_u,
-                        &mut self.i420_v,
+                        &mut self.nv12,
                     );
-                    self.fill_nv12(ew, eh);
                     let enc_res = self
                         .vt_hw
                         .as_mut()
@@ -2918,7 +2955,7 @@ impl ScreenEncoder {
                         Ok(Some((bitstream, is_keyframe))) => {
                             self.idr_submitted_since_drop |= force_idr;
                             self.note_vt_output_health(is_keyframe);
-                            return Ok(self.filter_hw_output(
+                            return Ok(self.filter_hw_output_prefixed(
                                 bitstream,
                                 is_keyframe,
                                 hw_w,
@@ -3041,20 +3078,15 @@ impl ScreenEncoder {
 
                 if self.gst_hw.is_some() {
                     let (ew, eh) = (hw_w as usize, hw_h as usize);
-                    self.i420_y.resize(ew * eh, 0);
-                    self.i420_u.resize((ew / 2) * (eh / 2), 0);
-                    self.i420_v.resize((ew / 2) * (eh / 2), 0);
-                    bgra_to_i420_area_scaled(
+                    self.nv12.resize(ew * eh + ew * (eh / 2), 0);
+                    bgra_to_nv12_area_scaled(
                         bgra,
                         width as usize,
                         even_h as usize,
                         ew,
                         eh,
-                        &mut self.i420_y,
-                        &mut self.i420_u,
-                        &mut self.i420_v,
+                        &mut self.nv12,
                     );
-                    self.fill_nv12(ew, eh);
                     let enc_res = self
                         .gst_hw
                         .as_mut()
@@ -3090,7 +3122,7 @@ impl ScreenEncoder {
                                                 if !idr_kf {
                                                     self.force_next_idr = true;
                                                 }
-                                                return Ok(self.filter_hw_output(
+                                                return Ok(self.filter_hw_output_prefixed(
                                                     idr_bs, idr_kf, hw_w, hw_h, false,
                                                 ));
                                             }
@@ -3121,7 +3153,7 @@ impl ScreenEncoder {
                             }
                             self.gst_empty_submits = 0;
                             self.idr_submitted_since_drop |= force_idr;
-                            return Ok(self.filter_hw_output(
+                            return Ok(self.filter_hw_output_prefixed(
                                 bitstream,
                                 is_keyframe,
                                 hw_w,
@@ -3281,7 +3313,7 @@ impl ScreenEncoder {
                     self.idr_submitted_since_drop |= force_idr;
                     let (w, h, bt709) = (self.h264_dims.0, self.h264_dims.1, self.hw_bt709);
                     if let Some(pkt) =
-                        self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
+                        self.filter_hw_output_prefixed(bitstream, is_keyframe, w, h, bt709)
                     {
                         return Ok(Some(pkt));
                     }
@@ -3360,7 +3392,7 @@ impl ScreenEncoder {
                         Ok(Some((bitstream, is_kf))) => {
                             self.idr_submitted_since_drop |= force_idr;
                             if let Some(pkt) =
-                                self.filter_hw_output(bitstream, is_kf, w, h, bt709)
+                                self.filter_hw_output_prefixed(bitstream, is_kf, w, h, bt709)
                             {
                                 return Ok(Some(pkt));
                             }
@@ -3417,7 +3449,7 @@ impl ScreenEncoder {
                                 if !idr_kf {
                                     self.force_next_idr = true;
                                 }
-                                return Ok(self.filter_hw_output(idr_bs, idr_kf, w, h, false));
+                                return Ok(self.filter_hw_output_prefixed(idr_bs, idr_kf, w, h, false));
                             }
                             Ok(None) => {
                                 self.gst_hw = Some(fresh);
@@ -3433,7 +3465,7 @@ impl ScreenEncoder {
                     self.force_next_idr = true;
                     return Ok(None);
                 }
-                return Ok(self.filter_hw_output(bitstream, is_kf, w, h, false));
+                return Ok(self.filter_hw_output_prefixed(bitstream, is_kf, w, h, false));
             } else if force_idr {
                 self.force_next_idr = true;
             }
@@ -3495,7 +3527,7 @@ impl ScreenEncoder {
                             }
                         }
                         if let Some(pkt) =
-                            self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
+                            self.filter_hw_output_prefixed(bitstream, is_keyframe, w, h, bt709)
                         {
                             return Ok(Some(pkt));
                         }
@@ -3521,7 +3553,7 @@ impl ScreenEncoder {
                     Ok(Some((bitstream, is_keyframe))) => {
                         self.note_vt_output_health(is_keyframe);
                         if let Some(pkt) =
-                            self.filter_hw_output(bitstream, is_keyframe, w, h, bt709)
+                            self.filter_hw_output_prefixed(bitstream, is_keyframe, w, h, bt709)
                         {
                             return Ok(Some(pkt));
                         }
@@ -3730,13 +3762,14 @@ impl ScreenEncoder {
         }
 
         if self.vt_hw.is_some() {
-            // Keep ZERO ScreenCaptureKit IOSurfaces pinned! Periodically refresh a standalone
-            // detached CVPixelBuffer copy (on IDR, >= 180 ms, or low-rate scroll-stop tail >= 32 ms)
-            // for static-screen `reencode_last_frame()` refinement without stalling 60 FPS motion.
+            // Keep ZERO ScreenCaptureKit IOSurfaces pinned! Periodically refresh a reusable
+            // detached CVPixelBuffer in-place (on IDR, >= 500 ms, or genuine scroll-stop tail
+            // >= 85 ms so steady 24-30 FPS video NEVER triggers per-frame CPU copies or IOSurface
+            // allocations) for static-screen `reencode_last_frame()` refinement.
             let now = std::time::Instant::now();
             let tail_slowdown = self
                 .last_mac_live_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(32));
+                .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(85));
             self.last_mac_live_at = Some(now);
             let refresh_detached = force_idr
                 || tail_slowdown
@@ -3747,10 +3780,11 @@ impl ScreenEncoder {
                     .is_some_and(|p| p.dims() != (hw_w, hw_h) || p.bt709() != input.bt709)
                 || self
                     .last_mac_pb_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(180));
+                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(500));
             if refresh_detached {
-                self.last_mac_pb = unsafe {
-                    videotoolbox::RetainedCvPixelBuffer::copy_detached(
+                let ok = unsafe {
+                    videotoolbox::RetainedCvPixelBuffer::copy_from_or_alloc(
+                        &mut self.last_mac_pb,
                         input.pixel_buffer,
                         hw_w,
                         hw_h,
@@ -3758,7 +3792,7 @@ impl ScreenEncoder {
                     )
                 };
                 self.last_mac_pb_at = Some(now);
-                self.last_mac_pb_is_current = self.last_mac_pb.is_some();
+                self.last_mac_pb_is_current = ok && self.last_mac_pb.is_some();
             } else {
                 self.last_mac_pb_is_current = false;
             }
@@ -3772,7 +3806,7 @@ impl ScreenEncoder {
                 Ok(Some((bitstream, is_keyframe))) => {
                     self.idr_submitted_since_drop |= force_idr;
                     self.note_vt_output_health(is_keyframe);
-                    if let Some(pkt) = self.filter_hw_output(
+                    if let Some(pkt) = self.filter_hw_output_prefixed(
                         bitstream,
                         is_keyframe,
                         hw_w,
@@ -3805,19 +3839,6 @@ impl ScreenEncoder {
 
         let bgra = fallback_bgra()?;
         self.encode_bgra(input.width, input.height, bgra)
-    }
-
-    /// Interleaves the converted I420 chroma planes into the NV12 layout hardware encoders expect.
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    fn fill_nv12(&mut self, w: usize, h: usize) {
-        let y_len = w * h;
-        let c_len = (w / 2) * (h / 2);
-        self.nv12.resize(y_len + 2 * c_len, 0);
-        self.nv12[..y_len].copy_from_slice(&self.i420_y[..y_len]);
-        for (i, pair) in self.nv12[y_len..].chunks_exact_mut(2).enumerate() {
-            pair[0] = self.i420_u[i];
-            pair[1] = self.i420_v[i];
-        }
     }
 
     fn encode_yuv444_tiles(
@@ -3930,6 +3951,49 @@ fn wrap_h264_packet(
         width,
         height,
         payload: Bytes::from(out),
+    }
+}
+
+/// Zero-copy packet wrapper for hardware encoders whose `prefixed` buffer already reserves
+/// `CODEC_HEADER_LEN` leading bytes: writes the 10-byte codec header in-place without cloning.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    allow(dead_code)
+)]
+fn wrap_h264_packet_prefixed(
+    width: u32,
+    height: u32,
+    mut prefixed: Vec<u8>,
+    is_keyframe: bool,
+    bt709: bool,
+    codec: VideoCodec,
+    is_yuv444: bool,
+) -> EncodedVideoFrame {
+    if prefixed.len() < CODEC_HEADER_LEN {
+        return wrap_h264_packet(width, height, &prefixed, is_keyframe, bt709, codec, is_yuv444);
+    }
+    let mut flags = 0u8;
+    if is_keyframe {
+        flags |= CODEC_FLAG_KEYFRAME;
+    }
+    if bt709 {
+        flags |= CODEC_FLAG_BT709;
+    }
+    prefixed[0] = match codec {
+        VideoCodec::H264 => CODEC_TAG_H264_I420,
+        VideoCodec::Hevc if is_yuv444 => CODEC_TAG_HEVC_YUV444,
+        VideoCodec::Hevc => CODEC_TAG_HEVC_I420,
+        VideoCodec::Av1 => CODEC_TAG_AV1_I420,
+    };
+    prefixed[1] = flags;
+    prefixed[2..6].copy_from_slice(&width.to_be_bytes());
+    prefixed[6..10].copy_from_slice(&height.to_be_bytes());
+    EncodedVideoFrame {
+        is_keyframe,
+        is_yuv444,
+        width,
+        height,
+        payload: Bytes::from(prefixed),
     }
 }
 
@@ -5521,6 +5585,26 @@ mod tests {
         let recovery = enc.encode_bgra(w, h, &bgra).unwrap().expect("recovery IDR");
         assert!(recovery.is_keyframe);
         assert!(!enc.discard_until_idr);
+    }
+
+    #[test]
+    fn test_wrap_h264_packet_prefixed_is_zero_copy_and_wire_identical() {
+        let raw_nal = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        let legacy = wrap_h264_packet(1920, 1080, &raw_nal, true, true, VideoCodec::Hevc, false);
+
+        let mut prefixed = Vec::with_capacity(CODEC_HEADER_LEN + raw_nal.len());
+        prefixed.resize(CODEC_HEADER_LEN, 0);
+        prefixed.extend_from_slice(&raw_nal);
+        let orig_ptr = prefixed.as_ptr();
+
+        let fast =
+            wrap_h264_packet_prefixed(1920, 1080, prefixed, true, true, VideoCodec::Hevc, false);
+        assert_eq!(fast.payload.as_ref(), legacy.payload.as_ref());
+        assert_eq!(
+            fast.payload.as_ptr(),
+            orig_ptr,
+            "wrap_h264_packet_prefixed must reuse allocation without copying"
+        );
     }
 
     #[test]

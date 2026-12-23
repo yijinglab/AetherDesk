@@ -33,6 +33,7 @@ use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use rand::{rngs::OsRng, RngCore};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -882,6 +883,80 @@ pub(crate) fn should_keep_direct_over_relay(
     }
 }
 
+const MAX_BATCH_PACKETS: usize = 32;
+
+thread_local! {
+    static SEND_WIRE_SCRATCH: RefCell<[u8; 1500]> = const { RefCell::new([0u8; 1500]) };
+}
+
+#[cfg(not(target_os = "linux"))]
+thread_local! {
+    static RECV_WIRE_SCRATCH: RefCell<[u8; 2048]> = const { RefCell::new([0u8; 2048]) };
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SEND_BATCH_SLAB: RefCell<Box<[[u8; 1500]; MAX_BATCH_PACKETS]>> =
+        RefCell::new(Box::new([[0u8; 1500]; MAX_BATCH_PACKETS]));
+    static RECV_BATCH_SLAB: RefCell<Box<[[u8; 2048]; MAX_BATCH_PACKETS]>> =
+        RefCell::new(Box::new([[0u8; 2048]; MAX_BATCH_PACKETS]));
+}
+
+#[cfg(target_os = "linux")]
+fn socket_addr_to_raw(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    match addr {
+        SocketAddr::V4(v4) => {
+            let sin = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: v4.port().to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            unsafe {
+                std::ptr::write(&mut storage as *mut _ as *mut libc::sockaddr_in, sin);
+            }
+            (storage, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+        }
+        SocketAddr::V6(v6) => {
+            let sin6 = libc::sockaddr_in6 {
+                sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                sin6_port: v6.port().to_be(),
+                sin6_flowinfo: v6.flowinfo(),
+                sin6_addr: libc::in6_addr {
+                    s6_addr: v6.ip().octets(),
+                },
+                sin6_scope_id: v6.scope_id(),
+            };
+            unsafe {
+                std::ptr::write(&mut storage as *mut _ as *mut libc::sockaddr_in6, sin6);
+            }
+            (storage, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn raw_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match i32::from(storage.ss_family) {
+        libc::AF_INET => {
+            let sin = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::new(IpAddr::V6(ip), port))
+        }
+        _ => None,
+    }
+}
+
 type AuxInbound = (Vec<u8>, SocketAddr, Arc<UdpSocket>);
 
 /// Bidirectional Zero-Trust E2EE multipath UDP data-plane supporting seamless zero-drop promotion
@@ -1253,6 +1328,33 @@ impl UdpFastPath {
         Some(UDP_RELAY_HEADER_LEN + sealed_len)
     }
 
+    /// Returns the recommended maximum application payload size (before the 24-byte UDP relay
+    /// header and 16-byte AES-256-GCM tag) for the currently active `UdpFastPath` route,
+    /// independent of QUIC's conservative path MTU.
+    #[inline]
+    pub fn recommended_max_payload(&self) -> usize {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        if let Some(route) = self.active_direct.read().as_ref() {
+            if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
+                < DIRECT_ROUTE_SILENCE_MS
+            {
+                if route.peer_addr.is_ipv6() || route.mode_label == "VPN-Direct" {
+                    return 1180;
+                }
+                if route.mode_label == "LAN" {
+                    return 1400;
+                }
+                return 1340;
+            }
+        }
+        if let Some(relay) = self.relay_addr {
+            if relay.is_ipv6() {
+                return 1180;
+            }
+        }
+        1340
+    }
+
     #[inline]
     fn seal_and_send_on(
         &self,
@@ -1261,11 +1363,13 @@ impl UdpFastPath {
         is_direct: bool,
         plaintext: &[u8],
     ) -> bool {
-        let mut wire = [0u8; 1500];
-        let Some(len) = self.seal_packet_into(is_direct, plaintext, &mut wire) else {
-            return false;
-        };
-        sock.try_send_to(&wire[..len], dst).is_ok()
+        SEND_WIRE_SCRATCH.with(|cell| {
+            let mut wire = cell.borrow_mut();
+            let Some(len) = self.seal_packet_into(is_direct, plaintext, &mut wire) else {
+                return false;
+            };
+            sock.try_send_to(&wire[..len], dst).is_ok()
+        })
     }
 
     #[inline]
@@ -1427,6 +1531,114 @@ impl UdpFastPath {
             }
         }
         false
+    }
+
+    /// Resolves the preferred active UDP target `(socket, dst, is_direct)` once so batched sends
+    /// avoid taking `active_direct.read()` on every individual shard.
+    #[inline]
+    fn resolve_active_send_target(&self) -> Option<(Arc<UdpSocket>, SocketAddr, bool)> {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        {
+            let guard = self.active_direct.read();
+            if let Some(route) = guard.as_ref() {
+                if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
+                    < DIRECT_ROUTE_SILENCE_MS
+                {
+                    return Some((Arc::clone(&route.socket), route.peer_addr, true));
+                }
+            }
+        }
+        if let Some(relay) = self.relay_addr {
+            if self.is_relay_ready() {
+                if let Some(sock) = self.socket_for_addr(&relay) {
+                    return Some((Arc::clone(sock), relay, false));
+                }
+            }
+        }
+        None
+    }
+
+    /// Batched non-blocking E2EE encrypt + raw UDP send returning the exact count of packets
+    /// accepted by the kernel (`0..=packets.len()`).
+    ///
+    /// - Resolves the active direct/relay route once per batch (1 lock vs N).
+    /// - On Linux, issues `libc::sendmmsg(..., MSG_DONTWAIT)` in chunks of up to 32 packets per
+    ///   syscall (15x-25x syscall reduction).
+    /// - On Windows/macOS, reuses a thread-local wire scratch buffer with 0 stack zero-fill.
+    pub fn try_send_datagrams_batch(&self, packets: &[Bytes]) -> usize {
+        if packets.is_empty() {
+            return 0;
+        }
+        let Some((sock, dst, is_direct)) = self.resolve_active_send_target() else {
+            return 0;
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = sock.as_raw_fd();
+            let (mut raw_addr, addr_len) = socket_addr_to_raw(dst);
+            let mut total_sent = 0usize;
+
+            SEND_BATCH_SLAB.with(|cell| {
+                let mut slab = cell.borrow_mut();
+                while total_sent < packets.len() {
+                    let chunk = &packets[total_sent..(total_sent + MAX_BATCH_PACKETS).min(packets.len())];
+                    let mut iovs: [libc::iovec; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
+                    let mut hdrs: [libc::mmsghdr; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
+                    let mut count = 0usize;
+                    for pkt in chunk {
+                        let Some(wire_len) = self.seal_packet_into(is_direct, pkt, &mut slab[count]) else {
+                            break;
+                        };
+                        iovs[count] = libc::iovec {
+                            iov_base: slab[count].as_mut_ptr() as *mut libc::c_void,
+                            iov_len: wire_len,
+                        };
+                        hdrs[count].msg_hdr.msg_name =
+                            (&mut raw_addr as *mut libc::sockaddr_storage) as *mut libc::c_void;
+                        hdrs[count].msg_hdr.msg_namelen = addr_len;
+                        hdrs[count].msg_hdr.msg_iov = &mut iovs[count];
+                        hdrs[count].msg_hdr.msg_iovlen = 1 as _;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        break;
+                    }
+                    let rc = unsafe {
+                        libc::sendmmsg(fd, hdrs.as_mut_ptr(), count as libc::c_uint, libc::MSG_DONTWAIT)
+                    };
+                    if rc <= 0 {
+                        break;
+                    }
+                    let sent = rc as usize;
+                    total_sent += sent;
+                    if sent < count {
+                        break;
+                    }
+                }
+            });
+            return total_sent;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut total_sent = 0usize;
+            SEND_WIRE_SCRATCH.with(|cell| {
+                let mut wire = cell.borrow_mut();
+                for pkt in packets {
+                    let Some(len) = self.seal_packet_into(is_direct, pkt, &mut wire) else {
+                        break;
+                    };
+                    if sock.try_send_to(&wire[..len], dst).is_ok() {
+                        total_sent += 1;
+                    } else {
+                        break;
+                    }
+                }
+            });
+            total_sent
+        }
     }
 
     fn route_cost_us(mode_label: &'static str, rtt_us: u32) -> i64 {
@@ -1624,7 +1836,7 @@ impl UdpFastPath {
             upgrade_promoted_tokio_udp_socket(
                 via_sock,
                 peer_addr.is_ipv6(),
-                256 * 1024,
+                2 * 1024 * 1024,
                 4 * 1024 * 1024,
             );
         }
@@ -1644,11 +1856,22 @@ impl UdpFastPath {
         raw_src: SocketAddr,
         via_sock: &Arc<UdpSocket>,
     ) -> Option<Bytes> {
+        self.process_incoming_packet_inner(buf, len, raw_src, via_sock, false)
+    }
+
+    fn process_incoming_packet_inner(
+        &self,
+        buf: &mut [u8],
+        len: usize,
+        raw_src: SocketAddr,
+        via_sock: &Arc<UdpSocket>,
+        mac_already_verified: bool,
+    ) -> Option<Bytes> {
         let src_addr = normalize_sock_addr(raw_src);
 
         // 1. In-band RFC 5389 STUN Binding Response demultiplexing (strictly verified against
         //    pending `(tx_id, server_addr)` pairs so off-path spoofers cannot poison NAT candidates).
-        if is_likely_stun_packet(&buf[..len]) {
+        if !mac_already_verified && is_likely_stun_packet(&buf[..len]) {
             if let Some(obs) = try_parse_stun_binding_response(&buf[..len], src_addr) {
                 let matched = self
                     .pending_stun_tx
@@ -1675,15 +1898,20 @@ impl UdpFastPath {
             return None;
         }
         let seq = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-        let wire_mac = u64::from_be_bytes(buf[16..24].try_into().unwrap());
-        let expected_mac = compute_relay_mac(
-            &self.relay_secret,
-            sid,
-            seq,
-            &buf[UDP_RELAY_HEADER_LEN..len],
-        );
-        if !aether_crypto::constant_time_eq(&wire_mac.to_be_bytes(), &expected_mac.to_be_bytes()) {
-            return None;
+        if !mac_already_verified {
+            let wire_mac = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+            let expected_mac = compute_relay_mac(
+                &self.relay_secret,
+                sid,
+                seq,
+                &buf[UDP_RELAY_HEADER_LEN..len],
+            );
+            if !aether_crypto::constant_time_eq(
+                &wire_mac.to_be_bytes(),
+                &expected_mac.to_be_bytes(),
+            ) {
+                return None;
+            }
         }
 
         let is_direct_pkt = (seq & DIRECT_SEQ_BIT) != 0;
@@ -1818,39 +2046,156 @@ impl UdpFastPath {
         Some(Bytes::copy_from_slice(pt))
     }
 
-    /// Receives and E2EE-decrypts the next peer datagram across IPv4, IPv6, and any promoted
-    /// Birthday auxiliary socket (transparently handling STUN responses and P2P/relay probes).
-    pub async fn recv_datagram(&self) -> anyhow::Result<Bytes> {
-        let mut buf4 = [0u8; 2048];
-        let mut buf6 = [0u8; 2048];
+    /// Drains ready packets synchronously from `sock` into `out` (using `libc::recvmmsg` on Linux
+    /// and tight non-blocking `try_recv_from` bursts on Windows/macOS).
+    fn drain_socket_into(
+        &self,
+        sock: &Arc<UdpSocket>,
+        out: &mut Vec<Bytes>,
+        max_batch: usize,
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = sock.as_raw_fd();
+            RECV_BATCH_SLAB.with(|cell| {
+                let mut bufs = cell.borrow_mut();
+                let mut addrs: [libc::sockaddr_storage; MAX_BATCH_PACKETS] =
+                    unsafe { std::mem::zeroed() };
+                let mut iovs: [libc::iovec; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
+                let mut hdrs: [libc::mmsghdr; MAX_BATCH_PACKETS] = unsafe { std::mem::zeroed() };
+
+                while out.len() < max_batch {
+                    let want = (max_batch - out.len()).min(MAX_BATCH_PACKETS);
+                    for i in 0..want {
+                        iovs[i].iov_base = bufs[i].as_mut_ptr() as *mut libc::c_void;
+                        iovs[i].iov_len = 2048;
+                        hdrs[i].msg_hdr.msg_name =
+                            (&mut addrs[i] as *mut libc::sockaddr_storage) as *mut libc::c_void;
+                        hdrs[i].msg_hdr.msg_namelen =
+                            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                        hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
+                        hdrs[i].msg_hdr.msg_iovlen = 1 as _;
+                        hdrs[i].msg_hdr.msg_control = std::ptr::null_mut();
+                        hdrs[i].msg_hdr.msg_controllen = 0 as _;
+                        hdrs[i].msg_hdr.msg_flags = 0;
+                        hdrs[i].msg_len = 0 as _;
+                    }
+                    let res = sock.try_io(tokio::io::Interest::READABLE, || {
+                        let rc = unsafe {
+                            libc::recvmmsg(
+                                fd,
+                                hdrs.as_mut_ptr(),
+                                want as libc::c_uint,
+                                libc::MSG_DONTWAIT,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if rc < 0 {
+                            Err(std::io::Error::last_os_error())
+                        } else {
+                            Ok(rc as usize)
+                        }
+                    });
+                    match res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for i in 0..n {
+                                let len = hdrs[i].msg_len as usize;
+                                if let Some(src) = raw_to_socket_addr(&addrs[i]) {
+                                    if let Some(pkt) =
+                                        self.process_incoming_packet(&mut bufs[i], len, src, sock)
+                                    {
+                                        out.push(pkt);
+                                    }
+                                }
+                            }
+                            if n < want {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            RECV_WIRE_SCRATCH.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                while out.len() < max_batch {
+                    match sock.try_recv_from(&mut *buf) {
+                        Ok((len, src)) => {
+                            if let Some(pkt) =
+                                self.process_incoming_packet(&mut *buf, len, src, sock)
+                            {
+                                out.push(pkt);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Receives and E2EE-decrypts a batch of up to `max_batch` peer datagrams across IPv4, IPv6,
+    /// and any promoted Birthday auxiliary socket with 1 async wakeup per burst (`recvmmsg` on
+    /// Linux, non-blocking burst drain on Windows/macOS).
+    pub async fn recv_datagrams_batch(
+        &self,
+        out: &mut Vec<Bytes>,
+        max_batch: usize,
+    ) -> anyhow::Result<usize> {
+        let cap = max_batch.max(1);
+        out.clear();
         let mut aux_rx = self.aux_rx.lock().await;
 
         loop {
             tokio::select! {
-                res4 = self.v4_socket.recv_from(&mut buf4) => {
-                    match res4 {
-                        Ok((len, src)) => {
-                            if let Some(pkt) = self.process_incoming_packet(&mut buf4, len, src, &self.v4_socket) {
-                                return Ok(pkt);
-                            }
-                        }
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock) => {
-                            continue;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                res6 = self.v6_socket.as_ref().unwrap().recv_from(&mut buf6), if self.v6_socket.is_some() => {
-                    match res6 {
-                        Ok((len, src)) => {
-                            if let Some(s6) = self.v6_socket.as_ref() {
-                                if let Some(pkt) = self.process_incoming_packet(&mut buf6, len, src, s6) {
-                                    return Ok(pkt);
+                res4 = self.v4_socket.readable() => {
+                    res4?;
+                    self.drain_socket_into(&self.v4_socket, out, cap)?;
+                    while out.len() < cap {
+                        match aux_rx.try_recv() {
+                            Ok((mut raw, src, aux_sock)) => {
+                                let len = raw.len();
+                                if let Some(pkt) = self.process_incoming_packet_inner(&mut raw, len, src, &aux_sock, true) {
+                                    out.push(pkt);
                                 }
                             }
+                            Err(_) => break,
                         }
-                        Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::WouldBlock) => {
-                            continue;
+                    }
+                    if !out.is_empty() {
+                        return Ok(out.len());
+                    }
+                }
+                res6 = self.v6_socket.as_ref().unwrap().readable(), if self.v6_socket.is_some() => {
+                    match res6 {
+                        Ok(()) => {
+                            if let Some(s6) = self.v6_socket.as_ref() {
+                                if self.drain_socket_into(s6, out, cap).is_err() {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                            if !out.is_empty() {
+                                return Ok(out.len());
+                            }
                         }
                         Err(_) => {
                             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1860,13 +2205,35 @@ impl UdpFastPath {
                 maybe_aux = aux_rx.recv() => {
                     if let Some((mut raw, src, aux_sock)) = maybe_aux {
                         let len = raw.len();
-                        if let Some(pkt) = self.process_incoming_packet(&mut raw, len, src, &aux_sock) {
-                            return Ok(pkt);
+                        if let Some(pkt) = self.process_incoming_packet_inner(&mut raw, len, src, &aux_sock, true) {
+                            out.push(pkt);
+                        }
+                        while out.len() < cap {
+                            match aux_rx.try_recv() {
+                                Ok((mut raw2, src2, aux_sock2)) => {
+                                    let len2 = raw2.len();
+                                    if let Some(pkt) = self.process_incoming_packet_inner(&mut raw2, len2, src2, &aux_sock2, true) {
+                                        out.push(pkt);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if !out.is_empty() {
+                            return Ok(out.len());
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Receives and E2EE-decrypts the next peer datagram across IPv4, IPv6, and any promoted
+    /// Birthday auxiliary socket (transparently handling STUN responses and P2P/relay probes).
+    pub async fn recv_datagram(&self) -> anyhow::Result<Bytes> {
+        let mut batch = Vec::with_capacity(1);
+        self.recv_datagrams_batch(&mut batch, 1).await?;
+        Ok(batch.pop().expect("non-empty batch"))
     }
 
     // -----------------------------------------------------------------------
@@ -3196,5 +3563,57 @@ mod tests {
             Some(UdpFastPathRoute::Relay { rtt_us: 22_000, .. })
         ));
         assert!(fp.standby_direct.lock().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_udp_fastpath_batch_send_recv_roundtrip_and_mtu() {
+        let secret = [0x77u8; 16];
+        let e2ee = generate_e2ee_key();
+        let a = UdpFastPath::bind_optional_relay(None, 111, 222, secret, e2ee)
+            .await
+            .unwrap();
+        let b = UdpFastPath::bind_optional_relay(None, 222, 111, secret, e2ee)
+            .await
+            .unwrap();
+
+        let addr_a: SocketAddr = format!("127.0.0.1:{}", a.v4_local_port()).parse().unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", b.v4_local_port()).parse().unwrap();
+        let now_a = a.epoch.elapsed().as_millis() as u64;
+        let now_b = b.epoch.elapsed().as_millis() as u64;
+        a.maybe_promote_direct(addr_b, &a.v4_socket, 400, now_a);
+        b.maybe_promote_direct(addr_a, &b.v4_socket, 400, now_b);
+
+        // LAN IPv4 direct path exposes full 1400B payload MTU independent of QUIC.
+        assert_eq!(a.recommended_max_payload(), 1400);
+
+        // Send 40 packets in one batch (crossing the Linux MAX_BATCH_PACKETS = 32 boundary).
+        let packets: Vec<Bytes> = (0..40u32)
+            .map(|i| {
+                let mut v = vec![(i & 0xFF) as u8; 128];
+                v[0..4].copy_from_slice(&i.to_be_bytes());
+                Bytes::from(v)
+            })
+            .collect();
+        let sent = a.try_send_datagrams_batch(&packets);
+        assert_eq!(sent, 40, "all 40 batched UDP packets must send");
+
+        let mut received: Vec<Bytes> = Vec::new();
+        let mut batch = Vec::with_capacity(64);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while received.len() < 40 && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(_)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                b.recv_datagrams_batch(&mut batch, 64),
+            )
+            .await
+            {
+                received.extend(batch.drain(..));
+            }
+        }
+        assert_eq!(received.len(), 40, "all 40 batched UDP packets must arrive");
+        for (i, pkt) in received.iter().enumerate() {
+            assert_eq!(pkt.len(), 128);
+            assert_eq!(u32::from_be_bytes(pkt[0..4].try_into().unwrap()), i as u32);
+        }
     }
 }

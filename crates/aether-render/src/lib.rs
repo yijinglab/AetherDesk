@@ -2403,7 +2403,6 @@ impl GpuVideoState {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.refresh_uniforms();
-        self.render_current();
     }
 
     fn set_pan_deferred(&mut self, pan_x: f64, pan_y: f64) {

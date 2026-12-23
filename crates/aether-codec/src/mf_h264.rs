@@ -1185,19 +1185,25 @@ impl MfH264Encoder {
         buffer
             .Lock(&mut ptr, None, Some(&mut len as *mut u32))
             .map_err(|e| hr_err("output Lock", e))?;
-        let mut bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        let bs_len = len as usize;
+        let mut bytes = Vec::with_capacity(crate::CODEC_HEADER_LEN + bs_len);
+        if bs_len > 0 {
+            bytes.resize(crate::CODEC_HEADER_LEN, 0);
+            bytes.extend_from_slice(std::slice::from_raw_parts(ptr, bs_len));
+        }
         let _ = buffer.Unlock();
-        if bytes.is_empty() {
+        if bytes.len() <= crate::CODEC_HEADER_LEN {
             return Ok(());
         }
 
+        let raw_bs = &bytes[crate::CODEC_HEADER_LEN..];
         let (has_idr, has_param_sets) = if self.codec == VideoCodec::Av1 {
             (
-                crate::av1_obu::is_av1_keyframe(&bytes),
-                crate::av1_obu::has_av1_sequence_header(&bytes),
+                crate::av1_obu::is_av1_keyframe(raw_bs),
+                crate::av1_obu::has_av1_sequence_header(raw_bs),
             )
         } else {
-            let nals = annexb_nal_starts(&bytes, self.codec);
+            let nals = annexb_nal_starts(raw_bs, self.codec);
             let idr = nals.iter().any(|&(t, _)| match self.codec {
                 VideoCodec::H264 => t == 5,
                 VideoCodec::Hevc => matches!(t, 19 | 20 | 21),
@@ -1214,14 +1220,17 @@ impl MfH264Encoder {
         let keyframe = has_idr || clean_point;
 
         if has_param_sets {
-            let sets = extract_parameter_sets(&bytes, self.codec);
+            let sets = extract_parameter_sets(raw_bs, self.codec);
             if !sets.is_empty() {
                 self.record_stream_profile(&sets);
                 self.parameter_sets = sets;
             }
         } else if keyframe && !self.parameter_sets.is_empty() {
-            let mut with_sets = self.parameter_sets.clone();
-            with_sets.extend_from_slice(&bytes);
+            let mut with_sets =
+                Vec::with_capacity(crate::CODEC_HEADER_LEN + self.parameter_sets.len() + raw_bs.len());
+            with_sets.resize(crate::CODEC_HEADER_LEN, 0);
+            with_sets.extend_from_slice(&self.parameter_sets);
+            with_sets.extend_from_slice(raw_bs);
             bytes = with_sets;
         }
         self.consecutive_stalls = 0;

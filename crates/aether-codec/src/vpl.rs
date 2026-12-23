@@ -425,6 +425,7 @@ fn extract_parameter_sets_from_annexb(data: &[u8], codec: VideoCodec) -> Vec<u8>
     out
 }
 
+#[cfg(test)]
 fn ensure_keyframe_parameter_sets(
     bitstream: &mut Vec<u8>,
     cached_headers: &[u8],
@@ -475,6 +476,59 @@ fn ensure_keyframe_parameter_sets(
     merged.extend_from_slice(cached_headers);
     merged.extend_from_slice(&bitstream[insert_at..]);
     *bitstream = merged;
+}
+
+fn ensure_keyframe_parameter_sets_prefixed(
+    prefixed: &mut Vec<u8>,
+    cached_headers: &[u8],
+    codec: VideoCodec,
+) {
+    let hdr = crate::CODEC_HEADER_LEN;
+    if cached_headers.is_empty() || prefixed.len() <= hdr {
+        return;
+    }
+    let bs = &prefixed[hdr..];
+    let nals = scan_annexb_nals(bs);
+    let mut has_vps = codec == VideoCodec::H264;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut first_vcl_sc_pos: Option<usize> = None;
+
+    for &(sc_pos, hdr_pos, _) in &nals {
+        let b = bs[hdr_pos];
+        match codec {
+            VideoCodec::Hevc => {
+                let nal_type = (b >> 1) & 0x3F;
+                match nal_type {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    34 => has_pps = true,
+                    0..=31 if first_vcl_sc_pos.is_none() => first_vcl_sc_pos = Some(sc_pos),
+                    _ => {}
+                }
+            }
+            VideoCodec::H264 => {
+                let nal_type = b & 0x1F;
+                match nal_type {
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    1..=5 if first_vcl_sc_pos.is_none() => first_vcl_sc_pos = Some(sc_pos),
+                    _ => {}
+                }
+            }
+            VideoCodec::Av1 => return,
+        }
+    }
+    if has_vps && has_sps && has_pps {
+        return;
+    }
+    let insert_at = first_vcl_sc_pos.unwrap_or(0);
+    let mut merged = Vec::with_capacity(prefixed.len() + cached_headers.len());
+    merged.resize(hdr, 0);
+    merged.extend_from_slice(&bs[..insert_at]);
+    merged.extend_from_slice(cached_headers);
+    merged.extend_from_slice(&bs[insert_at..]);
+    *prefixed = merged;
 }
 
 fn is_annexb_keyframe(data: &[u8], codec: VideoCodec) -> bool {
@@ -1392,7 +1446,9 @@ impl VplEncoder {
             if len == 0 || offset.saturating_add(len) > self.bitstream_buf.len() {
                 return Ok(None);
             }
-            let mut out = self.bitstream_buf[offset..offset + len].to_vec();
+            let mut out = Vec::with_capacity(crate::CODEC_HEADER_LEN + len);
+            out.resize(crate::CODEC_HEADER_LEN, 0);
+            out.extend_from_slice(&self.bitstream_buf[offset..offset + len]);
             // Trust `MFX_FRAMETYPE_P` to skip full-bitstream Annex-B NAL scanning (which allocates
             // 2 temporary Vecs) on steady-state P-frames; fall back to NAL scan only when the
             // driver leaves FrameType unspecified (0).
@@ -1401,14 +1457,15 @@ impl VplEncoder {
             } else if (bs.FrameType & MFX_FRAMETYPE_P) != 0 {
                 false
             } else {
-                is_annexb_keyframe(&out, self.codec)
+                is_annexb_keyframe(&out[crate::CODEC_HEADER_LEN..], self.codec)
             };
             if is_kf {
-                let inband_hdrs = extract_parameter_sets_from_annexb(&out, self.codec);
+                let inband_hdrs =
+                    extract_parameter_sets_from_annexb(&out[crate::CODEC_HEADER_LEN..], self.codec);
                 if self.cached_headers.is_empty() && !inband_hdrs.is_empty() {
                     self.cached_headers = inband_hdrs;
                 } else {
-                    ensure_keyframe_parameter_sets(&mut out, &self.cached_headers, self.codec);
+                    ensure_keyframe_parameter_sets_prefixed(&mut out, &self.cached_headers, self.codec);
                 }
             }
             return Ok(Some((out, is_kf)));

@@ -5155,6 +5155,7 @@ async fn run_viewer_streams(
         })
         .expect("spawn aether-fec-reasm thread");
 
+    let shard_tx_fp = shard_tx.clone();
     let (udp_fp_tx, mut udp_fp_rx) =
         tokio::sync::mpsc::channel::<aether_net::IncomingDatagram>(1024);
     let dgram_task = tokio::spawn(async move {
@@ -6439,6 +6440,8 @@ async fn run_viewer_streams(
                                 // `P2pUdpCandidates` frame so candidate exchange never races bind!
                                 *viewer_udp_fp.write() = Some(fp.clone());
                                 let tx_fp = udp_fp_tx.clone();
+                                let shard_fp = shard_tx_fp.clone();
+                                let rx_bytes_fp = rx_video_bytes.clone();
                                 let note_fp = transfer_note.clone();
                                 let hud_fp = hud_notify.clone();
                                 let shared_fp = viewer_udp_fp.clone();
@@ -6459,7 +6462,8 @@ async fn run_viewer_streams(
                                         }
                                     });
                                     let mut announced = false;
-                                    while let Ok(raw) = fp.recv_datagram().await {
+                                    let mut rx_batch: Vec<Bytes> = Vec::with_capacity(64);
+                                    while fp.recv_datagrams_batch(&mut rx_batch, 64).await.is_ok() {
                                         if !announced {
                                             announced = true;
                                             if let Some(addr) = relay_addr_opt {
@@ -6472,10 +6476,36 @@ async fn run_viewer_streams(
                                                 }
                                             }
                                         }
-                                        if let Ok(dgram) = aether_net::parse_incoming_datagram(raw) {
-                                            if tx_fp.try_send(dgram).is_err() && tx_fp.is_closed() {
-                                                break;
+                                        let now_us = epoch.elapsed().as_micros() as u32;
+                                        let mut tx_closed = false;
+                                        for raw in rx_batch.drain(..) {
+                                            if let Ok(dgram) =
+                                                aether_net::parse_incoming_datagram(raw)
+                                            {
+                                                match dgram {
+                                                    // Zero-hop fast path: deliver video shards
+                                                    // straight to `reasm_handle`, skipping the
+                                                    // intermediate `udp_fp_tx -> dgram_task` hop.
+                                                    IncomingDatagram::VideoShard(shard) => {
+                                                        rx_bytes_fp.fetch_add(
+                                                            shard.len() as u64,
+                                                            Ordering::Relaxed,
+                                                        );
+                                                        let _ = shard_fp.try_send((shard, now_us));
+                                                    }
+                                                    other => {
+                                                        if tx_fp.try_send(other).is_err()
+                                                            && tx_fp.is_closed()
+                                                        {
+                                                            tx_closed = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
                                             }
+                                        }
+                                        if tx_closed {
+                                            break;
                                         }
                                     }
                                     punch_task.abort();
