@@ -1563,13 +1563,15 @@ fn start_sc_video_stream_for_display(
         }
 
         let disp_name = &display.name;
+        let native_px_w = display.pixel_w;
+        let native_px_h = display.pixel_h;
         tracing::info!(
             "macOS ScreenCaptureKit video stream active on {} ({}x{} px, native {}x{}, pointPixelScale={:.2}, fmt={})",
             disp_name,
             eff_cap_w,
             eff_cap_h,
-            display.pixel_w,
-            display.pixel_h,
+            native_px_w,
+            native_px_h,
             point_pixel_scale,
             if use_nv12 { "420v-NV12" } else { "BGRA" },
         );
