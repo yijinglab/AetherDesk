@@ -659,7 +659,8 @@ impl AbrController {
         // Uses Binomial / Gilbert-Elliott safety margin: at 25% loss -> ~64% FEC; at 30% -> ~78%.
         // On zero-loss Gigabit LAN (<5 ms) or lossless TCP L5 Relay, drop FEC to 0.0 (zero CPU
         // FFT work and zero wasted parity bandwidth; NACK handles rare flukes and any loss >0
-        // immediately re-arms adaptive FEC). WAN UDP / L4-XDP retain a light 2% floor at 0% loss.
+        // immediately re-arms adaptive FEC). WAN UDP / L4-XDP retain a proven 8% baseline so
+        // cold-start 60 KB IDRs and sudden cliff drops never lose frames before feedback arrives.
         let zero_loss_exempt = loss_rate_permille == 0
             && !severe_congestion
             && !moderate_congestion
@@ -673,8 +674,6 @@ impl AbrController {
             0.15
         } else if zero_loss_exempt {
             0.0
-        } else if loss_rate_permille == 0 && !moderate_congestion {
-            0.02
         } else {
             0.08
         };
@@ -1842,15 +1841,16 @@ mod tests {
         let d_tcp_clean = tcp_relay.on_path_sample_at(t0, 0, 1_000, 35_000, false);
         assert_eq!(d_tcp_clean.fec_redundancy_ratio, 0.0);
 
-        // 3. Clean WAN UDP / L4-XDP (0% loss) -> light 2% floor (not 0%, not 15%).
+        // 3. Clean WAN UDP / L4-XDP (0% loss) -> proven 8% baseline (eliminates inverted 15% P2P
+        //    floor while preserving cold-start IDR resilience under sudden 5% loss / cliff drops).
         let mut wan = AbrController::new(20_000, 60);
         wan.set_network_tier(NetworkTier::Tier4XdpRelay);
         let d_wan_clean = wan.on_path_sample_at(t0, 0, 1_000, 25_000, false);
-        assert!((d_wan_clean.fec_redundancy_ratio - 0.02).abs() < 1e-6);
+        assert!((d_wan_clean.fec_redundancy_ratio - 0.08).abs() < 1e-6);
 
         let mut p2p_wan = AbrController::new(20_000, 60);
         p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
         let d_p2p_clean = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
-        assert!((d_p2p_clean.fec_redundancy_ratio - 0.02).abs() < 1e-6);
+        assert!((d_p2p_clean.fec_redundancy_ratio - 0.08).abs() < 1e-6);
     }
 }

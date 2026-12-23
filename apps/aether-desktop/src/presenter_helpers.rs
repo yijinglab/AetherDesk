@@ -187,9 +187,9 @@ impl PreciseWaiter {
 /// - Clean zero-loss Gigabit LAN (`< 5 ms`) or lossless TCP L5 Relay (`Tier5PublicRelay`): `0.0`
 ///   for both P-frames and IDRs (zero FFT CPU / zero parity overhead; NACK handles rare flukes and
 ///   any non-zero loss immediately re-arms ABR FEC).
-/// - Clean zero-loss WAN UDP / L4-XDP (`fec_ratio <= 0.03`): keeps light `0.02` P-frame / `0.10`
-///   IDR floor to absorb sudden first-burst ISP drops.
-/// - Lossy links (`fec_ratio > 0.03`): full adaptive FEC + 1.25× IDR super-protection (`0.25..=1.10`).
+/// - Clean zero-loss WAN UDP / L4-XDP (`fec_ratio <= 0.08`): keeps ABR's 8% P-frame floor and a
+///   compact `0.15` IDR floor (half the old 30% IDR overhead) to absorb sudden first-burst drops.
+/// - Lossy links (`fec_ratio > 0.08`): full adaptive FEC + 1.25× IDR super-protection (`0.25..=1.10`).
 pub(crate) fn compute_effective_fec_ratio(
     abr_fec_ratio: f32,
     is_keyframe: bool,
@@ -208,9 +208,9 @@ pub(crate) fn compute_effective_fec_ratio(
         return 0.0;
     }
     if is_keyframe {
-        if abr_fec_ratio <= 0.03 {
-            // Light IDR baseline on zero-loss WAN UDP / L4-XDP links.
-            0.10
+        if abr_fec_ratio <= 0.085 {
+            // Compact IDR baseline on zero-loss WAN UDP / L4-XDP links.
+            0.15
         } else {
             (abr_fec_ratio * 1.25).clamp(if low_rtt_direct { 0.25 } else { 0.30 }, 1.10)
         }
@@ -549,28 +549,28 @@ mod tests {
             0.0
         );
 
-        // 0% loss WAN UDP / L4-XDP: light 2% P-frame / 10% IDR baseline.
+        // 0% loss WAN UDP / L4-XDP: 8% P-frame / 15% IDR compact baseline.
         assert!(
             (compute_effective_fec_ratio(
-                0.02,
+                0.08,
                 false,
                 false,
                 false,
                 Duration::from_millis(25),
                 NetworkTier::Tier4XdpRelay,
-            ) - 0.02)
+            ) - 0.08)
                 .abs()
                 < 1e-6
         );
         assert!(
             (compute_effective_fec_ratio(
-                0.02,
+                0.08,
                 true,
                 false,
                 false,
                 Duration::from_millis(25),
                 NetworkTier::Tier4XdpRelay,
-            ) - 0.10)
+            ) - 0.15)
                 .abs()
                 < 1e-6
         );
