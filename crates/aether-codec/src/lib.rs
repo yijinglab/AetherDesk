@@ -1231,7 +1231,7 @@ impl ScreenEncoder {
         }
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[allow(dead_code)]
     fn filter_hw_output(
         &mut self,
         bitstream: Vec<u8>,

@@ -7,6 +7,7 @@ pub use crate::overlay_types::*;
 
 use crate::DisplayScaleMode;
 use aether_codec::StreamResolution;
+#[cfg(test)]
 use aether_proto::RemoteDirEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
