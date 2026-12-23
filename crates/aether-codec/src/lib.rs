@@ -32,7 +32,9 @@ pub use colorimetry::{
     sdr_white_scale_from_display_config_raw, tonemap_scrgb_rgb_to_srgb8, CicpColorimetry,
     DEFAULT_SDR_WHITE_SCALE,
 };
-pub use gpu_surface::{GpuDecodedSurface, LockedNv12View, StridedNv12Buffer};
+pub use gpu_surface::{
+    compute_uv_crop_scale, GpuDecodedSurface, LockedNv12View, StridedNv12Buffer,
+};
 pub use negotiation::{
     clamp_max_dims_for_tier, decide_weak_net_recovery, CodecNegotiator, CodecTier,
     HostHwHealthTracker, HwDecodeEmptyOutcome, HwDecodeSlotTracker, TierDegradeTransition,
@@ -206,33 +208,48 @@ impl HwDecoder {
         }
     }
 
-    /// Opens the best available hardware decoder not present in `excluded_mask` (`NVDEC` -> `AMF`
-    /// -> `oneVPL` -> `MF-DXVA`), enabling seamless dGPU -> iGPU 4K HEVC hardware failover on
-    /// Hybrid Optimus / dual-GPU systems without degrading to H.264!
+    /// Opens the best available hardware decoder not present in `excluded_mask`, prioritizing
+    /// decoders that share the active Windows D3D11 render adapter (`vendor_id`) for true
+    /// same-device VRAM zero-copy (eliminating Optimus dGPU->CPU->iGPU bounces), while preserving
+    /// seamless cross-adapter hardware failover if the preferred backend lacks the codec.
     fn open_excluding(codec: VideoCodec, excluded_mask: u8) -> Result<Self, String> {
+        const VENDOR_NVIDIA: u32 = 0x10DE;
+        const VENDOR_AMD: u32 = 0x1002;
+        const VENDOR_INTEL: u32 = 0x8086;
+
+        let order: [u8; 4] = match gpu_surface::get_shared_d3d11_render_device() {
+            Some(shared) => match shared.vendor_id {
+                VENDOR_NVIDIA => [DEC_BIT_NVDEC, DEC_BIT_MF, DEC_BIT_AMF, DEC_BIT_VPL],
+                VENDOR_AMD => [DEC_BIT_AMF, DEC_BIT_MF, DEC_BIT_NVDEC, DEC_BIT_VPL],
+                VENDOR_INTEL => [DEC_BIT_MF, DEC_BIT_VPL, DEC_BIT_NVDEC, DEC_BIT_AMF],
+                _ => [DEC_BIT_MF, DEC_BIT_NVDEC, DEC_BIT_AMF, DEC_BIT_VPL],
+            },
+            None => [DEC_BIT_NVDEC, DEC_BIT_AMF, DEC_BIT_VPL, DEC_BIT_MF],
+        };
+
         let mut errs = Vec::new();
-        if (excluded_mask & DEC_BIT_NVDEC) == 0 {
-            match nvdec::NvdecDecoder::new(codec) {
-                Ok(d) => return Ok(Self::Nvdec(d)),
-                Err(e) => errs.push(format!("NVDEC: {e}")),
+        for bit in order {
+            if (excluded_mask & bit) != 0 {
+                continue;
             }
-        }
-        if (excluded_mask & DEC_BIT_AMF) == 0 && amf_allowed() {
-            match amf::AmfDecoder::new(codec) {
-                Ok(d) => return Ok(Self::Amf(d)),
-                Err(e) => errs.push(format!("AMF: {e}")),
-            }
-        }
-        if (excluded_mask & DEC_BIT_VPL) == 0 && vpl_allowed() {
-            match vpl::VplDecoder::new(codec) {
-                Ok(d) => return Ok(Self::Vpl(d)),
-                Err(e) => errs.push(format!("VPL: {e}")),
-            }
-        }
-        if (excluded_mask & DEC_BIT_MF) == 0 {
-            match mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
-                Ok(d) => return Ok(Self::Mf(d)),
-                Err(e) => errs.push(format!("MF-DXVA: {e}")),
+            match bit {
+                DEC_BIT_NVDEC => match nvdec::NvdecDecoder::new(codec) {
+                    Ok(d) => return Ok(Self::Nvdec(d)),
+                    Err(e) => errs.push(format!("NVDEC: {e}")),
+                },
+                DEC_BIT_AMF if amf_allowed() => match amf::AmfDecoder::new(codec) {
+                    Ok(d) => return Ok(Self::Amf(d)),
+                    Err(e) => errs.push(format!("AMF: {e}")),
+                },
+                DEC_BIT_VPL if vpl_allowed() => match vpl::VplDecoder::new(codec) {
+                    Ok(d) => return Ok(Self::Vpl(d)),
+                    Err(e) => errs.push(format!("VPL: {e}")),
+                },
+                DEC_BIT_MF => match mf_h264_dec::MfH264Decoder::new_hardware_only(codec) {
+                    Ok(d) => return Ok(Self::Mf(d)),
+                    Err(e) => errs.push(format!("MF-DXVA: {e}")),
+                },
+                _ => {}
             }
         }
         if errs.is_empty() {

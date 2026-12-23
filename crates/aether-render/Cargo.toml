@@ -22,8 +22,18 @@ unicode-width.workspace = true
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = "0.31"
+objc.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+windows-core.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.4", default-features = false, features = ["image-data", "wayland-data-control"] }
+ash = "0.38"
+libc.workspace = true
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 ab_glyph.workspace = true

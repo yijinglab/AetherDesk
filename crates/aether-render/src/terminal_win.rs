@@ -1453,14 +1453,18 @@ struct CellPos {
     col: u16,
 }
 
-/// Shared GPU blit pipeline + font atlas + backing RGBA texture used to render whichever
-/// [`EmbeddedTerminal`] is currently active in the remote-desktop viewport canvas.
-pub(crate) struct TerminalCanvasRenderer {
+struct WgpuTermPipeline {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     tex: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+/// Shared GPU blit pipeline + font atlas + backing RGBA texture used to render whichever
+/// [`EmbeddedTerminal`] is currently active in the remote-desktop viewport canvas.
+pub(crate) struct TerminalCanvasRenderer {
+    gpu: Option<WgpuTermPipeline>,
     tex_w: u32,
     tex_h: u32,
     pixels: Vec<u8>,
@@ -1543,11 +1547,37 @@ impl TerminalCanvasRenderer {
         let mut atlas = glyph_backend::MonoFontAtlas::default();
         let _ = atlas.apply_prefs(&prefs, &mono_fonts, &cjk_fonts);
         Self {
-            pipeline,
-            bind_group_layout,
-            sampler,
-            tex,
-            bind_group,
+            gpu: Some(WgpuTermPipeline {
+                pipeline,
+                bind_group_layout,
+                sampler,
+                tex,
+                bind_group,
+            }),
+            tex_w: 1,
+            tex_h: 1,
+            pixels: vec![0u8; 4],
+            atlas,
+            prefs,
+            mono_fonts,
+            cjk_fonts,
+            font_generation: 1,
+            last_rendered_terminal_id: None,
+            last_rendered_focused: true,
+            last_rendered_font_gen: 0,
+        }
+    }
+
+    /// Creates a CPU-rasterizing terminal renderer without a `wgpu` pipeline (used by native
+    /// swapchain backends such as Windows D3D11).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn new_cpu_only() -> Self {
+        let prefs = TerminalFontPrefs::load();
+        let (mono_fonts, cjk_fonts) = discover_system_fonts();
+        let mut atlas = glyph_backend::MonoFontAtlas::default();
+        let _ = atlas.apply_prefs(&prefs, &mono_fonts, &cjk_fonts);
+        Self {
+            gpu: None,
             tex_w: 1,
             tex_h: 1,
             pixels: vec![0u8; 4],
@@ -1600,17 +1630,19 @@ impl TerminalCanvasRenderer {
 
     /// Shrinks the full-window CPU RGBA pixel buffer and GPU canvas texture back to 1x1 when the
     /// terminal is hidden or minimized while keeping the lightweight VT100 terminal state intact.
-    pub fn release_canvas_buffers(&mut self, device: &wgpu::Device) {
+    pub fn release_canvas_buffers(&mut self, device: Option<&wgpu::Device>) {
         if self.tex_w > 1 || self.tex_h > 1 {
-            let (tex, bg) = Self::create_texture(
-                device,
-                &self.bind_group_layout,
-                &self.sampler,
-                1,
-                1,
-            );
-            self.tex = tex;
-            self.bind_group = bg;
+            if let (Some(dev), Some(gpu)) = (device, self.gpu.as_mut()) {
+                let (tex, bg) = Self::create_texture(
+                    dev,
+                    &gpu.bind_group_layout,
+                    &gpu.sampler,
+                    1,
+                    1,
+                );
+                gpu.tex = tex;
+                gpu.bind_group = bg;
+            }
             self.tex_w = 1;
             self.tex_h = 1;
         }
@@ -1686,32 +1718,26 @@ impl TerminalCanvasRenderer {
         (cols, rows)
     }
 
-    /// Synchronizes grid dimensions, rasterizes `term` if dirty or resized, updates OS IME cursor
-    /// anchor, and uploads the RGBA texture to the GPU.
+    /// Synchronizes grid dimensions and rasterizes `term` into CPU RGBA8 pixels when dirty or
+    /// resized. Returns `Some((pixels, w, h, resized))` if the backing texture needs an upload.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub fn prepare_cpu(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
         window: &Window,
         canvas_w: u32,
         canvas_h: u32,
         top_px: u32,
         focused: bool,
         term: &mut EmbeddedTerminal,
-    ) {
+    ) -> Option<(&[u8], u32, u32, bool)> {
         let w = canvas_w.max(1);
         let h = canvas_h.max(1);
         let mut need_upload = term.dirty
             || self.last_rendered_terminal_id != Some(term.terminal_id)
             || self.last_rendered_focused != focused
             || self.last_rendered_font_gen != self.font_generation;
-
-        if self.tex_w != w || self.tex_h != h {
-            let (tex, bg) =
-                Self::create_texture(device, &self.bind_group_layout, &self.sampler, w, h);
-            self.tex = tex;
-            self.bind_group = bg;
+        let resized = self.tex_w != w || self.tex_h != h;
+        if resized {
             self.tex_w = w;
             self.tex_h = h;
             self.pixels.resize((w * h * 4) as usize, 0);
@@ -1767,7 +1793,7 @@ impl TerminalCanvasRenderer {
         }
 
         if !need_upload {
-            return;
+            return None;
         }
 
         term.rasterize_into(
@@ -1787,10 +1813,41 @@ impl TerminalCanvasRenderer {
         self.last_rendered_terminal_id = Some(term.terminal_id);
         self.last_rendered_focused = focused;
         self.last_rendered_font_gen = self.font_generation;
+        Some((&self.pixels, w, h, resized))
+    }
+
+    /// Synchronizes grid dimensions, rasterizes `term` if dirty or resized, updates OS IME cursor
+    /// anchor, and uploads the RGBA texture to the wgpu backend.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        window: &Window,
+        canvas_w: u32,
+        canvas_h: u32,
+        top_px: u32,
+        focused: bool,
+        term: &mut EmbeddedTerminal,
+    ) {
+        let Some((_, w, h, resized)) =
+            self.prepare_cpu(window, canvas_w, canvas_h, top_px, focused, term)
+        else {
+            return;
+        };
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        if resized {
+            let (tex, bg) =
+                Self::create_texture(device, &gpu.bind_group_layout, &gpu.sampler, w, h);
+            gpu.tex = tex;
+            gpu.bind_group = bg;
+        }
 
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.tex,
+                texture: &gpu.tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1810,9 +1867,11 @@ impl TerminalCanvasRenderer {
     }
 
     pub fn draw<'a>(&'a self, rpass: &mut wgpu::RenderPass<'a>) {
-        rpass.set_pipeline(&self.pipeline);
-        rpass.set_bind_group(0, &self.bind_group, &[]);
-        rpass.draw(0..3, 0..1);
+        if let Some(gpu) = &self.gpu {
+            rpass.set_pipeline(&gpu.pipeline);
+            rpass.set_bind_group(0, &gpu.bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
     }
 }
 

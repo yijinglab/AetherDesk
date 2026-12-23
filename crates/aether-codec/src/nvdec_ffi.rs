@@ -19,6 +19,8 @@ pub type CUdevice = i32;
 pub type CUcontext = *mut c_void;
 pub type CUstream = *mut c_void;
 pub type CUdeviceptr = u64;
+pub type CUgraphicsResource = *mut c_void;
+pub type CUarray = *mut c_void;
 pub type CUvideoparser = *mut c_void;
 pub type CUvideodecoder = *mut c_void;
 pub type CUvideoctxlock = *mut c_void;
@@ -310,6 +312,7 @@ pub struct CUDA_MEMCPY2D {
 
 pub const CU_MEMORYTYPE_HOST: i32 = 1;
 pub const CU_MEMORYTYPE_DEVICE: i32 = 2;
+pub const CU_MEMORYTYPE_ARRAY: i32 = 3;
 
 pub struct NvdecApi {
     _cuda_mod: HMODULE,
@@ -322,6 +325,18 @@ pub struct NvdecApi {
     pub cuCtxPushCurrent: unsafe extern "system" fn(CUcontext) -> CUresult,
     pub cuCtxPopCurrent: unsafe extern "system" fn(*mut CUcontext) -> CUresult,
     pub cuMemcpy2D: unsafe extern "system" fn(*const CUDA_MEMCPY2D) -> CUresult,
+    // Optional CUDA-D3D11 graphics interop for zero-copy VRAM NVDEC -> D3D11 presentation:
+    pub cuD3D11GetDevice: Option<unsafe extern "system" fn(*mut CUdevice, *mut c_void) -> CUresult>,
+    pub cuGraphicsD3D11RegisterResource:
+        Option<unsafe extern "system" fn(*mut CUgraphicsResource, *mut c_void, u32) -> CUresult>,
+    pub cuGraphicsUnregisterResource:
+        Option<unsafe extern "system" fn(CUgraphicsResource) -> CUresult>,
+    pub cuGraphicsMapResources:
+        Option<unsafe extern "system" fn(u32, *mut CUgraphicsResource, CUstream) -> CUresult>,
+    pub cuGraphicsUnmapResources:
+        Option<unsafe extern "system" fn(u32, *mut CUgraphicsResource, CUstream) -> CUresult>,
+    pub cuGraphicsSubResourceGetMappedArray:
+        Option<unsafe extern "system" fn(*mut CUarray, CUgraphicsResource, u32, u32) -> CUresult>,
     pub cuvidCtxLockCreate: unsafe extern "system" fn(*mut CUvideoctxlock, CUcontext) -> CUresult,
     pub cuvidCtxLockDestroy: unsafe extern "system" fn(CUvideoctxlock) -> CUresult,
     pub cuvidCreateVideoParser:
@@ -380,6 +395,20 @@ impl NvdecApi {
                 cuCtxPushCurrent: sym(cuda_mod, b"cuCtxPushCurrent_v2\0")?,
                 cuCtxPopCurrent: sym(cuda_mod, b"cuCtxPopCurrent_v2\0")?,
                 cuMemcpy2D: sym(cuda_mod, b"cuMemcpy2D_v2\0")?,
+                cuD3D11GetDevice: sym(cuda_mod, b"cuD3D11GetDevice\0").ok(),
+                cuGraphicsD3D11RegisterResource: sym(
+                    cuda_mod,
+                    b"cuGraphicsD3D11RegisterResource\0",
+                )
+                .ok(),
+                cuGraphicsUnregisterResource: sym(cuda_mod, b"cuGraphicsUnregisterResource\0").ok(),
+                cuGraphicsMapResources: sym(cuda_mod, b"cuGraphicsMapResources\0").ok(),
+                cuGraphicsUnmapResources: sym(cuda_mod, b"cuGraphicsUnmapResources\0").ok(),
+                cuGraphicsSubResourceGetMappedArray: sym(
+                    cuda_mod,
+                    b"cuGraphicsSubResourceGetMappedArray\0",
+                )
+                .ok(),
                 cuvidCtxLockCreate: sym(cuvid_mod, b"cuvidCtxLockCreate\0")?,
                 cuvidCtxLockDestroy: sym(cuvid_mod, b"cuvidCtxLockDestroy\0")?,
                 cuvidCreateVideoParser: sym(cuvid_mod, b"cuvidCreateVideoParser\0")?,

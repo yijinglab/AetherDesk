@@ -1478,6 +1478,244 @@ impl OverlayRenderer {
     }
 }
 
+/// Metadata emitted by [`OverlayCpuSurface::prepare`] for native GPU backends (e.g. Windows D3D11)
+/// that upload the shared CPU-rasterized overlay pixels directly without a wgpu device.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+pub struct OverlayCpuFrame {
+    pub uploaded: bool,
+    pub resized: bool,
+    pub tex_w: u32,
+    pub tex_h: u32,
+    pub draw_x: u32,
+    pub draw_y: u32,
+    pub needs_backdrop: bool,
+    pub backdrop_w: u32,
+    pub backdrop_h: u32,
+}
+
+/// Pure-CPU overlay layout + text rasterizer + frosted-glass uniform generator shared with native
+/// swapchain backends (Windows D3D11), reusing 100% of [`OverlayRenderer`]'s UI geometry and text
+/// cache with zero code duplication.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct OverlayCpuSurface {
+    pixels: Vec<u8>,
+    tex_w: u32,
+    tex_h: u32,
+    draw_x: u32,
+    draw_y: u32,
+    fab_only_mode: bool,
+    backdrop_w: u32,
+    backdrop_h: u32,
+    glass_words: [f32; 24],
+    text_engine: TextEngine,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl OverlayCpuSurface {
+    pub fn new() -> Self {
+        Self {
+            pixels: vec![0u8; 16 * 16 * 4],
+            tex_w: 16,
+            tex_h: 16,
+            draw_x: 0,
+            draw_y: 0,
+            fab_only_mode: false,
+            backdrop_w: 4,
+            backdrop_h: 4,
+            glass_words: [0.0; 24],
+            text_engine: TextEngine::default(),
+        }
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    pub fn glass_words(&self) -> &[f32; 24] {
+        &self.glass_words
+    }
+
+    pub fn prepare(
+        &mut self,
+        surf_w: u32,
+        surf_h: u32,
+        ui_scale: f32,
+        state: &mut OverlayState,
+    ) -> OverlayCpuFrame {
+        let w = surf_w.max(1);
+        let h = surf_h.max(1);
+        let clamped_s = ui_scale.clamp(1.0, 2.25);
+        let scale_q = (clamped_s * 100.0).round() as u32;
+        let mut resized = false;
+        let mut uploaded = false;
+
+        if overlay_is_fullscreen_fab_only(state) {
+            let (fab_x, fab_y, fab_w, fab_h, _, _) =
+                compute_fullscreen_fab_layout(&mut self.text_engine, w, h, clamped_s, state);
+            let pad = sc(14, clamped_s);
+            let box_x = fab_x.saturating_sub(pad);
+            let box_y = fab_y.saturating_sub(pad);
+            let box_r = (fab_x + fab_w + pad).min(w);
+            let box_b = (fab_y + fab_h + pad).min(h);
+            let target_w = box_r.saturating_sub(box_x).max(1);
+            let target_h = box_b.saturating_sub(box_y).max(1);
+            let (target_bw, target_bh) = (4u32, 4u32);
+
+            if self.tex_w != target_w
+                || self.tex_h != target_h
+                || self.backdrop_w != target_bw
+                || self.backdrop_h != target_bh
+            {
+                self.tex_w = target_w;
+                self.tex_h = target_h;
+                self.backdrop_w = target_bw;
+                self.backdrop_h = target_bh;
+                let need_bytes = (target_w * target_h * 4) as usize;
+                self.pixels.resize(need_bytes, 0);
+                if self.pixels.capacity() > need_bytes.saturating_mul(2).max(262_144) {
+                    self.pixels.shrink_to_fit();
+                }
+                resized = true;
+                state.dirty = true;
+            }
+            if state.dirty
+                || !self.fab_only_mode
+                || self.draw_x != box_x
+                || self.draw_y != box_y
+                || state.tex_w != w
+                || state.tex_h != h
+                || state.ui_scale_q != scale_q
+            {
+                self.draw_x = box_x;
+                self.draw_y = box_y;
+                self.fab_only_mode = true;
+                state.tex_w = w;
+                state.tex_h = h;
+                state.ui_scale_q = scale_q;
+                state.dirty = false;
+                rasterize_fullscreen_fab_local(
+                    &mut self.pixels,
+                    &mut self.text_engine,
+                    target_w,
+                    target_h,
+                    box_x,
+                    box_y,
+                    w,
+                    h,
+                    clamped_s,
+                    state,
+                );
+                self.glass_words = [0.0; 24];
+                self.glass_words[0] = target_w as f32;
+                self.glass_words[1] = target_h as f32;
+                self.glass_words[2] = 16.0 * clamped_s;
+                self.glass_words[3] = 0.0;
+                uploaded = true;
+            }
+            return OverlayCpuFrame {
+                uploaded,
+                resized,
+                tex_w: self.tex_w,
+                tex_h: self.tex_h,
+                draw_x: self.draw_x,
+                draw_y: self.draw_y,
+                needs_backdrop: false,
+                backdrop_w: self.backdrop_w,
+                backdrop_h: self.backdrop_h,
+            };
+        }
+
+        if self.fab_only_mode {
+            self.fab_only_mode = false;
+            self.draw_x = 0;
+            self.draw_y = 0;
+            state.dirty = true;
+        }
+        let full_canvas = overlay_needs_full_canvas(state);
+        let target_h = overlay_target_height_px(h, clamped_s, full_canvas);
+        let (target_bw, target_bh) = if full_canvas {
+            ((w / 4).max(1), (h / 4).max(1))
+        } else {
+            (4, 4)
+        };
+        if self.tex_w != w
+            || self.tex_h != target_h
+            || self.backdrop_w != target_bw
+            || self.backdrop_h != target_bh
+        {
+            self.tex_w = w;
+            self.tex_h = target_h;
+            self.backdrop_w = target_bw;
+            self.backdrop_h = target_bh;
+            let need_bytes = (w * target_h * 4) as usize;
+            self.pixels.resize(need_bytes, 0);
+            if self.pixels.capacity() > need_bytes.saturating_mul(2).max(262_144) {
+                self.pixels.shrink_to_fit();
+            }
+            resized = true;
+            state.dirty = true;
+        }
+        if state.dirty || state.tex_w != w || state.tex_h != target_h || state.ui_scale_q != scale_q
+        {
+            state.tex_w = w;
+            state.tex_h = target_h;
+            state.ui_scale_q = scale_q;
+            state.dirty = false;
+            rasterize_scene(
+                &mut self.pixels,
+                &mut self.text_engine,
+                w,
+                target_h,
+                clamped_s,
+                state,
+            );
+            let count = state.glass_rects.len().min(4);
+            self.glass_words = [0.0; 24];
+            self.glass_words[0] = w as f32;
+            self.glass_words[1] = h as f32;
+            self.glass_words[2] = 16.0 * clamped_s;
+            self.glass_words[3] = count as f32;
+            for (i, gr) in state.glass_rects.iter().take(4).enumerate() {
+                let base = 4 + i * 4;
+                self.glass_words[base] = gr.x as f32;
+                self.glass_words[base + 1] = gr.y as f32;
+                self.glass_words[base + 2] = gr.w as f32;
+                self.glass_words[base + 3] = gr.h as f32;
+                self.glass_words[20 + i] = gr.radius as f32;
+            }
+            uploaded = true;
+        }
+        OverlayCpuFrame {
+            uploaded,
+            resized,
+            tex_w: self.tex_w,
+            tex_h: self.tex_h,
+            draw_x: self.draw_x,
+            draw_y: self.draw_y,
+            needs_backdrop: !state.glass_rects.is_empty(),
+            backdrop_w: self.backdrop_w,
+            backdrop_h: self.backdrop_h,
+        }
+    }
+
+    pub fn shrink_for_minimize(&mut self) {
+        self.text_engine.clear_cache();
+        if self.tex_w <= 16 && self.tex_h <= 16 && self.backdrop_w <= 4 && self.backdrop_h <= 4 {
+            return;
+        }
+        self.tex_w = 16;
+        self.tex_h = 16;
+        self.draw_x = 0;
+        self.draw_y = 0;
+        self.fab_only_mode = false;
+        self.backdrop_w = 4;
+        self.backdrop_h = 4;
+        self.pixels = vec![0u8; 16 * 16 * 4];
+        self.pixels.shrink_to_fit();
+    }
+}
+
 #[inline(never)]
 fn measure_text(
     te: &mut TextEngine,

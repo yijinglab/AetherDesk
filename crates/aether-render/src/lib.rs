@@ -4,6 +4,8 @@ pub mod overlay_types;
 pub mod terminal_extras;
 pub mod terminal_fonts;
 pub mod terminal_win;
+#[cfg(target_os = "windows")]
+mod win_d3d11;
 pub use overlay::{SessionTabInfo, TerminalTabInfo};
 pub use terminal_fonts::TerminalFontPrefs;
 pub use terminal_win::{TerminalLaunchSpec, TerminalOutbound};
@@ -1705,8 +1707,19 @@ struct PresentRect {
     sharpen: f32,
 }
 
-struct GpuVideoState {
-    window: Arc<Window>,
+/// Direct zero-copy GPU textures imported from a platform native surface (`IOSurface` on macOS
+/// Metal, `DMA-BUF` on Linux Vulkan), pinned alongside the backing `Arc<GpuDecodedSurface>` until
+/// superseded so the decoder cannot recycle the surface while the GPU is still sampling it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct ImportedZeroCopyFrame {
+    _surface: Arc<aether_codec::GpuDecodedSurface>,
+    _tex_y: wgpu::Texture,
+    _tex_uv: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    bind_group_nearest: wgpu::BindGroup,
+}
+
+struct WgpuRenderCore {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1722,6 +1735,24 @@ struct GpuVideoState {
     zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader,
     bind_group: wgpu::BindGroup,
     bind_group_nearest: wgpu::BindGroup,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    imported_frame: Option<ImportedZeroCopyFrame>,
+    /// 1-frame GPU retirement pin so frame N-1's `IOSurface`/`DMA-BUF` stays alive until frame N+1
+    /// arrives (preventing VideoToolbox/VAAPI surface reuse while Metal/Vulkan finishes scanout).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    prev_imported_frame: Option<ImportedZeroCopyFrame>,
+    overlay_renderer: overlay::OverlayRenderer,
+}
+
+enum RenderBackend {
+    Wgpu(Box<WgpuRenderCore>),
+    #[cfg(target_os = "windows")]
+    WinD3d11(Box<win_d3d11::WinD3d11Core>),
+}
+
+struct GpuVideoState {
+    window: Arc<Window>,
+    backend: RenderBackend,
     use_nearest: bool,
     video_width: u32,
     video_height: u32,
@@ -1735,7 +1766,6 @@ struct GpuVideoState {
     pan_y: f64,
     has_first_frame: bool,
     last_window_title: String,
-    overlay_renderer: overlay::OverlayRenderer,
     overlay_state: overlay::OverlayState,
     /// Shared GPU pipeline + font atlas rendering the active embedded remote terminal (lazy-initialized).
     terminal_renderer: Option<terminal_win::TerminalCanvasRenderer>,
@@ -1806,39 +1836,44 @@ fn try_create_surface_adapter(
     Ok((surface, adapter))
 }
 
-impl GpuVideoState {
+impl WgpuRenderCore {
     fn new(
-        window: Arc<Window>,
-        initial_w: u32,
-        initial_h: u32,
-        scale_mode: DisplayScaleMode,
-        peer_label: String,
+        window: &Arc<Window>,
+        win_size: PhysicalSize<u32>,
+        vw: u32,
+        vh: u32,
+        initial_uniforms: &PresentUniforms,
     ) -> anyhow::Result<Self> {
         // On Windows try DX12 only first so Vulkan ICDs are not loaded into RAM (~50-100 MB saved).
         #[cfg(target_os = "windows")]
-        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, &window)
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::DX12, window)
             .or_else(|_| {
-                try_create_surface_adapter(wgpu::Backends::GL | wgpu::Backends::VULKAN, &window)
+                try_create_surface_adapter(wgpu::Backends::GL | wgpu::Backends::VULKAN, window)
             })?;
         #[cfg(not(target_os = "windows"))]
-        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::all(), &window)?;
+        let (surface, adapter) = try_create_surface_adapter(wgpu::Backends::all(), window)?;
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("AetherDesk Low-Latency Viewport Device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-            },
-            None,
-        ))
-        .context("failed to request logical wgpu device")?;
+        let device_desc = wgpu::DeviceDescriptor {
+            label: Some("AetherDesk Low-Latency Viewport Device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+        };
+        #[cfg(target_os = "linux")]
+        let (device, queue) =
+            if let Some(pair) = gpu_zero_copy::try_request_linux_vulkan_dmabuf_device(
+                &adapter,
+                &device_desc,
+            ) {
+                pair
+            } else {
+                pollster::block_on(adapter.request_device(&device_desc, None))
+                    .context("failed to request logical wgpu device")?
+            };
+        #[cfg(not(target_os = "linux"))]
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_desc, None))
+            .context("failed to request logical wgpu device")?;
 
-        #[cfg(target_os = "windows")]
-        let win_size =
-            win32_viewport::query_client_size(&window).unwrap_or_else(|| window.inner_size());
-        #[cfg(not(target_os = "windows"))]
-        let win_size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let surface_format = caps
             .formats
@@ -1847,11 +1882,6 @@ impl GpuVideoState {
             .find(|f| !f.is_srgb())
             .unwrap_or(caps.formats[0]);
 
-        // Tear-free zero-wait presentation by default: on Windows DX12 Flip-Discard
-        // (`desired_maximum_frame_latency = 1`), `PresentMode::Mailbox` issues `Present(0, 0)`
-        // without `DXGI_PRESENT_ALLOW_TEARING` — replacing queued backbuffers immediately with
-        // 0 ms VBlank wait while preventing MPO / Independent-Flip mid-scanout screen tearing.
-        // Set `AETHER_ALLOW_TEARING=1` to force `Immediate`, or `AETHER_VSYNC=1` for strict `Fifo`.
         let vsync_requested = matches!(
             std::env::var("AETHER_VSYNC")
                 .unwrap_or_default()
@@ -1886,11 +1916,6 @@ impl GpuVideoState {
                 wgpu::PresentMode::Fifo,
             ]
         } else {
-            // In `wgpu-hal` DX12, `PresentMode::Mailbox` calls `Present(0, 0)` WITHOUT
-            // `DXGI_PRESENT_ALLOW_TEARING`; paired with `desired_maximum_frame_latency = 1`, DWM
-            // holds the waitable swapchain semaphore until the next VBlank (~8-16 ms), inflating
-            // `present_us` (`解 13.3ms`) and stalling Win32 window dragging! `PresentMode::Immediate`
-            // (`Present(0, DXGI_PRESENT_ALLOW_TEARING)`) releases the waitable object in <0.3 ms.
             &[
                 wgpu::PresentMode::Immediate,
                 wgpu::PresentMode::Mailbox,
@@ -1907,7 +1932,6 @@ impl GpuVideoState {
         let max_frame_latency = if present_mode == wgpu::PresentMode::Immediate {
             1
         } else {
-            // Avoid 8-16 ms `WaitForSingleObject` UI-thread stalls when `ALLOW_TEARING` is absent.
             2
         };
         let surface_config = wgpu::SurfaceConfiguration {
@@ -1995,7 +2019,6 @@ impl GpuVideoState {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             ..Default::default()
         });
-        // Used when the picture is shown at an exact 1x/2x/3x scale, so text stays pixel-sharp.
         let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("YUV Nearest Sampler"),
             mag_filter: wgpu::FilterMode::Nearest,
@@ -2005,31 +2028,9 @@ impl GpuVideoState {
             ..Default::default()
         });
 
-        let vw = initial_w.max(2) & !1;
-        let vh = initial_h.max(2) & !1;
-        let dpi_scale = window.scale_factor().max(1.0);
-        let ui_scale = dpi_scale.clamp(1.0, 2.25) as f32;
-        let initial_fs = window.fullscreen().is_some();
-        let top_px = overlay::effective_top_bar_height_px(ui_scale, initial_fs);
-        let (uniforms, rect) = compute_present_uniforms_for_viewport(
-            surface_config.width,
-            surface_config.height,
-            top_px,
-            vw,
-            vh,
-            ChromaMode::Nv12,
-            true,
-            scale_mode,
-            initial_fs,
-            None,
-            dpi_scale,
-            0.0,
-            0.0,
-        );
-
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("PresentUniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
+            contents: bytemuck::bytes_of(initial_uniforms),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -2042,21 +2043,9 @@ impl GpuVideoState {
             vh,
             ChromaMode::Nv12,
         );
-
         let overlay_renderer = overlay::OverlayRenderer::new(&device, surface_format);
-        let mut overlay_state = overlay::OverlayState::default();
-        overlay_state.peer_label = peer_label;
-        overlay_state.scale_mode = scale_mode;
-        overlay_state.scale_label = scale_mode.zh_label().to_string();
-        overlay_state.is_fullscreen = initial_fs;
-        overlay_state.is_maximized = window.is_maximized();
-        #[cfg(target_os = "windows")]
-        {
-            overlay_state.sys_key_grab = win_ll_hook::is_capture_enabled();
-        }
 
-        let mut st = Self {
-            window,
+        Ok(Self {
             surface,
             device,
             queue,
@@ -2072,6 +2061,214 @@ impl GpuVideoState {
             zero_copy_uploader: gpu_zero_copy::GpuZeroCopyUploader::new(),
             bind_group,
             bind_group_nearest,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            imported_frame: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            prev_imported_frame: None,
+            overlay_renderer,
+        })
+    }
+
+    fn build_bind_groups(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        samplers: (&wgpu::Sampler, &wgpu::Sampler),
+        uniform_buf: &wgpu::Buffer,
+        tex_y: &wgpu::Texture,
+        tex_uv_or_u: &wgpu::Texture,
+        tex_v: &wgpu::Texture,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_group = |sampler: &wgpu::Sampler, label: &str| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view_y),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view_uv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let bind_group = make_group(samplers.0, "YUV Plane BindGroup (linear)");
+        let bind_group_nearest = make_group(samplers.1, "YUV Plane BindGroup (nearest)");
+        (bind_group, bind_group_nearest)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn allocate_planes(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        samplers: (&wgpu::Sampler, &wgpu::Sampler),
+        uniform_buf: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        chroma: ChromaMode,
+    ) -> (
+        wgpu::Texture,
+        wgpu::Texture,
+        wgpu::Texture,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    ) {
+        let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
+        let (tex_uv_or_u, tex_v) = match chroma {
+            ChromaMode::Nv12 => {
+                let cw = (width / 2).max(1);
+                let ch = (height / 2).max(1);
+                let uv = create_plane_2d(
+                    device,
+                    cw,
+                    ch,
+                    wgpu::TextureFormat::Rg8Unorm,
+                    "Plane UV (NV12)",
+                );
+                let dummy_v =
+                    create_plane_2d(device, 1, 1, wgpu::TextureFormat::R8Unorm, "Unused Plane V");
+                (uv, dummy_v)
+            }
+            ChromaMode::I420 => {
+                let cw = (width / 2).max(1);
+                let ch = (height / 2).max(1);
+                let u = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane U");
+                let v = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane V");
+                (u, v)
+            }
+            ChromaMode::Yuv444 => {
+                let u =
+                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane U");
+                let v =
+                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane V");
+                (u, v)
+            }
+        };
+        let (bind_group, bind_group_nearest) = Self::build_bind_groups(
+            device,
+            layout,
+            samplers,
+            uniform_buf,
+            &tex_y,
+            &tex_uv_or_u,
+            &tex_v,
+        );
+        (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
+    }
+
+    fn active_bind_groups(&self) -> (&wgpu::BindGroup, &wgpu::BindGroup) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(ref imp) = self.imported_frame {
+            return (&imp.bind_group, &imp.bind_group_nearest);
+        }
+        (&self.bind_group, &self.bind_group_nearest)
+    }
+}
+
+impl GpuVideoState {
+    fn new(
+        window: Arc<Window>,
+        initial_w: u32,
+        initial_h: u32,
+        scale_mode: DisplayScaleMode,
+        peer_label: String,
+    ) -> anyhow::Result<Self> {
+        #[cfg(target_os = "windows")]
+        let win_size =
+            win32_viewport::query_client_size(&window).unwrap_or_else(|| window.inner_size());
+        #[cfg(not(target_os = "windows"))]
+        let win_size = window.inner_size();
+
+        let vw = initial_w.max(2) & !1;
+        let vh = initial_h.max(2) & !1;
+        let dpi_scale = window.scale_factor().max(1.0);
+        let ui_scale = dpi_scale.clamp(1.0, 2.25) as f32;
+        let initial_fs = window.fullscreen().is_some();
+        let top_px = overlay::effective_top_bar_height_px(ui_scale, initial_fs);
+        let (uniforms, rect) = compute_present_uniforms_for_viewport(
+            win_size.width.max(1),
+            win_size.height.max(1),
+            top_px,
+            vw,
+            vh,
+            ChromaMode::Nv12,
+            true,
+            scale_mode,
+            initial_fs,
+            None,
+            dpi_scale,
+            0.0,
+            0.0,
+        );
+
+        #[cfg(target_os = "windows")]
+        let backend = if !win_d3d11::prefer_wgpu_backend() {
+            match win32_viewport::window_hwnd(&window)
+                .ok_or_else(|| anyhow::anyhow!("missing Win32 HWND"))
+                .and_then(|hwnd| {
+                    win_d3d11::WinD3d11Core::new(
+                        hwnd,
+                        win_size.width.max(1),
+                        win_size.height.max(1),
+                        vw,
+                        vh,
+                        &uniforms,
+                    )
+                }) {
+                Ok(d3d) => RenderBackend::WinD3d11(Box::new(d3d)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Native Windows D3D11 presenter unavailable ({err:#}); falling back to wgpu"
+                    );
+                    RenderBackend::Wgpu(Box::new(WgpuRenderCore::new(
+                        &window, win_size, vw, vh, &uniforms,
+                    )?))
+                }
+            }
+        } else {
+            tracing::info!("AETHER_RENDER_BACKEND=wgpu set; using wgpu viewport backend");
+            RenderBackend::Wgpu(Box::new(WgpuRenderCore::new(
+                &window, win_size, vw, vh, &uniforms,
+            )?))
+        };
+
+        #[cfg(not(target_os = "windows"))]
+        let backend = RenderBackend::Wgpu(Box::new(WgpuRenderCore::new(
+            &window, win_size, vw, vh, &uniforms,
+        )?));
+
+        let mut overlay_state = overlay::OverlayState::default();
+        overlay_state.peer_label = peer_label;
+        overlay_state.scale_mode = scale_mode;
+        overlay_state.scale_label = scale_mode.zh_label().to_string();
+        overlay_state.is_fullscreen = initial_fs;
+        overlay_state.is_maximized = window.is_maximized();
+        #[cfg(target_os = "windows")]
+        {
+            overlay_state.sys_key_grab = win_ll_hook::is_capture_enabled();
+        }
+
+        Ok(Self {
+            window,
+            backend,
             use_nearest: rect.integer_scale,
             video_width: vw,
             video_height: vh,
@@ -2083,7 +2280,6 @@ impl GpuVideoState {
             pan_y: 0.0,
             has_first_frame: false,
             last_window_title: String::new(),
-            overlay_renderer,
             overlay_state,
             terminal_renderer: None,
             terminals: Vec::new(),
@@ -2092,24 +2288,83 @@ impl GpuVideoState {
             last_terminal_by_session: HashMap::new(),
             host_shells_by_session: HashMap::new(),
             window_focused: true,
-        };
-        Ok(st)
+        })
+    }
+
+    #[inline]
+    fn surface_width(&self) -> u32 {
+        match &self.backend {
+            RenderBackend::Wgpu(w) => w.surface_config.width,
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => d.surface_width,
+        }
+    }
+
+    #[inline]
+    fn surface_height(&self) -> u32 {
+        match &self.backend {
+            RenderBackend::Wgpu(w) => w.surface_config.height,
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => d.surface_height,
+        }
+    }
+
+    fn shrink_for_minimize(&mut self) {
+        match &mut self.backend {
+            RenderBackend::Wgpu(w) => {
+                w.overlay_renderer.shrink_for_minimize(&w.device);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    w.imported_frame = None;
+                    w.prev_imported_frame = None;
+                }
+                if let Some(tr) = &mut self.terminal_renderer {
+                    tr.release_canvas_buffers(Some(&w.device));
+                }
+            }
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => {
+                d.shrink_for_minimize();
+                if let Some(tr) = &mut self.terminal_renderer {
+                    tr.release_canvas_buffers(None);
+                }
+            }
+        }
+        self.overlay_state.dirty = true;
     }
 
     fn ensure_terminal_renderer(&mut self) -> &mut terminal_win::TerminalCanvasRenderer {
-        let device = &self.device;
-        let format = self.surface_config.format;
-        self.terminal_renderer.get_or_insert_with(|| {
-            terminal_win::TerminalCanvasRenderer::new(device, format)
+        let backend = &self.backend;
+        self.terminal_renderer.get_or_insert_with(|| match backend {
+            RenderBackend::Wgpu(w) => {
+                terminal_win::TerminalCanvasRenderer::new(&w.device, w.surface_config.format)
+            }
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(_) => terminal_win::TerminalCanvasRenderer::new_cpu_only(),
         })
     }
 
     fn maybe_release_terminal_buffers(&mut self) {
         if self.terminals.is_empty() {
             self.terminal_renderer = None;
+            #[cfg(target_os = "windows")]
+            if let RenderBackend::WinD3d11(d) = &mut self.backend {
+                d.release_terminal_gpu_tex();
+            }
         } else if self.active_terminal_id.is_none() {
-            if let Some(tr) = &mut self.terminal_renderer {
-                tr.release_canvas_buffers(&self.device);
+            match &mut self.backend {
+                RenderBackend::Wgpu(w) => {
+                    if let Some(tr) = &mut self.terminal_renderer {
+                        tr.release_canvas_buffers(Some(&w.device));
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                RenderBackend::WinD3d11(d) => {
+                    d.release_terminal_gpu_tex();
+                    if let Some(tr) = &mut self.terminal_renderer {
+                        tr.release_canvas_buffers(None);
+                    }
+                }
             }
         }
     }
@@ -2251,97 +2506,10 @@ impl GpuVideoState {
 
     fn estimate_terminal_grid(&mut self) -> (u16, u16) {
         let top_px = self.top_bar_px();
-        let cw = self.surface_config.width.max(1);
-        let ch = self.surface_config.height.saturating_sub(top_px).max(1);
+        let cw = self.surface_width().max(1);
+        let ch = self.surface_height().saturating_sub(top_px).max(1);
         let sf = self.window.scale_factor();
         self.ensure_terminal_renderer().estimate_grid(cw, ch, sf)
-    }
-
-    /// Creates the Y + UV/U/V plane textures plus one bind group per sampler `(linear, nearest)`.
-    #[allow(clippy::type_complexity)]
-    fn allocate_planes(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        samplers: (&wgpu::Sampler, &wgpu::Sampler),
-        uniform_buf: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-        chroma: ChromaMode,
-    ) -> (
-        wgpu::Texture,
-        wgpu::Texture,
-        wgpu::Texture,
-        wgpu::BindGroup,
-        wgpu::BindGroup,
-    ) {
-        let tex_y = create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane Y");
-        let (tex_uv_or_u, tex_v) = match chroma {
-            ChromaMode::Nv12 => {
-                let cw = (width / 2).max(1);
-                let ch = (height / 2).max(1);
-                let uv = create_plane_2d(
-                    device,
-                    cw,
-                    ch,
-                    wgpu::TextureFormat::Rg8Unorm,
-                    "Plane UV (NV12)",
-                );
-                let dummy_v =
-                    create_plane_2d(device, 1, 1, wgpu::TextureFormat::R8Unorm, "Unused Plane V");
-                (uv, dummy_v)
-            }
-            ChromaMode::I420 => {
-                let cw = (width / 2).max(1);
-                let ch = (height / 2).max(1);
-                let u = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane U");
-                let v = create_plane_2d(device, cw, ch, wgpu::TextureFormat::R8Unorm, "Plane V");
-                (u, v)
-            }
-            ChromaMode::Yuv444 => {
-                let u =
-                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane U");
-                let v =
-                    create_plane_2d(device, width, height, wgpu::TextureFormat::R8Unorm, "Plane V");
-                (u, v)
-            }
-        };
-
-        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_uv = tex_uv_or_u.create_view(&wgpu::TextureViewDescriptor::default());
-        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let make_group = |sampler: &wgpu::Sampler, label: &str| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view_y),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view_uv),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&view_v),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                ],
-            })
-        };
-        let bind_group = make_group(samplers.0, "YUV Plane BindGroup (linear)");
-        let bind_group_nearest = make_group(samplers.1, "YUV Plane BindGroup (nearest)");
-
-        (tex_y, tex_uv_or_u, tex_v, bind_group, bind_group_nearest)
     }
 
     fn live_client_size(&self) -> PhysicalSize<u32> {
@@ -2356,9 +2524,17 @@ impl GpuVideoState {
         if new_size.width == 0 || new_size.height == 0 {
             return;
         }
-        self.surface_config.width = new_size.width;
-        self.surface_config.height = new_size.height;
-        self.surface.configure(&self.device, &self.surface_config);
+        match &mut self.backend {
+            RenderBackend::Wgpu(w) => {
+                w.surface_config.width = new_size.width;
+                w.surface_config.height = new_size.height;
+                w.surface.configure(&w.device, &w.surface_config);
+            }
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => {
+                d.resize(new_size.width, new_size.height);
+            }
+        }
         self.refresh_uniforms();
     }
 
@@ -2384,8 +2560,8 @@ impl GpuVideoState {
 
     fn present_rect(&self) -> PresentRect {
         compute_present_rect_for_viewport(
-            self.surface_config.width,
-            self.surface_config.height,
+            self.surface_width(),
+            self.surface_height(),
             self.top_bar_px(),
             self.video_width,
             self.video_height,
@@ -2416,8 +2592,8 @@ impl GpuVideoState {
 
     fn refresh_uniforms(&mut self) {
         let (uniforms, rect) = compute_present_uniforms_for_viewport(
-            self.surface_config.width,
-            self.surface_config.height,
+            self.surface_width(),
+            self.surface_height(),
             self.top_bar_px(),
             self.video_width,
             self.video_height,
@@ -2431,63 +2607,186 @@ impl GpuVideoState {
             self.pan_y,
         );
         self.use_nearest = rect.integer_scale;
-        self.queue
-            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        match &mut self.backend {
+            RenderBackend::Wgpu(w) => {
+                w.queue
+                    .write_buffer(&w.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            }
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => {
+                d.update_present_uniforms(&uniforms, self.video_width, self.video_height);
+            }
+        }
     }
 
     fn upload_and_present(&mut self, frame: &DecodedYuvPlanes) {
-        let max_dim = self.device.limits().max_texture_dimension_2d;
-        if frame.width < 2
-            || frame.height < 2
-            || frame.width > max_dim
-            || frame.height > max_dim
-        {
-            tracing::warn!(
-                "skipping frame with out-of-range GPU texture dimensions {}x{} (device max={max_dim})",
-                frame.width,
-                frame.height
-            );
-            return;
-        }
-        if frame.width != self.video_width
-            || frame.height != self.video_height
-            || frame.chroma != self.chroma
-        {
-            self.video_width = frame.width;
-            self.video_height = frame.height;
-            self.chroma = frame.chroma;
-            self.bt709 = frame.bt709;
-            let (ty, tuv, tv, bg, bg_nearest) = Self::allocate_planes(
-                &self.device,
-                &self.bind_group_layout,
-                (&self.sampler, &self.sampler_nearest),
-                &self.uniform_buf,
-                frame.width,
-                frame.height,
-                frame.chroma,
-            );
-            self.tex_y = ty;
-            self.tex_uv_or_u = tuv;
-            self.tex_v = tv;
-            self.bind_group = bg;
-            self.bind_group_nearest = bg_nearest;
-            self.refresh_uniforms();
-        } else if frame.bt709 != self.bt709 {
-            self.bt709 = frame.bt709;
-            self.refresh_uniforms();
-        }
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => {
+                if frame.width < 2
+                    || frame.height < 2
+                    || frame.width > 16384
+                    || frame.height > 16384
+                {
+                    return;
+                }
+                self.video_width = frame.width;
+                self.video_height = frame.height;
+                self.chroma = frame.chroma;
+                self.bt709 = frame.bt709;
+                let _used_zero_copy = d.upload_frame(frame);
+                // Always sync cbuffer (no-op when unchanged) so `uv_scale` updates immediately
+                // on the exact frame VRAM zero-copy engages or resolution changes.
+                self.refresh_uniforms();
+                self.has_first_frame = true;
+                if self.active_terminal_id.is_none() {
+                    self.render_current();
+                }
+            }
+            RenderBackend::Wgpu(_) => {
+                let max_dim = match &self.backend {
+                    RenderBackend::Wgpu(w) => w.device.limits().max_texture_dimension_2d,
+                    #[cfg(target_os = "windows")]
+                    RenderBackend::WinD3d11(_) => unreachable!(),
+                };
+                if frame.width < 2
+                    || frame.height < 2
+                    || frame.width > max_dim
+                    || frame.height > max_dim
+                {
+                    tracing::warn!(
+                        "skipping frame with out-of-range GPU texture dimensions {}x{} (device max={max_dim})",
+                        frame.width,
+                        frame.height
+                    );
+                    return;
+                }
+                let dims_or_chroma_changed = frame.width != self.video_width
+                    || frame.height != self.video_height
+                    || frame.chroma != self.chroma;
+                let bt709_changed = frame.bt709 != self.bt709;
+                if dims_or_chroma_changed {
+                    self.video_width = frame.width;
+                    self.video_height = frame.height;
+                    self.chroma = frame.chroma;
+                    self.bt709 = frame.bt709;
+                    if let RenderBackend::Wgpu(w) = &mut self.backend {
+                        let (ty, tuv, tv, bg, bg_nearest) = WgpuRenderCore::allocate_planes(
+                            &w.device,
+                            &w.bind_group_layout,
+                            (&w.sampler, &w.sampler_nearest),
+                            &w.uniform_buf,
+                            frame.width,
+                            frame.height,
+                            frame.chroma,
+                        );
+                        w.tex_y = ty;
+                        w.tex_uv_or_u = tuv;
+                        w.tex_v = tv;
+                        w.bind_group = bg;
+                        w.bind_group_nearest = bg_nearest;
+                    }
+                    self.refresh_uniforms();
+                } else if bt709_changed {
+                    self.bt709 = frame.bt709;
+                    self.refresh_uniforms();
+                }
 
-        let _used_zero_copy = self.zero_copy_uploader.upload_frame(
-            &self.queue,
-            &self.tex_y,
-            &self.tex_uv_or_u,
-            &self.tex_v,
-            frame,
-        );
+                if let RenderBackend::Wgpu(w) = &mut self.backend {
+                    let mut direct_imported = false;
 
-        self.has_first_frame = true;
-        if self.active_terminal_id.is_none() {
-            self.render_current();
+                    #[cfg(target_os = "macos")]
+                    if frame.chroma == ChromaMode::Nv12 {
+                        if let Some(ref surf) = frame.gpu_surface {
+                            if let Some((imp_y, imp_uv)) =
+                                gpu_zero_copy::try_import_mac_iosurface_textures(
+                                    &w.device,
+                                    surf,
+                                    frame.width,
+                                    frame.height,
+                                )
+                            {
+                                let (bg, bg_near) = WgpuRenderCore::build_bind_groups(
+                                    &w.device,
+                                    &w.bind_group_layout,
+                                    (&w.sampler, &w.sampler_nearest),
+                                    &w.uniform_buf,
+                                    &imp_y,
+                                    &imp_uv,
+                                    &w.tex_v,
+                                );
+                                w.prev_imported_frame = w.imported_frame.replace(
+                                    ImportedZeroCopyFrame {
+                                        _surface: Arc::clone(surf),
+                                        _tex_y: imp_y,
+                                        _tex_uv: imp_uv,
+                                        bind_group: bg,
+                                        bind_group_nearest: bg_near,
+                                    },
+                                );
+                                w.zero_copy_uploader
+                                    .record_direct_gpu_import("Metal IOSurface零拷贝");
+                                direct_imported = true;
+                            }
+                        }
+                    }
+
+                    #[cfg(target_os = "linux")]
+                    if !direct_imported && frame.chroma == ChromaMode::Nv12 {
+                        if let Some(ref surf) = frame.gpu_surface {
+                            if let Some((imp_y, imp_uv)) =
+                                gpu_zero_copy::try_import_linux_dmabuf_textures(
+                                    &w.device,
+                                    surf,
+                                    frame.width,
+                                    frame.height,
+                                )
+                            {
+                                let (bg, bg_near) = WgpuRenderCore::build_bind_groups(
+                                    &w.device,
+                                    &w.bind_group_layout,
+                                    (&w.sampler, &w.sampler_nearest),
+                                    &w.uniform_buf,
+                                    &imp_y,
+                                    &imp_uv,
+                                    &w.tex_v,
+                                );
+                                w.prev_imported_frame = w.imported_frame.replace(
+                                    ImportedZeroCopyFrame {
+                                        _surface: Arc::clone(surf),
+                                        _tex_y: imp_y,
+                                        _tex_uv: imp_uv,
+                                        bind_group: bg,
+                                        bind_group_nearest: bg_near,
+                                    },
+                                );
+                                w.zero_copy_uploader
+                                    .record_direct_gpu_import("Vulkan DMA-BUF零拷贝");
+                                direct_imported = true;
+                            }
+                        }
+                    }
+
+                    if !direct_imported {
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        {
+                            w.prev_imported_frame = w.imported_frame.take();
+                        }
+                        let _used_zero_copy = w.zero_copy_uploader.upload_frame(
+                            &w.queue,
+                            &w.tex_y,
+                            &w.tex_uv_or_u,
+                            &w.tex_v,
+                            frame,
+                        );
+                    }
+                }
+
+                self.has_first_frame = true;
+                if self.active_terminal_id.is_none() {
+                    self.render_current();
+                }
+            }
         }
     }
 
@@ -2499,32 +2798,10 @@ impl GpuVideoState {
         if live_size.width == 0 || live_size.height == 0 {
             return;
         }
-        if live_size.width != self.surface_config.width
-            || live_size.height != self.surface_config.height
-        {
+        if live_size.width != self.surface_width() || live_size.height != self.surface_height() {
             self.resize(live_size);
         }
 
-        let output = match self.surface.get_current_texture() {
-            Ok(tex) => tex,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                let sz = self.live_client_size();
-                if sz.width > 0 && sz.height > 0 {
-                    self.surface_config.width = sz.width;
-                    self.surface_config.height = sz.height;
-                    self.refresh_uniforms();
-                }
-                self.surface.configure(&self.device, &self.surface_config);
-                match self.surface.get_current_texture() {
-                    Ok(tex) => tex,
-                    Err(_) => return,
-                }
-            }
-            Err(_) => return,
-        };
-
-        let tex_w = output.texture.width().max(1);
-        let tex_h = output.texture.height().max(1);
         let now_fs = self.window.fullscreen().is_some();
         let now_max = self.window.is_maximized();
         let fs_changed = self.overlay_state.is_fullscreen != now_fs;
@@ -2540,146 +2817,235 @@ impl GpuVideoState {
             }
             self.overlay_state.dirty = true;
         }
-        if tex_w != self.surface_config.width || tex_h != self.surface_config.height || fs_changed {
-            self.surface_config.width = tex_w;
-            self.surface_config.height = tex_h;
+        if fs_changed {
             self.refresh_uniforms();
         }
 
-        let clear_color = if now_fs {
-            wgpu::Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 1.0,
-            }
-        } else {
-            wgpu::Color {
-                r: 0.945,
-                g: 0.961,
-                b: 0.976,
-                a: 1.0,
-            }
-        };
-
         let ui_scale = self.ui_scale();
-        let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
-            .min(tex_h.saturating_sub(1));
-        let showing_terminal = self.active_terminal_id.is_some();
-        if let Some(tid) = self.active_terminal_id {
-            let tr = self.terminal_renderer.get_or_insert_with(|| {
-                terminal_win::TerminalCanvasRenderer::new(&self.device, self.surface_config.format)
-            });
-            if let Some(term) = self.terminals.iter_mut().find(|t| t.terminal_id == tid) {
-                let canvas_w = tex_w.max(1);
-                let canvas_h = tex_h.saturating_sub(top_px).max(1);
-                tr.prepare(
-                    &self.device,
-                    &self.queue,
+
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            RenderBackend::WinD3d11(d) => {
+                let tex_h = d.surface_height.max(1);
+                let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
+                    .min(tex_h.saturating_sub(1));
+                let active_term = if let Some(tid) = self.active_terminal_id {
+                    let tr = self
+                        .terminal_renderer
+                        .get_or_insert_with(terminal_win::TerminalCanvasRenderer::new_cpu_only);
+                    self.terminals
+                        .iter_mut()
+                        .find(|t| t.terminal_id == tid)
+                        .map(|term| (tr, term))
+                } else {
+                    None
+                };
+                d.render_frame(
                     &self.window,
-                    canvas_w,
-                    canvas_h,
+                    ui_scale,
                     top_px,
+                    now_fs,
+                    self.has_first_frame,
+                    self.use_nearest,
                     self.window_focused,
-                    term,
+                    &mut self.overlay_state,
+                    active_term,
                 );
             }
-        }
-        let maybe_backdrop = self.overlay_renderer.prepare(
-            &self.device,
-            &self.queue,
-            tex_w,
-            tex_h,
-            ui_scale,
-            &mut self.overlay_state,
-        );
-
-        let view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Viewport Present Encoder"),
-            });
-
-        // Fast 1/4-resolution video/terminal backdrop pass rendered ONLY while a frosted-glass
-        // popover, floating fullscreen capsule, drawer, toast, or modal is open.
-        if let Some((bd_view, bd_w, bd_h)) = maybe_backdrop {
-            let mut bd_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Glass Backdrop Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: bd_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if showing_terminal {
-                let bd_top =
-                    (f64::from(top_px) * f64::from(bd_h) / f64::from(tex_h.max(1))).round() as f32;
-                let bd_ch = (bd_h as f32 - bd_top).max(1.0);
-                bd_pass.set_viewport(0.0, bd_top, bd_w as f32, bd_ch, 0.0, 1.0);
-                if let Some(tr) = &self.terminal_renderer {
-                    tr.draw(&mut bd_pass);
-                }
-            } else {
-                bd_pass.set_viewport(0.0, 0.0, bd_w as f32, bd_h as f32, 0.0, 1.0);
-                if self.has_first_frame {
-                    bd_pass.set_pipeline(&self.pipeline);
-                    bd_pass.set_bind_group(0, &self.bind_group, &[]);
-                    bd_pass.draw(0..3, 0..1);
-                }
-            }
-        }
-
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("YUV Present Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            if showing_terminal {
-                let canvas_h = tex_h.saturating_sub(top_px).max(1);
-                rpass.set_viewport(0.0, top_px as f32, tex_w as f32, canvas_h as f32, 0.0, 1.0);
-                rpass.set_scissor_rect(0, top_px, tex_w, canvas_h);
-                if let Some(tr) = &self.terminal_renderer {
-                    tr.draw(&mut rpass);
-                }
-                rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
-            } else {
-                rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
-                if self.has_first_frame {
-                    rpass.set_scissor_rect(0, top_px, tex_w, tex_h.saturating_sub(top_px).max(1));
-                    rpass.set_pipeline(&self.pipeline);
-                    let group = if self.use_nearest {
-                        &self.bind_group_nearest
-                    } else {
-                        &self.bind_group
+            RenderBackend::Wgpu(_) => {
+                let output = {
+                    let RenderBackend::Wgpu(w) = &mut self.backend else {
+                        unreachable!()
                     };
-                    rpass.set_bind_group(0, group, &[]);
-                    rpass.draw(0..3, 0..1);
-                }
-            }
-            self.overlay_renderer.draw(&mut rpass, tex_w, tex_h);
-        }
+                    match w.surface.get_current_texture() {
+                        Ok(tex) => tex,
+                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                            let sz = self.live_client_size();
+                            if sz.width > 0 && sz.height > 0 {
+                                if let RenderBackend::Wgpu(w2) = &mut self.backend {
+                                    w2.surface_config.width = sz.width;
+                                    w2.surface_config.height = sz.height;
+                                }
+                                self.refresh_uniforms();
+                            }
+                            let RenderBackend::Wgpu(w2) = &mut self.backend else {
+                                unreachable!()
+                            };
+                            w2.surface.configure(&w2.device, &w2.surface_config);
+                            match w2.surface.get_current_texture() {
+                                Ok(tex) => tex,
+                                Err(_) => return,
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                };
 
-        self.queue.submit(std::iter::once(encoder.finish()));
-        output.present();
+                let tex_w = output.texture.width().max(1);
+                let tex_h = output.texture.height().max(1);
+                if tex_w != self.surface_width() || tex_h != self.surface_height() {
+                    if let RenderBackend::Wgpu(w) = &mut self.backend {
+                        w.surface_config.width = tex_w;
+                        w.surface_config.height = tex_h;
+                    }
+                    self.refresh_uniforms();
+                }
+
+                let clear_color = if now_fs {
+                    wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }
+                } else {
+                    wgpu::Color {
+                        r: 0.945,
+                        g: 0.961,
+                        b: 0.976,
+                        a: 1.0,
+                    }
+                };
+
+                let top_px = overlay::effective_top_bar_height_px(ui_scale, now_fs)
+                    .min(tex_h.saturating_sub(1));
+                let showing_terminal = self.active_terminal_id.is_some();
+
+                let RenderBackend::Wgpu(w) = &mut self.backend else {
+                    unreachable!()
+                };
+                if let Some(tid) = self.active_terminal_id {
+                    let tr = self.terminal_renderer.get_or_insert_with(|| {
+                        terminal_win::TerminalCanvasRenderer::new(
+                            &w.device,
+                            w.surface_config.format,
+                        )
+                    });
+                    if let Some(term) = self.terminals.iter_mut().find(|t| t.terminal_id == tid) {
+                        let canvas_w = tex_w.max(1);
+                        let canvas_h = tex_h.saturating_sub(top_px).max(1);
+                        tr.prepare(
+                            &w.device,
+                            &w.queue,
+                            &self.window,
+                            canvas_w,
+                            canvas_h,
+                            top_px,
+                            self.window_focused,
+                            term,
+                        );
+                    }
+                }
+                let maybe_backdrop = w.overlay_renderer.prepare(
+                    &w.device,
+                    &w.queue,
+                    tex_w,
+                    tex_h,
+                    ui_scale,
+                    &mut self.overlay_state,
+                );
+
+                let view = output
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder = w
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("Viewport Present Encoder"),
+                    });
+
+                let (active_bg, active_bg_nearest) = w.active_bind_groups();
+
+                if let Some((bd_view, bd_w, bd_h)) = maybe_backdrop {
+                    let mut bd_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Glass Backdrop Pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: bd_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    if showing_terminal {
+                        let bd_top =
+                            (f64::from(top_px) * f64::from(bd_h) / f64::from(tex_h.max(1))).round()
+                                as f32;
+                        let bd_ch = (bd_h as f32 - bd_top).max(1.0);
+                        bd_pass.set_viewport(0.0, bd_top, bd_w as f32, bd_ch, 0.0, 1.0);
+                        if let Some(tr) = &self.terminal_renderer {
+                            tr.draw(&mut bd_pass);
+                        }
+                    } else {
+                        bd_pass.set_viewport(0.0, 0.0, bd_w as f32, bd_h as f32, 0.0, 1.0);
+                        if self.has_first_frame {
+                            bd_pass.set_pipeline(&w.pipeline);
+                            bd_pass.set_bind_group(0, active_bg, &[]);
+                            bd_pass.draw(0..3, 0..1);
+                        }
+                    }
+                }
+
+                {
+                    let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("YUV Present Pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_color),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    if showing_terminal {
+                        let canvas_h = tex_h.saturating_sub(top_px).max(1);
+                        rpass.set_viewport(
+                            0.0,
+                            top_px as f32,
+                            tex_w as f32,
+                            canvas_h as f32,
+                            0.0,
+                            1.0,
+                        );
+                        rpass.set_scissor_rect(0, top_px, tex_w, canvas_h);
+                        if let Some(tr) = &self.terminal_renderer {
+                            tr.draw(&mut rpass);
+                        }
+                        rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
+                    } else {
+                        rpass.set_viewport(0.0, 0.0, tex_w as f32, tex_h as f32, 0.0, 1.0);
+                        if self.has_first_frame {
+                            rpass.set_scissor_rect(
+                                0,
+                                top_px,
+                                tex_w,
+                                tex_h.saturating_sub(top_px).max(1),
+                            );
+                            rpass.set_pipeline(&w.pipeline);
+                            let group = if self.use_nearest {
+                                active_bg_nearest
+                            } else {
+                                active_bg
+                            };
+                            rpass.set_bind_group(0, group, &[]);
+                            rpass.draw(0..3, 0..1);
+                        }
+                    }
+                    w.overlay_renderer.draw(&mut rpass, tex_w, tex_h);
+                }
+
+                w.queue.submit(std::iter::once(encoder.finish()));
+                output.present();
+            }
+        }
     }
 
     /// Maps physical cursor coordinates in window space into aspect-corrected 0..=65535 desktop
@@ -3537,8 +3903,8 @@ impl ViewportApp {
         compute_resize_direction(
             pos.x,
             pos.y,
-            f64::from(gpu.surface_config.width),
-            f64::from(gpu.surface_config.height),
+            f64::from(gpu.surface_width()),
+            f64::from(gpu.surface_height()),
             gpu.ui_scale(),
         )
     }
@@ -4332,12 +4698,12 @@ impl ViewportApp {
                                 let sz = m.size();
                                 (sz.width, sz.height)
                             })
-                            .unwrap_or((gpu.surface_config.width, gpu.surface_config.height))
+                            .unwrap_or((gpu.surface_width(), gpu.surface_height()))
                     } else {
                         let top_bar = overlay::effective_top_bar_height_px(scale as f32, false);
                         (
-                            gpu.surface_config.width,
-                            gpu.surface_config.height.saturating_sub(top_bar),
+                            gpu.surface_width(),
+                            gpu.surface_height().saturating_sub(top_bar),
                         )
                     };
                     let w = (raw_w.clamp(640, 7680) & !1).max(640);
@@ -4708,7 +5074,7 @@ impl ViewportApp {
                             && p.y < f64::from(dy + dh)
                     } else {
                         let s = gpu.ui_scale();
-                        let w = gpu.surface_config.width;
+                        let w = gpu.surface_width();
                         let top_y = if gpu.is_fullscreen_now() {
                             (10.0 * s).round() as u32
                                 + (32.0 * s).round() as u32
@@ -4825,11 +5191,7 @@ impl ViewportApp {
             }
             if is_min {
                 if let Some(gpu) = &mut self.gpu {
-                    gpu.overlay_renderer.shrink_for_minimize(&gpu.device);
-                    gpu.overlay_state.dirty = true;
-                    if let Some(tr) = &mut gpu.terminal_renderer {
-                        tr.release_canvas_buffers(&gpu.device);
-                    }
+                    gpu.shrink_for_minimize();
                 }
                 trim_process_working_set();
             }
@@ -6164,8 +6526,8 @@ impl ApplicationHandler<ViewportEvent> for ViewportApp {
                         let top_px = gpu.top_bar_px();
                         let top_f = f64::from(top_px);
                         let rect = gpu.present_rect();
-                        let sw = f64::from(gpu.surface_config.width.max(1));
-                        let ch = f64::from(gpu.surface_config.height.saturating_sub(top_px).max(1));
+                        let sw = f64::from(gpu.surface_width().max(1));
+                        let ch = f64::from(gpu.surface_height().saturating_sub(top_px).max(1));
                         let pan_x = if rect.w > sw {
                             (position.x / sw).clamp(0.0, 1.0) * (rect.w - sw)
                         } else {

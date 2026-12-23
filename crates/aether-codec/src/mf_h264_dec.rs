@@ -26,15 +26,16 @@ use std::{
 use windows::{
     core::{Interface, GUID, PWSTR, VARIANT},
     Win32::{
-        Foundation::{BOOL, HANDLE},
+        Foundation::{BOOL, HANDLE, LUID},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-                ID3D11Resource, ID3D11Texture2D, D3D11_BOX, D3D11_CPU_ACCESS_READ,
+                ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+                D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
             },
             Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
         },
@@ -145,6 +146,15 @@ pub struct MfH264Decoder {
     d3d_context: Option<ID3D11DeviceContext>,
     multithread: Option<ID3D11Multithread>,
     dxgi_manager: Option<std::sync::Arc<crate::gpu_surface::SharedDxgiManagerHandle>>,
+    shared_adapter_luid: Option<LUID>,
+    gpu_srv_ring: Vec<(
+        std::sync::Arc<ID3D11Texture2D>,
+        ID3D11ShaderResourceView,
+        ID3D11ShaderResourceView,
+        u32,
+        u32,
+    )>,
+    gpu_zc_verified: bool,
     staging_ring: Vec<(std::sync::Arc<ID3D11Texture2D>, u32, u32)>,
     is_hw_dxva: bool,
     name: String,
@@ -332,13 +342,15 @@ impl MfH264Decoder {
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
             }
 
-            // DXVA: hand the MFT a D3D11 video device + immediate context for subresource staging.
+            // DXVA: hand the MFT a D3D11 video device + immediate context (reusing the shared
+            // Viewport render ID3D11Device when active for true VRAM zero-copy presentation).
             let mut device = None;
             let mut d3d_context = None;
             let mut multithread = None;
             let mut dxgi_manager = None;
+            let mut shared_adapter_luid = None;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0 {
-                if let Ok((dev, ctx, mt, mgr, dev_h)) = Self::create_dxva_manager() {
+                if let Ok((dev, ctx, mt, mgr, dev_h, luid)) = Self::create_dxva_manager() {
                     if transform
                         .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
                         .is_ok()
@@ -349,6 +361,7 @@ impl MfH264Decoder {
                         dxgi_manager = Some(std::sync::Arc::new(
                             crate::gpu_surface::SharedDxgiManagerHandle::new(mgr, dev_h),
                         ));
+                        shared_adapter_luid = luid;
                     } else if let Some(h) = dev_h {
                         let _ = mgr.CloseDeviceHandle(h);
                     }
@@ -409,6 +422,9 @@ impl MfH264Decoder {
                 d3d_context,
                 multithread,
                 dxgi_manager,
+                shared_adapter_luid,
+                gpu_srv_ring: Vec::with_capacity(4),
+                gpu_zc_verified: false,
                 staging_ring: Vec::with_capacity(3),
                 is_hw_dxva,
                 name,
@@ -443,31 +459,43 @@ impl MfH264Decoder {
             Option<ID3D11Multithread>,
             IMFDXGIDeviceManager,
             Option<HANDLE>,
+            Option<LUID>,
         ),
         String,
     > {
-        let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_FLAG(
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
-            ),
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )
-        .map_err(|e| hr_err("D3D11CreateDevice (video)", e))?;
-        let device = device.ok_or("D3D11 device is None")?;
-        let context = context.ok_or("D3D11 immediate context is None")?;
-        let multithread = device.cast::<ID3D11Multithread>().ok();
-        if let Some(ref mt) = multithread {
-            let _ = mt.SetMultithreadProtected(BOOL(1));
-        }
+        let (device, context, multithread, shared_luid) =
+            if let Some(shared) = crate::gpu_surface::get_shared_d3d11_render_device() {
+                (
+                    shared.device,
+                    shared.context,
+                    shared.multithread,
+                    Some(shared.adapter_luid),
+                )
+            } else {
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_FLAG(
+                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 | D3D11_CREATE_DEVICE_BGRA_SUPPORT.0,
+                    ),
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| hr_err("D3D11CreateDevice (video)", e))?;
+                let device = device.ok_or("D3D11 device is None")?;
+                let context = context.ok_or("D3D11 immediate context is None")?;
+                let multithread = device.cast::<ID3D11Multithread>().ok();
+                if let Some(ref mt) = multithread {
+                    let _ = mt.SetMultithreadProtected(BOOL(1));
+                }
+                (device, context, multithread, None)
+            };
 
         let mut token = 0u32;
         let mut manager: Option<IMFDXGIDeviceManager> = None;
@@ -478,7 +506,7 @@ impl MfH264Decoder {
             .ResetDevice(&device, token)
             .map_err(|e| hr_err("ResetDevice", e))?;
         let dev_handle = manager.OpenDeviceHandle().ok();
-        Ok((device, context, multithread, manager, dev_handle))
+        Ok((device, context, multithread, manager, dev_handle, shared_luid))
     }
 
     pub fn name(&self) -> &str {
@@ -521,6 +549,7 @@ impl MfH264Decoder {
         self.output_buffer_size = info.cbSize;
         self.initial_coded_placeholder = false;
         self.output_sample = None;
+        self.gpu_zc_verified = false;
         Ok(())
     }
 
@@ -827,6 +856,138 @@ impl MfH264Decoder {
         ) else {
             return None;
         };
+
+        // True GPU-to-GPU VRAM Zero-Copy fast path: after frame #1 passes the staging canary
+        // with zero UV row shift on this shared render `ID3D11Device`, copy the decoded DXVA
+        // `Texture2DArray` slice straight into a 4-slot `D3D11_USAGE_DEFAULT | BIND_SHADER_RESOURCE`
+        // NV12 texture matching `(desc.Width, desc.Height)` 1:1 and hand its cached SRVs directly
+        // to the native D3D11 presenter (0 staging, 0 `Map(READ)`, 0 CPU bytes touched).
+        if self.gpu_zc_verified
+            && self.shared_adapter_luid.is_some()
+            && crate::gpu_surface::gpu_zero_copy_allowed()
+        {
+            let before_gpu = self.gpu_srv_ring.len();
+            self.gpu_srv_ring.retain(|(t, _, _, sw, sh)| {
+                std::sync::Arc::strong_count(t) > 1 || (*sw == desc.Width && *sh == desc.Height)
+            });
+            if self.gpu_srv_ring.len() != before_gpu {
+                ctx.Flush();
+            }
+            let mut gpu_idx = self.gpu_srv_ring.iter().position(|(t, _, _, sw, sh)| {
+                *sw == desc.Width && *sh == desc.Height && std::sync::Arc::strong_count(t) == 1
+            });
+            if gpu_idx.is_none() && self.gpu_srv_ring.len() < 4 {
+                let gpu_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if device.CreateTexture2D(&gpu_desc, None, Some(&mut tex)).is_ok() {
+                    if let Some(created) = tex {
+                        if let Ok((srv_y, srv_uv)) =
+                            crate::gpu_surface::create_nv12_srvs(&device, &created)
+                        {
+                            self.gpu_srv_ring.push((
+                                std::sync::Arc::new(created),
+                                srv_y,
+                                srv_uv,
+                                desc.Width,
+                                desc.Height,
+                            ));
+                            gpu_idx = Some(self.gpu_srv_ring.len() - 1);
+                        }
+                    }
+                }
+            }
+            if let Some(idx) = gpu_idx {
+                let (tex_arc, srv_y, srv_uv, tw, th) = {
+                    let slot = &self.gpu_srv_ring[idx];
+                    (
+                        std::sync::Arc::clone(&slot.0),
+                        slot.1.clone(),
+                        slot.2.clone(),
+                        slot.3,
+                        slot.4,
+                    )
+                };
+                if let (Ok(dst_res), Ok(src_res)) =
+                    (tex_arc.as_ref().cast::<ID3D11Resource>(), src_tex.cast::<ID3D11Resource>())
+                {
+                    if desc.ArraySize <= 1 && desc.MipLevels <= 1 && subresource == 0 {
+                        ctx.CopyResource(&dst_res, &src_res);
+                    } else {
+                        let src_box = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: tw,
+                            bottom: th,
+                            back: 1,
+                        };
+                        ctx.CopySubresourceRegion(
+                            &dst_res,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &src_res,
+                            subresource,
+                            Some(&src_box),
+                        );
+                    }
+                    ctx.Flush();
+                    let disp_w =
+                        ((if width >= 2 { width.min(tw) } else { tw }) & !1).max(2);
+                    let disp_h =
+                        ((if height >= 2 { height.min(th) } else { th }) & !1).max(2);
+                    let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_gpu_nv12(
+                        device,
+                        ctx,
+                        self.multithread.clone(),
+                        self.dxgi_manager.clone(),
+                        tex_arc,
+                        srv_y,
+                        srv_uv,
+                        disp_w,
+                        disp_h,
+                        tw,
+                        th,
+                        self.shared_adapter_luid.unwrap(),
+                    );
+                    let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                        width: 0,
+                        height: 0,
+                        chroma: ChromaMode::Nv12,
+                        bt709,
+                        y_plane: Vec::new(),
+                        u_plane: Vec::new(),
+                        v_plane: Vec::new(),
+                        gpu_surface: None,
+                    });
+                    out.width = disp_w;
+                    out.height = disp_h;
+                    out.chroma = ChromaMode::Nv12;
+                    out.bt709 = bt709;
+                    out.y_plane.clear();
+                    out.u_plane.clear();
+                    out.v_plane.clear();
+                    out.gpu_surface = Some(surf);
+                    return Some(Ok(out));
+                }
+            }
+        }
+
         // Drop any idle mismatched-size staging textures without touching slots still owned by
         // in-flight zero-copy render frames (`Arc::strong_count > 1`).
         let before_len = self.staging_ring.len();
@@ -990,6 +1151,9 @@ impl MfH264Decoder {
                     "{} DXVA NV12 surface {w}x{h} returned poisoned all-zero YUV (driver green-screen guard)",
                     self.name
                 )));
+            }
+            if zero_uv_rows == 0 && self.shared_adapter_luid.is_some() {
+                self.gpu_zc_verified = true;
             }
             let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_staging(
                 ctx.clone(),
@@ -1268,6 +1432,7 @@ impl Drop for MfH264Decoder {
                     self.dxgi_manager.as_deref(),
                     self.multithread.as_ref(),
                 );
+                self.gpu_srv_ring.clear();
                 self.staging_ring.clear();
                 if let Some(ref ctx) = self.d3d_context {
                     ctx.Flush();

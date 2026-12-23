@@ -69,6 +69,12 @@ type GstBufferMapFn =
     unsafe extern "C" fn(buffer: *mut c_void, info: *mut GstMapInfo, flags: c_int) -> c_int;
 type GstBufferUnmapFn = unsafe extern "C" fn(buffer: *mut c_void, info: *mut GstMapInfo);
 type GstBufferGetVideoMetaFn = unsafe extern "C" fn(buffer: *mut c_void) -> *mut GstVideoMeta;
+type GstBufferNMemoryFn = unsafe extern "C" fn(buffer: *mut c_void) -> c_uint;
+type GstBufferPeekMemoryFn = unsafe extern "C" fn(buffer: *mut c_void, idx: c_uint) -> *mut c_void;
+type GstMemoryGetSizesFn =
+    unsafe extern "C" fn(mem: *mut c_void, offset: *mut usize, maxsize: *mut usize) -> usize;
+type GstIsDmabufMemoryFn = unsafe extern "C" fn(mem: *mut c_void) -> c_int;
+type GstDmabufMemoryGetFdFn = unsafe extern "C" fn(mem: *mut c_void) -> c_int;
 
 type GstInitCheckFn =
     unsafe extern "C" fn(argc: *mut c_int, argv: *mut *mut *mut c_char, err: *mut *mut c_void) -> c_int;
@@ -131,6 +137,7 @@ struct GstApi {
     _gst_lib: *mut c_void,
     _app_lib: *mut c_void,
     _video_lib: *mut c_void,
+    _alloc_lib: *mut c_void,
     gst_init_check: GstInitCheckFn,
     gst_parse_launch: GstParseLaunchFn,
     gst_element_factory_find: GstElementFactoryFindFn,
@@ -156,6 +163,11 @@ struct GstApi {
     gst_video_event_new_downstream_force_key_unit:
         Option<GstVideoEventNewDownstreamForceKeyUnitFn>,
     gst_buffer_get_video_meta: Option<GstBufferGetVideoMetaFn>,
+    gst_buffer_n_memory: Option<GstBufferNMemoryFn>,
+    gst_buffer_peek_memory: Option<GstBufferPeekMemoryFn>,
+    gst_memory_get_sizes: Option<GstMemoryGetSizesFn>,
+    gst_is_dmabuf_memory: Option<GstIsDmabufMemoryFn>,
+    gst_dmabuf_memory_get_fd: Option<GstDmabufMemoryGetFdFn>,
 }
 
 unsafe impl Send for GstApi {}
@@ -181,6 +193,10 @@ impl GstApi {
             }
             let video_lib = libc::dlopen(
                 b"libgstvideo-1.0.so.0\0".as_ptr() as *const c_char,
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            let alloc_lib = libc::dlopen(
+                b"libgstallocators-1.0.so.0\0".as_ptr() as *const c_char,
                 libc::RTLD_NOW | libc::RTLD_LOCAL,
             );
             let gst_video_event_new_downstream_force_key_unit = if video_lib.is_null() {
@@ -213,6 +229,63 @@ impl GstApi {
                         p,
                     ))
                 }
+            };
+            let opt_sym_n_mem = libc::dlsym(
+                gst_lib,
+                b"gst_buffer_n_memory\0".as_ptr() as *const c_char,
+            );
+            let gst_buffer_n_memory = if opt_sym_n_mem.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GstBufferNMemoryFn>(
+                    opt_sym_n_mem,
+                ))
+            };
+            let opt_sym_peek = libc::dlsym(
+                gst_lib,
+                b"gst_buffer_peek_memory\0".as_ptr() as *const c_char,
+            );
+            let gst_buffer_peek_memory = if opt_sym_peek.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GstBufferPeekMemoryFn>(
+                    opt_sym_peek,
+                ))
+            };
+            let opt_sym_sizes = libc::dlsym(
+                gst_lib,
+                b"gst_memory_get_sizes\0".as_ptr() as *const c_char,
+            );
+            let gst_memory_get_sizes = if opt_sym_sizes.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, GstMemoryGetSizesFn>(
+                    opt_sym_sizes,
+                ))
+            };
+            let (gst_is_dmabuf_memory, gst_dmabuf_memory_get_fd) = if alloc_lib.is_null() {
+                (None, None)
+            } else {
+                let p1 = libc::dlsym(
+                    alloc_lib,
+                    b"gst_is_dmabuf_memory\0".as_ptr() as *const c_char,
+                );
+                let p2 = libc::dlsym(
+                    alloc_lib,
+                    b"gst_dmabuf_memory_get_fd\0".as_ptr() as *const c_char,
+                );
+                (
+                    if p1.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut c_void, GstIsDmabufMemoryFn>(p1))
+                    },
+                    if p2.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut c_void, GstDmabufMemoryGetFdFn>(p2))
+                    },
+                )
             };
 
             macro_rules! sym {
@@ -259,6 +332,7 @@ impl GstApi {
                 _gst_lib: gst_lib,
                 _app_lib: app_lib,
                 _video_lib: video_lib,
+                _alloc_lib: alloc_lib,
                 gst_init_check,
                 gst_parse_launch: sym!(gst_lib, "gst_parse_launch", GstParseLaunchFn),
                 gst_element_factory_find: sym!(
@@ -311,9 +385,22 @@ impl GstApi {
                 gst_util_set_object_arg,
                 gst_video_event_new_downstream_force_key_unit,
                 gst_buffer_get_video_meta,
+                gst_buffer_n_memory,
+                gst_buffer_peek_memory,
+                gst_memory_get_sizes,
+                gst_is_dmabuf_memory,
+                gst_dmabuf_memory_get_fd,
             })
         })
         .as_ref()
+    }
+
+    fn has_dmabuf_support(&self) -> bool {
+        self.gst_buffer_n_memory.is_some()
+            && self.gst_buffer_peek_memory.is_some()
+            && self.gst_is_dmabuf_memory.is_some()
+            && self.gst_dmabuf_memory_get_fd.is_some()
+            && self.gst_buffer_get_video_meta.is_some()
     }
 
     fn has_factory(&self, name: &str) -> bool {
@@ -653,6 +740,7 @@ pub struct GstHwDecoder {
     appsrc: *mut c_void,
     appsink: *mut c_void,
     output_nv12: bool,
+    output_dmabuf: bool,
 }
 
 unsafe impl Send for GstHwDecoder {}
@@ -685,33 +773,55 @@ impl GstHwDecoder {
             VideoCodec::Hevc => ("video/x-h265,stream-format=byte-stream,alignment=au", "h265parse"),
             VideoCodec::H264 => ("video/x-h264,stream-format=byte-stream,alignment=au", "h264parse"),
         };
-        // Prefer direct NV12 output with ZERO CPU `videoconvert` (cuts Linux decode CPU bandwidth
-        // by 67% vs NV12->I420 + intermediate scratch), falling back cleanly only if a driver
-        // refuses direct NV12 caps negotiation.
-        let candidates = [
-            (
+        // 1. When Linux Vulkan DMA-BUF import is active (`VK_EXT_external_memory_dma_buf` +
+        //    `VK_EXT_image_drm_format_modifier`), try linear `DMA_DRM` NV12 zero-copy export first
+        //    (`drm-format=NV12` constrains the modifier strictly to `DRM_FORMAT_MOD_LINEAR = 0`).
+        // 2. Otherwise prefer direct system-memory NV12 with ZERO CPU `videoconvert`, falling back
+        //    cleanly only if a driver refuses direct NV12 caps negotiation.
+        let mut candidates: Vec<(String, bool, bool)> = Vec::with_capacity(4);
+        if crate::gpu_surface::gpu_zero_copy_allowed()
+            && crate::gpu_surface::linux_dmabuf_render_supported()
+            && api.has_dmabuf_support()
+        {
+            candidates.push((
                 format!(
-                    "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! video/x-raw,format=NV12,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
+                    "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
                 ),
                 true,
-            ),
-            (
-                format!(
-                    "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! videoconvert ! video/x-raw,format=NV12,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
-                ),
                 true,
+            ));
+        }
+        candidates.push((
+            format!(
+                "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! video/x-raw,format=NV12,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
             ),
-            (
-                format!(
-                    "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! videoconvert ! video/x-raw,format=I420,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
-                ),
-                false,
+            true,
+            false,
+        ));
+        candidates.push((
+            format!(
+                "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! videoconvert ! video/x-raw,format=NV12,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
             ),
-        ];
+            true,
+            false,
+        ));
+        candidates.push((
+            format!(
+                "appsrc name=src is-live=true format=time caps={caps_in} ! {parser} ! {dec_elem} ! videoconvert ! video/x-raw,format=I420,width={width},height={height} ! appsink name=sink max-buffers=2 drop=true sync=false"
+            ),
+            false,
+            false,
+        ));
         let mut last_err = String::new();
-        for (desc, output_nv12) in candidates {
+        for (desc, output_nv12, output_dmabuf) in candidates {
             match launch_pipeline(api, &desc) {
                 Ok((pipeline, appsrc, appsink)) => {
+                    if output_dmabuf {
+                        tracing::info!(
+                            "Linux GStreamer {} decoder active with linear DMA-BUF zero-copy ({width}x{height})",
+                            codec.label()
+                        );
+                    }
                     return Ok(Self {
                         api,
                         codec,
@@ -722,6 +832,7 @@ impl GstHwDecoder {
                         appsrc,
                         appsink,
                         output_nv12,
+                        output_dmabuf,
                     });
                 }
                 Err(e) => {
@@ -776,6 +887,95 @@ impl GstHwDecoder {
                 return Ok(None);
             }
 
+            // Inspect optional GstVideoMeta for exact GPU-aligned plane offsets/strides.
+            let vmeta = self.api.gst_buffer_get_video_meta.and_then(|f| {
+                let p = f(out_buf);
+                if p.is_null() {
+                    None
+                } else {
+                    let m = &*p;
+                    if m.width == width && m.height == height && m.n_planes >= 2 {
+                        Some((m.n_planes, m.offset, m.stride))
+                    } else {
+                        None
+                    }
+                }
+            });
+
+            // Fast zero-copy linear DMA-BUF export: dup the DMA-BUF fd into an `OwnedFd` and
+            // hand it straight to `aether-render` Vulkan import with ZERO CPU mapping or copies.
+            if self.output_dmabuf {
+                if let (Some(n_mem_fn), Some(peek_fn), Some(is_dmabuf_fn), Some(get_fd_fn), Some((_, offsets, strides))) = (
+                    self.api.gst_buffer_n_memory,
+                    self.api.gst_buffer_peek_memory,
+                    self.api.gst_is_dmabuf_memory,
+                    self.api.gst_dmabuf_memory_get_fd,
+                    vmeta,
+                ) {
+                    if n_mem_fn(out_buf) == 1 && strides[0] >= width as c_int && strides[1] >= width as c_int {
+                        let mem = peek_fn(out_buf, 0);
+                        if !mem.is_null() && is_dmabuf_fn(mem) != 0 {
+                            let raw_fd = get_fd_fn(mem);
+                            if raw_fd >= 0 {
+                                let mut mem_offset = 0usize;
+                                let mut mem_maxsize = 0usize;
+                                let mem_size = if let Some(sz_fn) = self.api.gst_memory_get_sizes {
+                                    let sz = sz_fn(mem, &mut mem_offset, &mut mem_maxsize);
+                                    if mem_offset == 0 {
+                                        mem_maxsize.max(sz)
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    (self.api.gst_buffer_get_size)(out_buf)
+                                };
+                                let dup_fd = libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0);
+                                if dup_fd >= 0 {
+                                    use std::os::fd::{FromRawFd, OwnedFd};
+                                    let owned = OwnedFd::from_raw_fd(dup_fd);
+                                    if let Some(dmabuf_surf) =
+                                        crate::gpu_surface::LinuxDmaBufSurface::new(
+                                            owned,
+                                            width,
+                                            height,
+                                            [offsets[0], offsets[1]],
+                                            [strides[0] as u32, strides[1] as u32],
+                                            0, // linear DRM_FORMAT_MOD_LINEAR
+                                            mem_size,
+                                        )
+                                    {
+                                        (self.api.gst_mini_object_unref)(sample);
+                                        let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                                            width,
+                                            height,
+                                            chroma: ChromaMode::Nv12,
+                                            bt709,
+                                            y_plane: Vec::new(),
+                                            u_plane: Vec::new(),
+                                            v_plane: Vec::new(),
+                                            gpu_surface: None,
+                                        });
+                                        out.width = width;
+                                        out.height = height;
+                                        out.chroma = ChromaMode::Nv12;
+                                        out.bt709 = bt709;
+                                        out.y_plane.clear();
+                                        out.u_plane.clear();
+                                        out.v_plane.clear();
+                                        out.gpu_surface = Some(
+                                            crate::gpu_surface::GpuDecodedSurface::from_linux_dmabuf(
+                                                dmabuf_surf,
+                                            ),
+                                        );
+                                        return Ok(Some(out));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let w = width as usize;
             let h = height as usize;
             let y_tight = w * h;
@@ -796,24 +996,6 @@ impl GstHwDecoder {
                 return Ok(None);
             }
             let src = std::slice::from_raw_parts(map.data, map.size);
-
-            // Inspect optional GstVideoMeta for exact GPU-aligned plane offsets/strides.
-            let vmeta = self
-                .api
-                .gst_buffer_get_video_meta
-                .and_then(|f| {
-                    let p = f(out_buf);
-                    if p.is_null() {
-                        None
-                    } else {
-                        let m = &*p;
-                        if m.width == width && m.height == height && m.n_planes >= 2 {
-                            Some((m.n_planes, m.offset, m.stride))
-                        } else {
-                            None
-                        }
-                    }
-                });
 
             let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
                 width: 0,

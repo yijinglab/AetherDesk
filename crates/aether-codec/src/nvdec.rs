@@ -10,17 +10,77 @@
 
 use crate::nv12_layout::is_nv12_zero_poisoned;
 use crate::nvdec_ffi::{
-    CUcontext, CUdevice, CUvideodecoder, CUvideoparser, CUvideoctxlock, CudaRectI16,
-    CuvidPicParamsPrefix, NvdecApi, CUDA_MEMCPY2D, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_420,
-    CUDA_VIDEO_CHROMA_444, CUDA_VIDEO_CODEC_AV1, CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC,
-    CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_WEAVE, CUDA_VIDEO_SURFACE_NV12,
-    CUDA_VIDEO_SURFACE_YUV444, CUVIDDECODECAPS, CUVIDDECODECREATEINFO, CUVIDPARSERDISPINFO,
-    CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO, CUVIDSOURCEDATAPACKET,
-    CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
+    CUarray, CUcontext, CUdevice, CUgraphicsResource, CUvideodecoder, CUvideoparser,
+    CUvideoctxlock, CudaRectI16, CuvidPicParamsPrefix, NvdecApi, CUDA_MEMCPY2D, CUDA_SUCCESS,
+    CUDA_VIDEO_CHROMA_420, CUDA_VIDEO_CHROMA_444, CUDA_VIDEO_CODEC_AV1, CUDA_VIDEO_CODEC_H264,
+    CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_WEAVE,
+    CUDA_VIDEO_SURFACE_NV12, CUDA_VIDEO_SURFACE_YUV444, CUVIDDECODECAPS, CUVIDDECODECREATEINFO,
+    CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDPROCPARAMS, CUVIDRECONFIGUREDECODERINFO,
+    CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_ARRAY,
+    CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
 };
 use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use windows::{
+    core::Interface,
+    Win32::{
+        Foundation::LUID,
+        Graphics::{
+            Direct3D11::{
+                ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11ShaderResourceView,
+                ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_DEFAULT,
+            },
+            Dxgi::{
+                Common::{DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC},
+                IDXGIDevice,
+            },
+        },
+    },
+};
+
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Dual-plane `(R8_UNORM Y, R8G8_UNORM UV)` CUDA-registered D3D11 texture slot.
+/// Registering two separate single-plane textures instead of one `DXGI_FORMAT_NV12` resource
+/// avoids NVIDIA CUDA's single-subresource `cuGraphicsSubResourceGetMappedArray` limitation on
+/// planar NV12 textures while matching our HLSL presenter's 2-SRV layout (`tex_y`, `tex_u`) 1:1.
+struct CudaD3d11Slot {
+    tex_y: Arc<ID3D11Texture2D>,
+    tex_uv: Arc<ID3D11Texture2D>,
+    srv_y: ID3D11ShaderResourceView,
+    srv_uv: ID3D11ShaderResourceView,
+    reg_y: CUgraphicsResource,
+    reg_uv: CUgraphicsResource,
+    width: u32,
+    height: u32,
+}
+
+struct CudaD3d11InteropState {
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    multithread: Option<ID3D11Multithread>,
+    adapter_luid: LUID,
+    slots: Vec<CudaD3d11Slot>,
+}
+
+impl CudaD3d11InteropState {
+    unsafe fn unregister_all(&mut self, api: &'static NvdecApi) {
+        if let Some(unreg) = api.cuGraphicsUnregisterResource {
+            for slot in self.slots.drain(..) {
+                if !slot.reg_y.is_null() {
+                    let _ = unreg(slot.reg_y);
+                }
+                if !slot.reg_uv.is_null() {
+                    let _ = unreg(slot.reg_uv);
+                }
+            }
+        } else {
+            self.slots.clear();
+        }
+    }
+}
 
 static NVDEC_API: OnceLock<Result<NvdecApi, String>> = OnceLock::new();
 
@@ -46,6 +106,7 @@ struct ParserCallbackState {
     bit_depth_minus8: u32,
     bt709: bool,
     verified_good_frames: u32,
+    d3d11_interop: Option<CudaD3d11InteropState>,
     recycle: Option<DecodedYuvPlanes>,
     output: Option<DecodedYuvPlanes>,
     last_error: Option<String>,
@@ -285,6 +346,27 @@ unsafe fn map_and_copy_decoded_frame(
     }
 
     let uv_h = h / 2;
+    let uv_offset = (pitch as u64) * u64::from(state.coded_height);
+
+    // Release any recycled zero-copy surface BEFORE checking `Arc::strong_count == 1` on our ring.
+    if let Some(prev) = state.recycle.as_mut() {
+        prev.gpu_surface = None;
+    }
+
+    // True VRAM-to-VRAM CUDA-D3D11 Zero-Copy fast path on NVIDIA GPUs sharing the Viewport
+    // `ID3D11Device`: after frame #1 passes the Host canary, copy Y and UV planes directly in VRAM
+    // (`CU_MEMORYTYPE_DEVICE -> CU_MEMORYTYPE_ARRAY`) with ZERO PCIe D2H or H2D transfers!
+    if state.verified_good_frames >= 1
+        && state.d3d11_interop.is_some()
+        && crate::gpu_surface::gpu_zero_copy_allowed()
+    {
+        if let Some(out) = try_copy_nvdec_to_d3d11_vram(state, dev_ptr, pitch as usize, uv_offset) {
+            let _ = (state.api.cuvidUnmapVideoFrame64)(state.decoder, dev_ptr);
+            state.verified_good_frames = state.verified_good_frames.saturating_add(1);
+            state.output = Some(out);
+            return 1;
+        }
+    }
 
     let mut out = state.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
         width: state.width,
@@ -320,7 +402,6 @@ unsafe fn map_and_copy_decoded_frame(
     let rc_y = (state.api.cuMemcpy2D)(&copy_y);
 
     // Copy UV plane (GPU -> Host, immediately after coded_height rows of pitch)
-    let uv_offset = (pitch as u64) * u64::from(state.coded_height);
     let copy_uv = CUDA_MEMCPY2D {
         srcMemoryType: CU_MEMORYTYPE_DEVICE,
         srcDevice: dev_ptr + uv_offset,
@@ -351,6 +432,241 @@ unsafe fn map_and_copy_decoded_frame(
 
     state.output = Some(out);
     1
+}
+
+/// Performs pure VRAM-to-VRAM `cuMemcpy2D(DEVICE -> ARRAY)` from an NVDEC decoded frame into a
+/// 4-slot `(R8_UNORM Y, R8G8_UNORM UV)` D3D11 texture ring registered with CUDA on the shared
+/// Viewport render device. On any interop error, unregisters and disables interop cleanly so the
+/// caller falls back transparently to PCIe D2H `CUDA_MEMCPY2D`.
+unsafe fn try_copy_nvdec_to_d3d11_vram(
+    state: &mut ParserCallbackState,
+    dev_ptr: u64,
+    pitch: usize,
+    uv_offset: u64,
+) -> Option<DecodedYuvPlanes> {
+    let reg_fn = state.api.cuGraphicsD3D11RegisterResource?;
+    let unreg_fn = state.api.cuGraphicsUnregisterResource?;
+    let map_fn = state.api.cuGraphicsMapResources?;
+    let unmap_fn = state.api.cuGraphicsUnmapResources?;
+    let get_arr_fn = state.api.cuGraphicsSubResourceGetMappedArray?;
+
+    let w = state.width;
+    let h = state.height;
+    let cw = (w / 2).max(1);
+    let ch = (h / 2).max(1);
+
+    let interop = state.d3d11_interop.as_mut()?;
+
+    // Prune idle mismatched-resolution slots (unregistering CUDA resources first).
+    let mut i = 0usize;
+    while i < interop.slots.len() {
+        let s = &interop.slots[i];
+        let idle = Arc::strong_count(&s.tex_y) == 1 && Arc::strong_count(&s.tex_uv) == 1;
+        if idle && (s.width != w || s.height != h) {
+            let removed = interop.slots.remove(i);
+            if !removed.reg_y.is_null() {
+                let _ = unreg_fn(removed.reg_y);
+            }
+            if !removed.reg_uv.is_null() {
+                let _ = unreg_fn(removed.reg_uv);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut chosen = interop.slots.iter().position(|s| {
+        s.width == w
+            && s.height == h
+            && Arc::strong_count(&s.tex_y) == 1
+            && Arc::strong_count(&s.tex_uv) == 1
+    });
+
+    if chosen.is_none() && interop.slots.len() < 4 {
+        let y_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let uv_desc = D3D11_TEXTURE2D_DESC {
+            Width: cw,
+            Height: ch,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_y_opt: Option<ID3D11Texture2D> = None;
+        let mut tex_uv_opt: Option<ID3D11Texture2D> = None;
+        if interop
+            .d3d_device
+            .CreateTexture2D(&y_desc, None, Some(&mut tex_y_opt))
+            .is_err()
+            || interop
+                .d3d_device
+                .CreateTexture2D(&uv_desc, None, Some(&mut tex_uv_opt))
+                .is_err()
+        {
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        }
+        let (Some(tex_y), Some(tex_uv)) = (tex_y_opt, tex_uv_opt) else {
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        };
+        let Ok(srv_y) =
+            crate::gpu_surface::create_plane_srv(&interop.d3d_device, &tex_y, DXGI_FORMAT_R8_UNORM)
+        else {
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        };
+        let Ok(srv_uv) = crate::gpu_surface::create_plane_srv(
+            &interop.d3d_device,
+            &tex_uv,
+            DXGI_FORMAT_R8G8_UNORM,
+        ) else {
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        };
+        let mut reg_y: CUgraphicsResource = std::ptr::null_mut();
+        let mut reg_uv: CUgraphicsResource = std::ptr::null_mut();
+        // `flags = 0` (`CU_GRAPHICS_REGISTER_FLAGS_NONE`) works universally across all NVIDIA drivers.
+        let rc_ry = reg_fn(&mut reg_y, tex_y.as_raw(), 0);
+        if rc_ry != CUDA_SUCCESS || reg_y.is_null() {
+            tracing::warn!(
+                "cuGraphicsD3D11RegisterResource(Y) failed (CUresult={rc_ry}); falling back to NVDEC host copy"
+            );
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        }
+        let rc_ruv = reg_fn(&mut reg_uv, tex_uv.as_raw(), 0);
+        if rc_ruv != CUDA_SUCCESS || reg_uv.is_null() {
+            let _ = unreg_fn(reg_y);
+            tracing::warn!(
+                "cuGraphicsD3D11RegisterResource(UV) failed (CUresult={rc_ruv}); falling back to NVDEC host copy"
+            );
+            interop.unregister_all(state.api);
+            state.d3d11_interop = None;
+            return None;
+        }
+        interop.slots.push(CudaD3d11Slot {
+            tex_y: Arc::new(tex_y),
+            tex_uv: Arc::new(tex_uv),
+            srv_y,
+            srv_uv,
+            reg_y,
+            reg_uv,
+            width: w,
+            height: h,
+        });
+        chosen = Some(interop.slots.len() - 1);
+    }
+
+    let slot_idx = chosen?;
+    let slot = &interop.slots[slot_idx];
+    let mut resources = [slot.reg_y, slot.reg_uv];
+    if map_fn(2, resources.as_mut_ptr(), std::ptr::null_mut()) != CUDA_SUCCESS {
+        interop.unregister_all(state.api);
+        state.d3d11_interop = None;
+        return None;
+    }
+
+    let mut arr_y: CUarray = std::ptr::null_mut();
+    let mut arr_uv: CUarray = std::ptr::null_mut();
+    let ok_arr = get_arr_fn(&mut arr_y, slot.reg_y, 0, 0) == CUDA_SUCCESS
+        && get_arr_fn(&mut arr_uv, slot.reg_uv, 0, 0) == CUDA_SUCCESS
+        && !arr_y.is_null()
+        && !arr_uv.is_null();
+
+    let ok_copy = if ok_arr {
+        let copy_y = CUDA_MEMCPY2D {
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcDevice: dev_ptr,
+            srcPitch: pitch,
+            dstMemoryType: CU_MEMORYTYPE_ARRAY,
+            dstArray: arr_y,
+            WidthInBytes: w as usize,
+            Height: h as usize,
+            ..Default::default()
+        };
+        let copy_uv = CUDA_MEMCPY2D {
+            srcMemoryType: CU_MEMORYTYPE_DEVICE,
+            srcDevice: dev_ptr + uv_offset,
+            srcPitch: pitch,
+            dstMemoryType: CU_MEMORYTYPE_ARRAY,
+            dstArray: arr_uv,
+            WidthInBytes: w as usize,
+            Height: ch as usize,
+            ..Default::default()
+        };
+        (state.api.cuMemcpy2D)(&copy_y) == CUDA_SUCCESS
+            && (state.api.cuMemcpy2D)(&copy_uv) == CUDA_SUCCESS
+    } else {
+        false
+    };
+
+    let _ = unmap_fn(2, resources.as_mut_ptr(), std::ptr::null_mut());
+    if !ok_copy {
+        interop.unregister_all(state.api);
+        state.d3d11_interop = None;
+        return None;
+    }
+
+    let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_gpu_planes(
+        interop.d3d_device.clone(),
+        interop.d3d_context.clone(),
+        interop.multithread.clone(),
+        Arc::clone(&slot.tex_y),
+        Arc::clone(&slot.tex_uv),
+        slot.srv_y.clone(),
+        slot.srv_uv.clone(),
+        w,
+        h,
+        w,
+        h,
+        interop.adapter_luid,
+    );
+    let mut out = state.recycle.take().unwrap_or_else(|| DecodedYuvPlanes {
+        width: w,
+        height: h,
+        chroma: ChromaMode::Nv12,
+        bt709: state.bt709,
+        y_plane: Vec::new(),
+        u_plane: Vec::new(),
+        v_plane: Vec::new(),
+        gpu_surface: None,
+    });
+    out.width = w;
+    out.height = h;
+    out.chroma = ChromaMode::Nv12;
+    out.bt709 = state.bt709;
+    out.y_plane.clear();
+    out.u_plane.clear();
+    out.v_plane.clear();
+    out.gpu_surface = Some(surf);
+    Some(out)
 }
 
 unsafe extern "system" fn on_decode_picture(
@@ -400,6 +716,10 @@ impl Drop for NvdecDecoder {
         unsafe {
             let mut prev: CUcontext = std::ptr::null_mut();
             let pushed = (self.api.cuCtxPushCurrent)(self.ctx) == CUDA_SUCCESS;
+            if let Some(ref mut interop) = self.state.d3d11_interop {
+                interop.unregister_all(self.api);
+            }
+            self.state.d3d11_interop = None;
             if !self.parser.is_null() {
                 let _ = (self.api.cuvidDestroyVideoParser)(self.parser);
             }
@@ -565,10 +885,87 @@ impl NvdecDecoder {
         Err(last_err)
     }
 
+    /// Attempts to resolve the CUDA device corresponding to the active shared Windows D3D11
+    /// render device when the render device is an NVIDIA GPU (`VendorId == 0x10DE`), enabling
+    /// true VRAM-to-VRAM CUDA-D3D11 zero-copy NVDEC presentation.
+    unsafe fn try_select_shared_d3d11_cuda_device(
+        api: &'static NvdecApi,
+        codec: VideoCodec,
+    ) -> Option<(CUdevice, CUcontext, CudaD3d11InteropState)> {
+        let get_d3d11_dev = api.cuD3D11GetDevice?;
+        api.cuGraphicsD3D11RegisterResource?;
+        api.cuGraphicsUnregisterResource?;
+        api.cuGraphicsMapResources?;
+        api.cuGraphicsUnmapResources?;
+        api.cuGraphicsSubResourceGetMappedArray?;
+
+        let shared = crate::gpu_surface::get_shared_d3d11_render_device()?;
+        if shared.vendor_id != NVIDIA_VENDOR_ID {
+            return None;
+        }
+        let dxgi_dev: IDXGIDevice = shared.device.cast().ok()?;
+        let adapter = dxgi_dev.GetAdapter().ok()?;
+        let mut cu_dev: CUdevice = 0;
+        if get_d3d11_dev(&mut cu_dev, adapter.as_raw()) != CUDA_SUCCESS {
+            return None;
+        }
+        let mut ctx: CUcontext = std::ptr::null_mut();
+        if (api.cuDevicePrimaryCtxRetain)(&mut ctx, cu_dev) != CUDA_SUCCESS || ctx.is_null() {
+            return None;
+        }
+        if let Some(get_caps) = api.cuvidGetDecoderCaps {
+            let cuda_codec = match codec {
+                VideoCodec::H264 => CUDA_VIDEO_CODEC_H264,
+                VideoCodec::Hevc => CUDA_VIDEO_CODEC_HEVC,
+                VideoCodec::Av1 => CUDA_VIDEO_CODEC_AV1,
+            };
+            let mut prev: CUcontext = std::ptr::null_mut();
+            let supported = if (api.cuCtxPushCurrent)(ctx) == CUDA_SUCCESS {
+                let mut caps = CUVIDDECODECAPS {
+                    eCodecType: cuda_codec,
+                    eChromaFormat: CUDA_VIDEO_CHROMA_420,
+                    nBitDepthMinus8: 0,
+                    ..Default::default()
+                };
+                let ok = get_caps(&mut caps) == CUDA_SUCCESS && caps.bIsSupported != 0;
+                let _ = (api.cuCtxPopCurrent)(&mut prev);
+                ok
+            } else {
+                false
+            };
+            if !supported {
+                let _ = (api.cuDevicePrimaryCtxRelease)(cu_dev);
+                return None;
+            }
+        }
+        Some((
+            cu_dev,
+            ctx,
+            CudaD3d11InteropState {
+                d3d_device: shared.device,
+                d3d_context: shared.context,
+                multithread: shared.multithread,
+                adapter_luid: shared.adapter_luid,
+                slots: Vec::with_capacity(4),
+            },
+        ))
+    }
+
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
         let api = get_nvdec_api()?;
         unsafe {
-            let (device, ctx) = Self::select_capable_cuda_device(api, codec)?;
+            let (device, ctx, d3d11_interop) =
+                if let Some((d, c, interop)) = Self::try_select_shared_d3d11_cuda_device(api, codec)
+                {
+                    tracing::info!(
+                        "NVDEC {} bound to shared D3D11 NVIDIA render adapter (VRAM zero-copy ready)",
+                        codec.label()
+                    );
+                    (d, c, Some(interop))
+                } else {
+                    let (d, c) = Self::select_capable_cuda_device(api, codec)?;
+                    (d, c, None)
+                };
             let mut prev: CUcontext = std::ptr::null_mut();
             let rc = (api.cuCtxPushCurrent)(ctx);
             if rc != CUDA_SUCCESS {
@@ -599,6 +996,7 @@ impl NvdecDecoder {
                 bit_depth_minus8: 0,
                 bt709: true,
                 verified_good_frames: 0,
+                d3d11_interop,
                 recycle: None,
                 output: None,
                 last_error: None,

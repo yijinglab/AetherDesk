@@ -1372,6 +1372,15 @@ pub struct AmfDecoder {
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     multithread: Option<ID3D11Multithread>,
+    shared_adapter_luid: Option<windows::Win32::Foundation::LUID>,
+    /// 4-slot true VRAM zero-copy NV12 texture + cached SRV ring on the shared render device.
+    gpu_srv_ring: Vec<(
+        std::sync::Arc<ID3D11Texture2D>,
+        windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+        windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+        u32,
+        u32,
+    )>,
     /// Cached 2-slot ping-pong linear NV12 staging textures matching `(desc.Width, desc.Height)`
     /// 1:1 so WDDM never stalls `CopyResource` waiting for the prior frame's `Unmap` fence.
     staging_nv12: [Option<(ID3D11Texture2D, u32, u32)>; 2],
@@ -1403,6 +1412,7 @@ impl Drop for AmfDecoder {
             }
             {
                 let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+                self.gpu_srv_ring.clear();
                 self.staging_nv12 = [None, None];
                 self.staging_cursor = 0;
                 self.verified_good_frames = 0;
@@ -1494,7 +1504,19 @@ impl AmfDecoder {
     pub fn new(codec: VideoCodec) -> Result<Self, String> {
         let rt = get_amf_runtime()?;
         unsafe {
-            let (d3d_device, d3d_context, multithread) = create_amd_decoder_d3d11_device()?;
+            let (d3d_device, d3d_context, multithread, shared_adapter_luid) =
+                match crate::gpu_surface::get_shared_d3d11_render_device() {
+                    Some(shared) if shared.vendor_id == AMD_VENDOR_ID => (
+                        shared.device,
+                        shared.context,
+                        shared.multithread,
+                        Some(shared.adapter_luid),
+                    ),
+                    _ => {
+                        let (dev, ctx, mt) = create_amd_decoder_d3d11_device()?;
+                        (dev, ctx, mt, None)
+                    }
+                };
             let mut context: *mut AMFContext = std::ptr::null_mut();
             let rc = ((*(*rt.factory).pVtbl).CreateContext)(rt.factory, &mut context);
             if rc != AMF_OK || context.is_null() {
@@ -1521,6 +1543,8 @@ impl AmfDecoder {
                 d3d_device,
                 d3d_context,
                 multithread,
+                shared_adapter_luid,
+                gpu_srv_ring: Vec::with_capacity(4),
                 staging_nv12: [None, None],
                 staging_cursor: 0,
                 verified_good_frames: 0,
@@ -1671,6 +1695,7 @@ impl AmfDecoder {
             // Flush D3D11 Immediate Context's Deferred Destruction Queue atomically under
             // `AMFDX11Locker` (`LockDX11`) + `ID3D11Multithread` right after releasing old AMF DPB & staging textures.
             let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+            self.gpu_srv_ring.clear();
             self.staging_nv12 = [None, None];
             self.staging_cursor = 0;
             self.verified_good_frames = 0;
@@ -1786,6 +1811,7 @@ impl AmfDecoder {
                 {
                     let _lock =
                         AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+                    self.gpu_srv_ring.clear();
                     self.staging_nv12 = [None, None];
                     self.staging_cursor = 0;
                     self.verified_good_frames = 0;
@@ -1846,8 +1872,11 @@ impl AmfDecoder {
         req_w: u32,
         req_h: u32,
         bt709: bool,
-        recycle: Option<DecodedYuvPlanes>,
+        mut recycle: Option<DecodedYuvPlanes>,
     ) -> Option<Result<DecodedYuvPlanes, String>> {
+        if let Some(prev) = recycle.as_mut() {
+            prev.gpu_surface = None;
+        }
         if ((*(*surf).pVtbl).GetMemoryType)(surf) != AMF_MEMORY_DX11 {
             return None;
         }
@@ -1886,9 +1915,144 @@ impl AmfDecoder {
             subresource = (idx_var.value.int64_val as u32).min(desc.ArraySize.max(1) - 1);
         }
 
+        let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
+
+        // True GPU-to-GPU VRAM Zero-Copy fast path on shared AMD render `ID3D11Device`:
+        // once 2 canary frames verify clean NV12 with `zero_uv_rows == 0`, copy VCN's decoded
+        // texture straight into a 4-slot `D3D11_USAGE_DEFAULT | BIND_SHADER_RESOURCE` NV12 VRAM
+        // ring and bind cached SRVs directly in `aether-render::win_d3d11` (0 staging, 0 Map).
+        if self.verified_good_frames >= 2
+            && self.cached_zero_uv_rows == Some(0)
+            && self.shared_adapter_luid.is_some()
+            && crate::gpu_surface::gpu_zero_copy_allowed()
+        {
+            let before_gpu = self.gpu_srv_ring.len();
+            self.gpu_srv_ring.retain(|(t, _, _, sw, sh)| {
+                std::sync::Arc::strong_count(t) > 1 || (*sw == desc.Width && *sh == desc.Height)
+            });
+            if self.gpu_srv_ring.len() != before_gpu {
+                self.d3d_context.Flush();
+            }
+            let mut gpu_idx = self.gpu_srv_ring.iter().position(|(t, _, _, sw, sh)| {
+                *sw == desc.Width && *sh == desc.Height && std::sync::Arc::strong_count(t) == 1
+            });
+            if gpu_idx.is_none() && self.gpu_srv_ring.len() < 4 {
+                let gpu_desc = D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                if self
+                    .d3d_device
+                    .CreateTexture2D(&gpu_desc, None, Some(&mut tex))
+                    .is_ok()
+                {
+                    if let Some(created) = tex {
+                        if let Ok((srv_y, srv_uv)) =
+                            crate::gpu_surface::create_nv12_srvs(&self.d3d_device, &created)
+                        {
+                            self.gpu_srv_ring.push((
+                                std::sync::Arc::new(created),
+                                srv_y,
+                                srv_uv,
+                                desc.Width,
+                                desc.Height,
+                            ));
+                            gpu_idx = Some(self.gpu_srv_ring.len() - 1);
+                        }
+                    }
+                }
+            }
+            if let Some(idx) = gpu_idx {
+                let (tex_arc, srv_y, srv_uv, tw, th) = {
+                    let slot = &self.gpu_srv_ring[idx];
+                    (
+                        std::sync::Arc::clone(&slot.0),
+                        slot.1.clone(),
+                        slot.2.clone(),
+                        slot.3,
+                        slot.4,
+                    )
+                };
+                if let (Ok(dst_res), Ok(src_res)) = (
+                    tex_arc.as_ref().cast::<ID3D11Resource>(),
+                    src_tex.cast::<ID3D11Resource>(),
+                ) {
+                    if desc.ArraySize <= 1 && desc.MipLevels <= 1 && subresource == 0 {
+                        self.d3d_context.CopyResource(&dst_res, &src_res);
+                    } else {
+                        let src_box = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: tw,
+                            bottom: th,
+                            back: 1,
+                        };
+                        self.d3d_context.CopySubresourceRegion(
+                            &dst_res,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &src_res,
+                            subresource,
+                            Some(&src_box),
+                        );
+                    }
+                    self.d3d_context.Flush();
+                    let disp_w = ((if req_w >= 2 { req_w.min(tw) } else { tw }) & !1).max(2);
+                    let disp_h = ((if req_h >= 2 { req_h.min(th) } else { th }) & !1).max(2);
+                    let gpu_surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_gpu_nv12(
+                        self.d3d_device.clone(),
+                        self.d3d_context.clone(),
+                        self.multithread.clone(),
+                        None,
+                        tex_arc,
+                        srv_y,
+                        srv_uv,
+                        disp_w,
+                        disp_h,
+                        tw,
+                        th,
+                        self.shared_adapter_luid.unwrap(),
+                    );
+                    let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                        width: disp_w,
+                        height: disp_h,
+                        chroma: ChromaMode::Nv12,
+                        bt709,
+                        y_plane: Vec::new(),
+                        u_plane: Vec::new(),
+                        v_plane: Vec::new(),
+                        gpu_surface: None,
+                    });
+                    out.width = disp_w;
+                    out.height = disp_h;
+                    out.chroma = ChromaMode::Nv12;
+                    out.bt709 = bt709;
+                    out.y_plane.clear();
+                    out.u_plane.clear();
+                    out.v_plane.clear();
+                    out.gpu_surface = Some(gpu_surf);
+                    return Some(Ok(out));
+                }
+            }
+        }
+
         let slot_idx = self.staging_cursor & 1;
         self.staging_cursor = self.staging_cursor.wrapping_add(1);
-        let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
         let need_staging = !matches!(
             self.staging_nv12[slot_idx],
             Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height

@@ -1860,6 +1860,33 @@ fn read_portal_virtual_requested_mode() -> Option<(u32, u32, u32)> {
     Some((w, h, hz))
 }
 
+const GST_MAP_READ: c_int = 1;
+
+#[repr(C)]
+struct GstMapInfo {
+    memory: *mut c_void,
+    flags: c_int,
+    data: *mut u8,
+    size: usize,
+    maxsize: usize,
+    user_data: [*mut c_void; 4],
+    _gst_reserved: [*mut c_void; 4],
+}
+
+impl Default for GstMapInfo {
+    fn default() -> Self {
+        Self {
+            memory: ptr::null_mut(),
+            flags: 0,
+            data: ptr::null_mut(),
+            size: 0,
+            maxsize: 0,
+            user_data: [ptr::null_mut(); 4],
+            _gst_reserved: [ptr::null_mut(); 4],
+        }
+    }
+}
+
 struct GstPipewireApi {
     _gst: *mut c_void,
     _app: *mut c_void,
@@ -1878,6 +1905,8 @@ struct GstPipewireApi {
     gst_structure_get_int: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_int) -> c_int,
     gst_buffer_get_size: unsafe extern "C" fn(*mut c_void) -> usize,
     gst_buffer_extract: unsafe extern "C" fn(*mut c_void, usize, *mut c_void, usize) -> usize,
+    gst_buffer_map: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo, c_int) -> c_int,
+    gst_buffer_unmap: unsafe extern "C" fn(*mut c_void, *mut GstMapInfo),
     gst_object_unref: unsafe extern "C" fn(*mut c_void),
     gst_mini_object_unref: unsafe extern "C" fn(*mut c_void),
     g_error_free: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -1951,6 +1980,8 @@ impl GstPipewireApi {
                 gst_structure_get_int: sym!(gst, "gst_structure_get_int"),
                 gst_buffer_get_size: sym!(gst, "gst_buffer_get_size"),
                 gst_buffer_extract: sym!(gst, "gst_buffer_extract"),
+                gst_buffer_map: sym!(gst, "gst_buffer_map"),
+                gst_buffer_unmap: sym!(gst, "gst_buffer_unmap"),
                 gst_object_unref: sym!(gst, "gst_object_unref"),
                 gst_mini_object_unref: sym!(gst, "gst_mini_object_unref"),
                 g_error_free,
@@ -2001,13 +2032,19 @@ impl PortalPipewireCapturer {
         preferred_mode: Option<(u32, u32, u32)>,
     ) -> anyhow::Result<(*mut c_void, *mut c_void, *mut c_void)> {
         // Avoid `videorate drop-only=true` which chokes on Niri/GNOME/KDE's `framerate=0/1`
-        // damage-driven PipeWire screencasts. Prefer explicit system-memory SHM (`video/x-raw`),
-        // then fall back to GPU DMABuf download (`glupload ! glcolorconvert ! gldownload`) if the
-        // compositor/driver only offers DMABuf buffers.
-        let mut candidates = Vec::with_capacity(5);
+        // damage-driven PipeWire screencasts. First negotiate direct `BGRA`/`BGRx` WITHOUT CPU
+        // `videoconvert` (eliminating an entire 33 MB/frame 4K copy), then fall back to
+        // `videoconvert` or GPU DMABuf download (`glupload ! glcolorconvert ! gldownload`).
+        let mut candidates = Vec::with_capacity(9);
         if let Some((w, h, hz)) = preferred_mode {
             // Negotiating explicit `width x height @ fps` caps tells KDE Plasma 6.5+/6.8+ KWin
             // and GNOME Mutter's VIRTUAL ScreenCast producer what size to assign the virtual display.
+            candidates.push(format!(
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw,format={{BGRA,BGRx}},width={w},height={h},framerate={hz}/1 ! appsink name=sink max-buffers=1 drop=true sync=false"
+            ));
+            candidates.push(format!(
+                "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw,format={{BGRA,BGRx}},width={w},height={h} ! appsink name=sink max-buffers=1 drop=true sync=false"
+            ));
             candidates.push(format!(
                 "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw,width={w},height={h},framerate={hz}/1 ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
             ));
@@ -2015,6 +2052,12 @@ impl PortalPipewireCapturer {
                 "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw,width={w},height={h} ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
             ));
         }
+        candidates.push(format!(
+            "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw,format={{BGRA,BGRx}} ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ));
+        candidates.push(format!(
+            "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true ! video/x-raw,format={{BGRA,BGRx}} ! appsink name=sink max-buffers=1 drop=true sync=false"
+        ));
         candidates.push(format!(
             "pipewiresrc fd={raw_fd} path={node_id} do-timestamp=true keepalive-time=1000 ! video/x-raw ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false"
         ));
@@ -2372,50 +2415,66 @@ impl PortalPipewireCapturer {
             let dst_stride = even_w * 4;
             let need = dst_stride * even_h;
             let frame_opt = if !buf.is_null() && need > 0 {
-                let sz = (self.api.gst_buffer_get_size)(buf);
-                let src_stride = (raw_w as usize) * 4;
-                if raw_w == self.width && raw_h == self.height && sz >= need {
-                    let mut raw = vec![0u8; need];
-                    (self.api.gst_buffer_extract)(buf, 0, raw.as_mut_ptr() as *mut c_void, need);
-                    let dirty_area_permille = self
-                        .dirty_tracker
-                        .compute_bgra_dirty_permille(&raw, self.width, self.height, dst_stride)
-                        .max(1);
-                    Some(CapturedDesktopFrame {
-                        width: self.width,
-                        height: self.height,
-                        stride: dst_stride,
-                        bgra_bytes: Bytes::from(raw),
-                        captured_at: Instant::now(),
-                        timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                        dirty_area_permille,
-                    })
-                } else if src_stride >= dst_stride && sz >= src_stride * even_h {
-                    let mut tmp = vec![0u8; src_stride * even_h];
-                    (self.api.gst_buffer_extract)(
-                        buf,
-                        0,
-                        tmp.as_mut_ptr() as *mut c_void,
-                        tmp.len(),
-                    );
-                    let mut raw = vec![0u8; need];
-                    for r in 0..even_h {
-                        raw[r * dst_stride..(r + 1) * dst_stride]
-                            .copy_from_slice(&tmp[r * src_stride..r * src_stride + dst_stride]);
-                    }
-                    let dirty_area_permille = self
-                        .dirty_tracker
-                        .compute_bgra_dirty_permille(&raw, self.width, self.height, dst_stride)
-                        .max(1);
-                    Some(CapturedDesktopFrame {
-                        width: self.width,
-                        height: self.height,
-                        stride: dst_stride,
-                        bgra_bytes: Bytes::from(raw),
-                        captured_at: Instant::now(),
-                        timestamp_us: self.started_at.elapsed().as_micros() as u64,
-                        dirty_area_permille,
-                    })
+                let mut map = GstMapInfo::default();
+                if (self.api.gst_buffer_map)(buf, &mut map, GST_MAP_READ) != 0 {
+                    let out = if !map.data.is_null() {
+                        let mapped = std::slice::from_raw_parts(map.data, map.size);
+                        let src_stride = (raw_w as usize) * 4;
+                        if raw_w == self.width && raw_h == self.height && mapped.len() >= need {
+                            let dirty_area_permille = self
+                                .dirty_tracker
+                                .compute_bgra_dirty_permille(
+                                    &mapped[..need],
+                                    self.width,
+                                    self.height,
+                                    dst_stride,
+                                )
+                                .max(1);
+                            let mut raw = Vec::with_capacity(need);
+                            raw.extend_from_slice(&mapped[..need]);
+                            Some(CapturedDesktopFrame {
+                                width: self.width,
+                                height: self.height,
+                                stride: dst_stride,
+                                bgra_bytes: Bytes::from(raw),
+                                captured_at: Instant::now(),
+                                timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                                dirty_area_permille,
+                            })
+                        } else if src_stride >= dst_stride && mapped.len() >= src_stride * even_h {
+                            // Single-pass row crop straight out of mapped GstBuffer (0 intermediate `tmp` Vec).
+                            let mut raw = vec![0u8; need];
+                            for r in 0..even_h {
+                                raw[r * dst_stride..(r + 1) * dst_stride].copy_from_slice(
+                                    &mapped[r * src_stride..r * src_stride + dst_stride],
+                                );
+                            }
+                            let dirty_area_permille = self
+                                .dirty_tracker
+                                .compute_bgra_dirty_permille(
+                                    &raw,
+                                    self.width,
+                                    self.height,
+                                    dst_stride,
+                                )
+                                .max(1);
+                            Some(CapturedDesktopFrame {
+                                width: self.width,
+                                height: self.height,
+                                stride: dst_stride,
+                                bgra_bytes: Bytes::from(raw),
+                                captured_at: Instant::now(),
+                                timestamp_us: self.started_at.elapsed().as_micros() as u64,
+                                dirty_area_permille,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (self.api.gst_buffer_unmap)(buf, &mut map);
+                    out
                 } else {
                     None
                 }
