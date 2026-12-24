@@ -1,4 +1,4 @@
-//! Shadow-mode keyframe (IDR) request arbiter (Phase 3 / 06-phase3-design-keyframe-arbitration.md).
+//! Keyframe (IDR) request arbiter (Phase 3 / 06-phase3-design-keyframe-arbitration.md).
 //!
 //! This is pure logic driven entirely by caller-supplied timestamps and sequence numbers, so it
 //! is deterministic in unit tests and carries no I/O, locking policy, or thread affinity of its
@@ -7,12 +7,14 @@
 //!
 //! # What this is for right now
 //!
-//! Per the design doc's phased plan (§4, stage A), this module is wired up in **shadow mode**
-//! only: every real keyframe-request call site also calls [`KeyframeArbiter::observe_request`],
-//! but the boolean it returns is only logged/counted, never used to actually withhold a real
-//! `force_keyframe` bit. The goal of this stage is to get a real-traffic baseline of how many
-//! "repeated IDR" events the arbiter's rules *would* have suppressed, before anyone decides
-//! whether to let it actually drive behavior (stage C/D).
+//! Per the design doc's phased plan (§4), every real keyframe-request call site in
+//! `presenter.rs`'s `ctrl_task` calls [`KeyframeArbiter::observe_request`] unconditionally
+//! (stage A, shipped in Layer 2): the `would_suppress` verdict is counted, but by default nothing
+//! real reads it. [`keyframe_arbiter_enabled`] (`AETHER_KF_ARBITER=1`, default off) is stage C:
+//! it lets the arbiter's verdict actually replace the ad-hoc RTT-only cooldown that was the one
+//! PLI call site's *only* defense against repeated IDRs before this module existed. Every other
+//! request source (stall recovery, fast-path-ready, capture epoch, ...) still only observes --
+//! stage D (letting the arbiter drive those too) is unstarted, gated on real data from stage C.
 //!
 //! # Causality rule (why sequence numbers, not just timers)
 //!
@@ -40,6 +42,21 @@
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+/// Phase 3 A2 (design doc §4 stage C): `AETHER_KF_ARBITER=1` lets [`KeyframeArbiter::observe_request`]'s
+/// `would_suppress` verdict actually withhold the real PLI-driven `force_keyframe` bit in
+/// `presenter.rs`'s `ctrl_task`, instead of only being counted in shadow mode. Default OFF, for
+/// the same reason `aether_net::path_policy::path_arbiter_enabled` defaults off: this module has
+/// been running in shadow mode only since Layer 2, so there is no real-session baseline yet for
+/// how often its rules would actually suppress a PLI compared to the ad-hoc RTT-only cooldown it
+/// would replace. Every other request source (stall recovery, fast-path-ready, capture epoch,
+/// ...) is unaffected either way -- this flag only changes the one PLI call site that already had
+/// an existing real cooldown to compare against.
+pub fn keyframe_arbiter_enabled() -> bool {
+    std::env::var("AETHER_KF_ARBITER")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
 
 /// Why a keyframe was requested. Maps to the design doc's source table (§1.2); sources that
 /// funnel through the same presenter.rs call site collapse to one reason here (e.g. every

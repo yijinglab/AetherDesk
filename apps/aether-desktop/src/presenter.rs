@@ -7,8 +7,9 @@ use aether_input::{
     LazyFileRangeReader,
 };
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, KeyframeArbiter,
-    KeyframeReason, KeyframeRequestParams, NetworkTier, ShardRetransmitCache, WindowedMin,
+    keyframe_arbiter_enabled, packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate,
+    KeyframeArbiter, KeyframeReason, KeyframeRequestParams, NetworkTier, ShardRetransmitCache,
+    WindowedMin,
 };
 use aether_net::{
     clipboard_lazy::{
@@ -1268,6 +1269,16 @@ pub async fn serve_authenticated_peer(
                     queuing_delay_us,
                     request_keyframe,
                 } => {
+                    // Phase 3 A2: age out an in-flight keyframe whose deadline has already
+                    // passed before anything else below looks at `self.state`. Without this, a
+                    // fully-lost keyframe on an otherwise-silent static desktop would leave every
+                    // subsequent stale (Advisory-class) PLI suppressed forever -- `Advisory`'s own
+                    // branch intentionally relies on an external `poll_deadline` caller to resolve
+                    // this instead of re-checking the deadline itself (see the arbiter's own
+                    // `stale_pli_suppressed_until_deadline_then_accepted_once` test). Runs on
+                    // every feedback, including ones skipped by the early `continue` below, so a
+                    // steady stream of stale feedback can't itself starve the deadline check.
+                    keyframe_arbiter_ctrl.lock().poll_deadline(Instant::now());
                     if highest_frame_seq < highest_processed_fb_seq && !request_keyframe {
                         continue;
                     }
@@ -1627,16 +1638,12 @@ pub async fn serve_authenticated_peer(
                         let idr_already_in_flight = idr_seq > pli_seq
                             && idr_us > 0
                             && now_idr_us.saturating_sub(idr_us) < cooldown_us;
-                        if !idr_already_in_flight {
-                            guard.force_keyframe = true;
-                        }
-                        // Phase 3 T2 shadow mode: record what the arbiter's own rules would have
-                        // decided for this same PLI. Purely observational -- `would_suppress` is
-                        // only counted, never used to withhold `force_keyframe` above.
+                        // Phase 3 T2/A2: always ask the arbiter what it would have decided for
+                        // this same PLI (T2 shadow-mode observation, unconditional since Layer 2).
                         let frame_interval = Duration::from_secs_f64(
                             1.0 / f64::from(guard.decision.max_fps.max(1)),
                         );
-                        keyframe_arbiter_ctrl.lock().observe_request(
+                        let arbiter_decision = keyframe_arbiter_ctrl.lock().observe_request(
                             KeyframeReason::Pli,
                             KeyframeRequestParams {
                                 now: Instant::now(),
@@ -1644,6 +1651,20 @@ pub async fn serve_authenticated_peer(
                                 frame_interval,
                             },
                         );
+                        // Phase 3 A2 (design doc §4 stage C), `AETHER_KF_ARBITER=1`, default off
+                        // (see `keyframe_arbiter_enabled`'s doc comment): let the arbiter's
+                        // sequence-causality rules actually decide instead of the ad-hoc
+                        // RTT-only cooldown above. Both are always computed either way, so
+                        // flipping the flag never changes anything except which one gets read
+                        // here.
+                        let suppress = if keyframe_arbiter_enabled() {
+                            arbiter_decision.would_suppress
+                        } else {
+                            idr_already_in_flight
+                        };
+                        if !suppress {
+                            guard.force_keyframe = true;
+                        }
                     }
                 }
                 ControlMessage::Ping { sent_ts_us } => {
@@ -4791,6 +4812,7 @@ pub async fn serve_authenticated_peer(
                     kf_requests_by_reason = ?kf_counters.requests_by_reason,
                     kf_suppressed_by_reason = ?kf_counters.suppressed_by_reason,
                     kf_resolutions = ?kf_counters.resolutions,
+                    kf_arbiter_enabled = keyframe_arbiter_enabled(),
                     "host pipeline telemetry"
                 );
                 if privacy_enc.lock().take_emergency_unlocked() {
