@@ -1,5 +1,5 @@
-//! Unified path classification, scoring, and an opt-in Host path arbiter (Phase 3 A1,
-//! `05-phase3-design-network-path-unification.md` task 1).
+//! Unified path classification, scoring, and an opt-in Host path arbiter (Phase 3 A1/A3,
+//! `05-phase3-design-network-path-unification.md` tasks 1 and 2).
 //!
 //! Everything here is pure and caller-timed (`Instant`/`Duration` passed in, never read from the
 //! system clock directly), so it is deterministic in unit tests.
@@ -9,28 +9,31 @@
 //! The design doc's §2.6 migration table calls for turning the existing `is_fast_direct_path` /
 //! `should_prefer_quic_direct` (`lib.rs`) and `should_promote_direct_over_relay` /
 //! `should_keep_direct_over_relay` / `route_cost_us` (`udp_fastpath.rs`) into thin wrappers that
-//! delegate here. **This module does not do that yet.** Those five functions drive every
-//! session's always-on path selection today; this module's own bias constants are deliberately a
-//! new "middle ground" (§2.4) that has no real-traffic telemetry behind it yet. Rewriting
-//! always-on logic to match a not-yet-validated new formula is strictly riskier than adding this
-//! module as new, independently unit-tested code that only the opt-in [`PathArbiter`] (gated
-//! behind `AETHER_PATH_ARBITER`, default off -- see [`path_arbiter_enabled`]) reads. The existing
-//! five functions keep driving real traffic unchanged whether or not the flag is on. Turning them
-//! into wrappers over this module is a deliberate follow-up once the arbiter has bake time; see
-//! `09-phase3-master-synthesis.md`.
+//! delegate here. **This module does not do that.** Those five functions drive every session's
+//! always-on path selection; this module's own bias constants are deliberately a new "middle
+//! ground" (§2.4) with no real-traffic telemetry behind them. Rewriting always-on logic to match
+//! a formula with no production history is strictly riskier than keeping those five functions
+//! exactly as they are and instead letting `presenter.rs`'s three real call sites (the negotiator
+//! and the encode loop) each independently choose, behind `AETHER_PATH_ARBITER` (default off --
+//! see [`path_arbiter_enabled`]), between their existing RTT-based result and this module's
+//! `PathArbiter`. With the flag off, every one of those call sites is byte-for-byte what it was
+//! before this module existed.
 //!
-//! # What this does cover
+//! # What this does cover, and what's wired to a real call site
 //!
-//! - [`PathClass`]: the single definition of "is this a true LAN / low-RTT direct path", used by
-//!   the arbiter and meant to eventually replace the scattered 5/8/12/15/20/25/35 ms thresholds
-//!   the design doc's §0 point 1 found spread across the codebase (not yet wired to those call
-//!   sites in this stage).
-//! - [`PathArbiter`]: a single stateful decision engine that would replace the Host side's
-//!   `should_prefer_quic_direct` polling (`presenter.rs` negotiator) and the ad-hoc "switch now"
-//!   edges in the encode loop, with a minimum dwell time, hysteresis, an emergency bypass, and a
-//!   short memory of recently-abandoned carriers so the same carrier doesn't immediately win back
-//!   a fight it just lost (design doc §2.4-2.5, §3.3 "震荡" analysis). Not yet wired to any real
-//!   call site in this stage -- see the stage table in `09-phase3-master-synthesis.md`.
+//! - [`PathClass`]: the single definition of "is this a true LAN / low-RTT direct path". Not yet
+//!   wired to the scattered 5/8/12/15/20/25/35 ms thresholds the design doc's §0 point 1 found
+//!   elsewhere in the codebase (C1/C2/C3/A8 in §1.2's table) -- those are unchanged.
+//! - [`PathArbiter`]: a single stateful decision engine with a minimum dwell time, hysteresis, an
+//!   emergency bypass, and a short memory of recently-abandoned carriers so the same carrier
+//!   doesn't immediately win back a fight it just lost (design doc §2.4-2.5, §3.3 "震荡"
+//!   analysis). `presenter.rs`'s `ctrl_task` is the sole writer (calls [`PathArbiter::decide`]
+//!   once per feedback tick); behind the flag, the negotiator (A3a/A3b: whether the fast path
+//!   should even exist right now) and the encode loop (A3e: which carrier serves each frame) are
+//!   readers of [`PathArbiter::current`]. `ctrl_task`'s own `is_direct`/`mode_label`/`xdp_active`
+//!   reporting (A3c), the two NACK entry points (A3d), cursor/audio senders, `udp_fastpath.rs`'s
+//!   internal direct-vs-relay promotion (A4-A6), the Viewer's own NACK/HUD logic (A3f/A8), and
+//!   tier classification (C1) are not wired to this module yet -- each is its own follow-up pass.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

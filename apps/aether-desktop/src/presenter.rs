@@ -319,6 +319,14 @@ pub async fn serve_authenticated_peer(
     // cooldown above is still what actually drives behavior). Kept in its own lock, never nested
     // with `shared_cfg`'s, per the design doc's "two short critical sections, never nested" rule.
     let keyframe_arbiter = Arc::new(Mutex::new(KeyframeArbiter::new()));
+    // Phase 3 A1 (path_policy.rs module doc) / A3 stage 1-3: the unified path arbiter. `ctrl_task`
+    // is the sole writer (calls `decide()` once per feedback tick, already gathering the same
+    // QUIC/fast-path stats the real per-call-site decisions use); the `udp_fp_negotiator` task
+    // and the encode loop are readers of its `current()` carrier. Lazily created on the first
+    // feedback that has at least one candidate, since `PathArbiter::new` needs an initial
+    // carrier. Kept in its own lock, never nested with `shared_cfg`'s or `keyframe_arbiter`'s.
+    let path_arbiter: Arc<Mutex<Option<aether_net::path_policy::PathArbiter>>> =
+        Arc::new(Mutex::new(None));
     let capture_wake = Arc::new(CaptureWakeSignal::new());
     // Phase 1.1 (04-F1): `RequestVideoPipelineRestart` false-positive guard. These are the
     // Host-side ground truth the Viewer cannot see on its own: `capture_last_ok_us` /
@@ -453,6 +461,7 @@ pub async fn serve_authenticated_peer(
         let fp_slot = udp_fastpath.clone();
         let xdp_loss_trip_fp = xdp_severe_loss_trip.clone();
         let live_loss_fp = live_loss_permille.clone();
+        let path_arbiter_fp = path_arbiter.clone();
         let alloc_slot = allocated_udp_session.clone();
         let fp_input_tx = input_frame_tx.clone();
         let fp_fb_tx = fb_dgram_tx.clone();
@@ -518,7 +527,20 @@ pub async fn serve_authenticated_peer(
                         "UDP fast-path negotiator: QUIC-direct-clean state changed"
                     );
                 }
-                if quic_direct_clean {
+                // Phase 3 A3 stage 1-3 (05-phase3-design doc §2.8 "懒拆除" / §3.3 新障碍),
+                // `AETHER_PATH_ARBITER=1`, default off: this is 方案B's core existence-level
+                // change. The raw RTT-based `quic_direct_clean` above is still computed and
+                // logged unchanged (it stays a useful diagnostic either way); only the actual
+                // teardown-and-skip decision below is gated off, so the fast path always gets
+                // established/kept instead of being torn down the moment QUIC looks clean. Once
+                // it exists, the shared `path_arbiter` (fed every feedback tick by `ctrl_task`)
+                // is what actually picks which carrier serves each frame -- see the encode loop's
+                // `fast_direct_path`. Leaving this short-circuit active while also consulting the
+                // arbiter elsewhere would fight the arbiter for control: 05 doc §1.3 "机制1"
+                // traces exactly this -- judging "is QUIC clean" from the currently-active
+                // carrier's own loss reading forms a feedback loop that tears the fast path back
+                // down the instant it successfully takes over.
+                if quic_direct_clean && !aether_net::path_policy::path_arbiter_enabled() {
                     if let Some(old_fp) = fp_slot.lock().take() {
                         old_fp.mark_closed();
                     }
@@ -785,7 +807,15 @@ pub async fn serve_authenticated_peer(
                         effective_relay_rtt,
                         live_loss_fp.load(Ordering::Relaxed),
                     );
-                    if quic_direct_clean && !fp.is_direct_active() {
+                    // Phase 3 A3 stage 1-3: same override as the outer loop's short-circuit --
+                    // see its doc comment for the full rationale. Only disables THIS "stop
+                    // maintaining the fast path because QUIC looks clean" break; the XDP circuit
+                    // breaker right below and every other health-based `break`/`need_rebind`
+                    // further down in this loop are untouched and still apply regardless.
+                    if quic_direct_clean
+                        && !fp.is_direct_active()
+                        && !aether_net::path_policy::path_arbiter_enabled()
+                    {
                         tracing::info!(
                             "low-RTT clean QUIC direct path promoted; parking Tier-4 XDP UDP fast-path"
                         );
@@ -1127,6 +1157,7 @@ pub async fn serve_authenticated_peer(
     let last_idr_seq_ctrl = last_idr_sent_seq.clone();
     let last_idr_us_ctrl = last_idr_sent_us.clone();
     let keyframe_arbiter_ctrl = keyframe_arbiter.clone();
+    let path_arbiter_ctrl = path_arbiter.clone();
     // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
     // skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
@@ -1171,11 +1202,6 @@ pub async fn serve_authenticated_peer(
         let mut delivery = DeliveryRate::new(Duration::from_millis(600));
         let mut last_abr_sample_at: Option<Instant> = None;
         let mut highest_processed_fb_seq: u32 = 0;
-        // Phase 3 A1 shadow mode (path_policy.rs module doc): observes the same inputs the real
-        // decision below already gathers and logs what the new PathArbiter would have decided,
-        // without using its output for anything real. Lazily created on the first feedback that
-        // has at least one candidate, since `PathArbiter::new` needs an initial carrier.
-        let mut path_arbiter_shadow: Option<aether_net::path_policy::PathArbiter> = None;
         let mut path_arbiter_shadow_last_log_at = Instant::now() - Duration::from_secs(2);
         let mut fb_dgram_open = true;
         let mut xdp_severe_loss_since: Option<Instant> = None;
@@ -1333,12 +1359,14 @@ pub async fn serve_authenticated_peer(
                         effective_relay_rtt,
                         u32::from(loss_rate_permille),
                     );
-                    // Phase 3 A1 shadow mode: build the candidate list from the same
+                    // Phase 3 A1/A3 stage 1-3: build the candidate list from the same
                     // already-gathered `path_stats`/`fp_route` the real decision below uses, feed
-                    // it to the shadow arbiter, and remember the result to log after the real
-                    // decision (further down) so both can be compared side by side. Reads
-                    // `fp_route.as_ref()` here specifically so the existing `match fp_route` below
-                    // (which consumes it by value) is untouched.
+                    // it to the shared `PathArbiter` (`ctrl_task` is its sole writer), and
+                    // remember the result to log after the real decision (further down) so both
+                    // can be compared side by side. This same decision is what the negotiator and
+                    // encode loop read when `AETHER_PATH_ARBITER=1` (see `path_arbiter_enabled`).
+                    // Reads `fp_route.as_ref()` here specifically so the existing `match fp_route`
+                    // below (which consumes it by value) is untouched.
                     let shadow_decision = {
                         use aether_net::path_policy::{Carrier, PathKind, PathObservation, Transport};
                         let mut candidates: Vec<PathObservation> = Vec::with_capacity(2);
@@ -1369,14 +1397,14 @@ pub async fn serve_authenticated_peer(
                         }
                         candidates.first().copied().map(|first| {
                             let now_shadow = Instant::now();
-                            let arbiter = path_arbiter_shadow
-                                .get_or_insert_with(|| {
-                                    aether_net::path_policy::PathArbiter::new(
-                                        now_shadow,
-                                        first.carrier,
-                                        first.rtt,
-                                    )
-                                });
+                            let mut guard = path_arbiter_ctrl.lock();
+                            let arbiter = guard.get_or_insert_with(|| {
+                                aether_net::path_policy::PathArbiter::new(
+                                    now_shadow,
+                                    first.carrier,
+                                    first.rtt,
+                                )
+                            });
                             arbiter.decide(now_shadow, &candidates, u32::from(loss_rate_permille))
                         })
                     };
@@ -4667,6 +4695,7 @@ pub async fn serve_authenticated_peer(
     let notice_enc = on_notice.clone();
     let hw_yuv444_enc = hw_yuv444_state.clone();
     let keyframe_arbiter_enc = keyframe_arbiter.clone();
+    let path_arbiter_enc = path_arbiter.clone();
     let path_switch_count_enc = path_switch_count.clone();
     let path_switch_triggered_idr_count_enc = path_switch_triggered_idr_count.clone();
     let last_path_switch_us_enc = last_path_switch_us.clone();
@@ -5187,11 +5216,29 @@ pub async fn serve_authenticated_peer(
                     _ => quic_path_rtt,
                 };
                 let effective_relay_rtt = xdp_relay_rtt.or(cached_enc_relay_rtt);
-                let fast_direct_path = aether_net::should_prefer_quic_direct(
+                let fast_direct_path_rtt_based = aether_net::should_prefer_quic_direct(
                     path_stats,
                     effective_relay_rtt,
                     loss_pm_enc,
                 );
+                // Phase 3 A3 stage 1-3, `AETHER_PATH_ARBITER=1` (default off): once the fast path
+                // actually exists (see the negotiator's matching override above it in this same
+                // file), this is the one place that decides which carrier serves *this* frame --
+                // the pacer's `active_udp_fp` filter below reads `job.fast_direct_path` for
+                // exactly that. `fast_direct_path` keeps its original meaning ("QUIC is currently
+                // the preferred carrier") for every downstream consumer (`low_rtt_direct`,
+                // `udp_fp_ready_now`, the pacer filter); only its source changes here. Falls back
+                // to the RTT-based reading if the shared arbiter has not been initialized yet
+                // (e.g. the very first tick, before `ctrl_task` has processed any feedback).
+                let fast_direct_path = if aether_net::path_policy::path_arbiter_enabled() {
+                    path_arbiter_enc
+                        .lock()
+                        .as_ref()
+                        .map(|a| a.current().transport == aether_net::path_policy::Transport::Quic)
+                        .unwrap_or(fast_direct_path_rtt_based)
+                } else {
+                    fast_direct_path_rtt_based
+                };
                 let udp_fp_direct_low_rtt = matches!(
                     udp_fp_route,
                     Some(UdpFastPathRoute::DirectP2p {
