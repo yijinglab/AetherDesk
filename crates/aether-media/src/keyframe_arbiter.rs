@@ -8,13 +8,17 @@
 //! # What this is for right now
 //!
 //! Per the design doc's phased plan (§4), every real keyframe-request call site in
-//! `presenter.rs`'s `ctrl_task` calls [`KeyframeArbiter::observe_request`] unconditionally
-//! (stage A, shipped in Layer 2): the `would_suppress` verdict is counted, but by default nothing
-//! real reads it. [`keyframe_arbiter_enabled`] (`AETHER_KF_ARBITER=1`, default off) is stage C:
-//! it lets the arbiter's verdict actually replace the ad-hoc RTT-only cooldown that was the one
-//! PLI call site's *only* defense against repeated IDRs before this module existed. Every other
-//! request source (stall recovery, fast-path-ready, capture epoch, ...) still only observes --
-//! stage D (letting the arbiter drive those too) is unstarted, gated on real data from stage C.
+//! `presenter.rs`'s `ctrl_task`/encode loop calls [`KeyframeArbiter::observe_request`]
+//! unconditionally (stage A, shipped in Layer 2): the `would_suppress` verdict is counted, but by
+//! default nothing real reads it. [`keyframe_arbiter_enabled`] (`AETHER_KF_ARBITER=1`, default
+//! off) is stages C and D: it lets the arbiter's verdict actually replace each call site's own
+//! pre-existing defense against repeated IDRs -- the PLI cooldown's ad-hoc RTT-only formula
+//! (stage C), the fast-path-ready edge's unconditional force (there was no real gate there to
+//! begin with -- the flag-off path is simply "always force", unchanged), and the IR-fallback's
+//! flat 2000ms rate limit (both stage D, since neither has the PLI call site's own pre-existing
+//! real cooldown to speak of). Every *other* request source (stall recovery, capture epoch,
+//! config changes, ...) still only observes -- extending stage D to them is unstarted, each its
+//! own follow-up gated on real data from what has shipped so far.
 //!
 //! # Causality rule (why sequence numbers, not just timers)
 //!

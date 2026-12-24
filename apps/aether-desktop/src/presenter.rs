@@ -5368,21 +5368,18 @@ pub async fn serve_authenticated_peer(
                     .is_some_and(|r| matches!(r, UdpFastPathRoute::DirectP2p { .. }) || !fast_direct_path);
                 if udp_fp_ready_now && !udp_fp_was_active {
                     udp_fp_was_active = true;
-                    // Raw 3478/udp fast-path just punched open: force a fresh IDR on the new path
-                    // so fast UDP P-frames never race ahead of an initial slow QUIC Relay IDR.
-                    shared_cfg.lock().force_keyframe = true;
                     // Phase 3 T1/T2: this is the one point that both switches the media carrier
                     // onto the fast path AND forces the IDR that switch requires (05-phase3-design
-                    // doc §3.2 A3e). Count both, and record the shadow arbiter's own opinion of
-                    // this same request (classified `FastPathReady`, one of the design doc's "C2
-                    // recovery" sources) without letting it affect the real `force_keyframe` above.
+                    // doc §3.2 A3e). Count both, and ask the shadow arbiter's own opinion of this
+                    // same request (classified `FastPathReady`, one of the design doc's "C2
+                    // recovery" sources).
                     path_switch_count_enc.fetch_add(1, Ordering::Relaxed);
                     path_switch_triggered_idr_count_enc.fetch_add(1, Ordering::Relaxed);
                     last_path_switch_us_enc.store(
                         idr_clock_epoch.elapsed().as_micros() as u64,
                         Ordering::Relaxed,
                     );
-                    keyframe_arbiter_enc.lock().observe_request(
+                    let arbiter_decision = keyframe_arbiter_enc.lock().observe_request(
                         KeyframeReason::FastPathReady,
                         KeyframeRequestParams {
                             now: Instant::now(),
@@ -5390,6 +5387,16 @@ pub async fn serve_authenticated_peer(
                             frame_interval: min_interval,
                         },
                     );
+                    // Phase 3 A2 stage D (06-phase3-design doc §4), `AETHER_KF_ARBITER=1`,
+                    // default off (see `keyframe_arbiter_enabled`'s doc comment): unlike stage C's
+                    // PLI gate, there is no pre-existing real cooldown here to fall back on when
+                    // the flag is off -- this edge has always forced a fresh IDR unconditionally.
+                    // So the flag-off path is simply "always force", byte-for-byte what this edge
+                    // already did; only the flag-on path lets the arbiter withhold it (e.g. when
+                    // another keyframe is already in flight for an unrelated reason).
+                    if !keyframe_arbiter_enabled() || !arbiter_decision.would_suppress {
+                        shared_cfg.lock().force_keyframe = true;
+                    }
                 } else if !udp_fp_ready_now {
                     if udp_fp_was_active {
                         // Phase 3 T1: symmetric counterpart of the edge-trigger above. This (not
@@ -5813,7 +5820,7 @@ pub async fn serve_authenticated_peer(
                             // replace that path. Rate-limiting (rather than the doc's other option
                             // of never falling back) keeps the existing recovery guarantee for
                             // video that is degraded but never actually triggers a PLI.
-                            keyframe_arbiter_enc.lock().observe_request(
+                            let arbiter_decision = keyframe_arbiter_enc.lock().observe_request(
                                 KeyframeReason::IrFallback,
                                 KeyframeRequestParams {
                                     now: Instant::now(),
@@ -5821,7 +5828,20 @@ pub async fn serve_authenticated_peer(
                                     frame_interval: min_interval,
                                 },
                             );
-                            if last_ir_fallback_idr_at.elapsed() >= Duration::from_millis(2000) {
+                            // Phase 3 A2 stage D (06-phase3-design doc §4), `AETHER_KF_ARBITER=1`,
+                            // default off: with the flag off this is byte-for-byte the existing
+                            // 2000ms rate limit (the L4 fix from Layer 1). With it on, the
+                            // arbiter's own Advisory-class rule (held only while another keyframe
+                            // is in flight, same `poll_deadline`-bounded deadline as every other
+                            // source) replaces the flat timer -- not necessarily looser or
+                            // stricter, just driven by the actual in-flight state instead of a
+                            // fixed clock.
+                            let should_force_ir_fallback_idr = if keyframe_arbiter_enabled() {
+                                !arbiter_decision.would_suppress
+                            } else {
+                                last_ir_fallback_idr_at.elapsed() >= Duration::from_millis(2000)
+                            };
+                            if should_force_ir_fallback_idr {
                                 last_ir_fallback_idr_at = Instant::now();
                                 encoder.request_keyframe();
                             }
