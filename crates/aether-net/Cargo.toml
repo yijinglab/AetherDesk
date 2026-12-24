@@ -31,3 +31,7 @@ libc.workspace = true
 
 [dev-dependencies]
 aether-relay = { path = "../aether-relay" }
+# Phase 3 V-B race_connect tests drive `tokio::time::sleep` deterministically via
+# `#[tokio::test(start_paused = true)]`; `test-util` is test-only and never reaches release
+# builds since Cargo only unifies it in for `cargo test`.
+tokio = { workspace = true, features = ["test-util"] }

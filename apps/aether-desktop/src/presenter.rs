@@ -544,8 +544,11 @@ pub async fn serve_authenticated_peer(
                 }
 
                 let alloc_opt = if let Some(primary_relay) = candidates.first().cloned() {
+                    // Phase 3 H-C: served from a process-wide cache kept warm by a background
+                    // task (see `select_fastest_relay_node_cached`'s doc comment) instead of a
+                    // synchronous `/ping` round-trip to every candidate on every session start.
                     let chosen_relay =
-                        aether_net::udp_fastpath::select_fastest_relay_node(&candidates)
+                        aether_net::udp_fastpath::select_fastest_relay_node_cached(&candidates)
                             .await
                             .unwrap_or(primary_relay);
                     match aether_net::udp_fastpath::allocate_udp_relay_session(
@@ -622,6 +625,22 @@ pub async fn serve_authenticated_peer(
                     }
                 };
 
+                // Phase 3 H-D: start round-1 candidate gathering (STUN classify + gateway
+                // mapping, ~400ms) as soon as `fp` is bound, concurrently with writing the Offer
+                // below, instead of only starting it after that write finishes. Only the write
+                // of its *result* is deferred until the Offer write is confirmed to have
+                // succeeded (see the two sites below) -- wire order ("Offer, then candidates for
+                // it") and the existing "nothing P2P-related reaches the Viewer before
+                // AuthResult" invariant are both unchanged, since this whole negotiator only
+                // ever runs inside an already-authenticated session.
+                let round1_gather_handle = p2p_punch_enabled.then(|| {
+                    let fp_gather = fp.clone();
+                    let ips_gather = local_ips_fp.clone();
+                    tokio::spawn(
+                        async move { fp_gather.gather_p2p_candidates(&ips_gather, 1, false).await },
+                    )
+                });
+
                 let offer = ControlMessage::UdpFastPathOffer {
                     relay_udp_addr: offer_addr_str,
                     session_id_send: sid_b_to_a,
@@ -637,6 +656,13 @@ pub async fn serve_authenticated_peer(
                 )
                 .await;
                 if offer_res.is_err() {
+                    // The Offer never reached the Viewer, so a round-1 candidate list for it
+                    // would be meaningless (and could confuse the Viewer with session IDs/keys
+                    // it was never told about). Abort the in-flight gather instead of letting it
+                    // run to completion and try to send one.
+                    if let Some(handle) = round1_gather_handle {
+                        handle.abort();
+                    }
                     fp.mark_closed();
                     let prev_alloc = alloc_slot.lock().take();
                     if let Some((base, sid)) = prev_alloc {
@@ -703,24 +729,22 @@ pub async fn serve_authenticated_peer(
                     }
                 });
 
-                // Immediately kick off synchronized multi-strategy direct P2P hole punching
-                // (STUN NAT classify + UPnP/PCP/NAT-PMP + simultaneous IPv6/Cone/Delta/PBA Birthday).
+                // Round 1 candidates: the gather itself was already started above, concurrently
+                // with the Offer write; only the write of its result happens here, now that the
+                // Offer write is confirmed to have succeeded.
                 let mut punch_round: u16 = 1;
-                if p2p_punch_enabled {
-                    let fp_gather = fp.clone();
-                    let ips_gather = local_ips_fp.clone();
+                if let Some(handle) = round1_gather_handle {
                     let tx_gather = ctrl_tx_fp.clone();
                     tokio::spawn(async move {
-                        let msg = fp_gather
-                            .gather_p2p_candidates(&ips_gather, 1, false)
+                        if let Ok(msg) = handle.await {
+                            let _ = aether_net::write_control_msg_locked_bounded(
+                                &tx_gather,
+                                &msg,
+                                Duration::from_millis(1200),
+                                Duration::from_millis(2500),
+                            )
                             .await;
-                        let _ = aether_net::write_control_msg_locked_bounded(
-                            &tx_gather,
-                            &msg,
-                            Duration::from_millis(1200),
-                            Duration::from_millis(2500),
-                        )
-                        .await;
+                        }
                     });
                 }
 

@@ -744,6 +744,112 @@ pub async fn select_fastest_relay_node(candidates: &[String]) -> Option<String> 
     best.map(|(_, u)| u)
 }
 
+/// Phase 3 H-C: how long a cached [`select_fastest_relay_node`] pick stays trustworthy before a
+/// session start must fall back to a fresh synchronous probe. Matches the cadence
+/// [`maintain_relay_selection_cache_forever`] refreshes on, so in steady state a warm cache is
+/// re-probed before it ever goes stale.
+const RELAY_SELECTION_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct RelaySelectionCacheEntry {
+    /// Exact candidate list this pick was computed from (configured relay + `AETHER_RELAY_URLS`
+    /// + whatever the QUIC connection's currently discovered relay is, in the order the caller
+    /// built it). A session whose own list does not match byte-for-byte always falls back to a
+    /// fresh probe, so a cache hit never changes *what* gets picked -- it only ever returns a
+    /// value [`select_fastest_relay_node`] itself already produced for that exact input, inside
+    /// the last [`RELAY_SELECTION_CACHE_TTL`].
+    candidates: Vec<String>,
+    winner: String,
+    sampled_at: Instant,
+}
+
+static RELAY_SELECTION_CACHE: Mutex<Option<RelaySelectionCacheEntry>> = Mutex::new(None);
+static RELAY_SELECTION_MAINTAINER: std::sync::Once = std::sync::Once::new();
+
+/// Pure decision used by both [`select_fastest_relay_node_cached`] and unit tests: a hit requires
+/// the candidate list to match exactly *and* the entry to still be within `ttl` of `now`.
+fn relay_selection_cache_lookup(
+    entry: Option<&RelaySelectionCacheEntry>,
+    candidates: &[String],
+    now: Instant,
+    ttl: Duration,
+) -> Option<String> {
+    let entry = entry?;
+    if entry.candidates.as_slice() != candidates {
+        return None;
+    }
+    if now.duration_since(entry.sampled_at) >= ttl {
+        return None;
+    }
+    Some(entry.winner.clone())
+}
+
+/// Phase 3 H-C: like [`select_fastest_relay_node`], but served from a process-wide cache that a
+/// background task keeps warm so steady-state session starts never block on relay `/ping`
+/// round-trips at all.
+///
+/// A cache miss -- first call ever, candidate list changed (e.g. the QUIC connection's home relay
+/// migrated), or the maintainer has not caught up yet -- always falls back to the exact same
+/// synchronous probe [`select_fastest_relay_node`] already performed on every session start
+/// before this cache existed. A miss is therefore never worse than today's behavior; only a hit
+/// is strictly better, which is why this has no feature flag: the fallback path is byte-for-byte
+/// identical to the pre-H-C call site it replaces.
+pub async fn select_fastest_relay_node_cached(candidates: &[String]) -> Option<String> {
+    if let Some(hit) = {
+        let guard = RELAY_SELECTION_CACHE.lock();
+        relay_selection_cache_lookup(
+            guard.as_ref(),
+            candidates,
+            Instant::now(),
+            RELAY_SELECTION_CACHE_TTL,
+        )
+    } {
+        return Some(hit);
+    }
+    let winner = select_fastest_relay_node(candidates).await?;
+    *RELAY_SELECTION_CACHE.lock() = Some(RelaySelectionCacheEntry {
+        candidates: candidates.to_vec(),
+        winner: winner.clone(),
+        sampled_at: Instant::now(),
+    });
+    RELAY_SELECTION_MAINTAINER.call_once(|| {
+        tokio::spawn(maintain_relay_selection_cache_forever());
+    });
+    Some(winner)
+}
+
+/// Background task (started lazily by the first real [`select_fastest_relay_node_cached`] call,
+/// since before that there is nothing yet to keep warm) that re-probes whatever candidate list is
+/// currently cached every [`RELAY_SELECTION_CACHE_TTL`], forever, for the lifetime of the
+/// process. There is intentionally no separate "on network change" trigger: this project has no
+/// existing network-change event hook to attach to on the Host side, and a stale pick already
+/// degrades safely -- at worst a session uses a slightly-suboptimal-but-still-reachable relay for
+/// up to one TTL, or `allocate_udp_relay_session` fails and the existing unconfirmed-attempt
+/// backoff (5s/15s/45s, unchanged by this change) takes over exactly as it does today.
+async fn maintain_relay_selection_cache_forever() {
+    loop {
+        tokio::time::sleep(RELAY_SELECTION_CACHE_TTL).await;
+        let candidates = {
+            let guard = RELAY_SELECTION_CACHE.lock();
+            match guard.as_ref() {
+                Some(entry) if !entry.candidates.is_empty() => entry.candidates.clone(),
+                _ => continue,
+            }
+        };
+        // A failed refresh deliberately leaves the previous entry in place instead of clearing
+        // it: `relay_selection_cache_lookup`'s own TTL check already decides whether that entry
+        // is still trustworthy, and a transient probe failure (e.g. a brief relay network blip)
+        // should not force every concurrent session start to fall back to a synchronous probe
+        // when the previous pick might still be perfectly fine.
+        if let Some(winner) = select_fastest_relay_node(&candidates).await {
+            *RELAY_SELECTION_CACHE.lock() = Some(RelaySelectionCacheEntry {
+                candidates,
+                winner,
+                sampled_at: Instant::now(),
+            });
+        }
+    }
+}
+
 /// Allocates a new paired UDP fast-path session on the relay server via `POST /udp/session`.
 pub async fn allocate_udp_relay_session(
     relay_http_url: &str,
@@ -2559,11 +2665,31 @@ impl UdpFastPath {
             }
         };
 
-        let (mapped_wan, ()) = tokio::join!(gateway_map_fut, stun_fut);
+        // Phase 3 H-D: run the gateway mapping probe as its own task instead of joining it with
+        // `stun_fut` unconditionally. A cone/EndpointIndependent NAT (the common case) has
+        // nothing to gain from the mapping -- `should_trust_gateway_mapping_as_eim` below only
+        // matters for upgrading a *Symmetric* classification, and a cone NAT's STUN-reflexive
+        // candidate is already enough to punch with. So once STUN itself has converged, a cone
+        // NAT round does not block on the mapping probe's remaining time at all.
+        //
+        // The mapping task is intentionally not aborted when its result goes unused here: a
+        // dropped `JoinHandle` detaches rather than cancels, so it still opens the router port
+        // mapping in the background exactly as before. Nothing needs to explicitly carry its
+        // result into the next round either -- a round-2 call (triggered only after a punch
+        // timeout, far longer than this probe's ~380ms budget) starts its own fresh mapping
+        // probe the same way this function always has.
+        let gateway_map_handle = tokio::spawn(gateway_map_fut);
+        stun_fut.await;
 
         let obs_snapshot = self.stun_obs.lock().clone();
         let (mut nat_kind, mut port_delta, stun_addrs) =
             classify_nat_observations(&local_ips, &obs_snapshot);
+
+        let mapped_wan = if matches!(nat_kind, NatMappingKind::EndpointIndependent) {
+            None
+        } else {
+            gateway_map_handle.await.unwrap_or(None)
+        };
 
         // Build deduplicated candidate list (max 48):
         // 1. Local LAN / VPN IPv4 + Global/ULA IPv6 on exact bound ports
@@ -3915,5 +4041,96 @@ mod tests {
             assert_eq!(pkt.len(), 128);
             assert_eq!(u32::from_be_bytes(pkt[0..4].try_into().unwrap()), i as u32);
         }
+    }
+
+    // --- Phase 3 H-C: relay selection cache decision logic -----------------------------------
+
+    fn cache_entry(candidates: &[&str], winner: &str, sampled_at: Instant) -> RelaySelectionCacheEntry {
+        RelaySelectionCacheEntry {
+            candidates: candidates.iter().map(|s| s.to_string()).collect(),
+            winner: winner.to_string(),
+            sampled_at,
+        }
+    }
+
+    #[test]
+    fn relay_cache_empty_entry_is_always_a_miss() {
+        let now = Instant::now();
+        assert_eq!(
+            relay_selection_cache_lookup(None, &["https://a".to_string()], now, Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn relay_cache_hit_requires_exact_candidate_list_and_freshness() {
+        let now = Instant::now();
+        let entry = cache_entry(&["https://a", "https://b"], "https://a", now);
+        // Exact same list, within TTL: hit.
+        assert_eq!(
+            relay_selection_cache_lookup(
+                Some(&entry),
+                &["https://a".to_string(), "https://b".to_string()],
+                now + Duration::from_secs(1),
+                Duration::from_secs(60)
+            ),
+            Some("https://a".to_string())
+        );
+    }
+
+    #[test]
+    fn relay_cache_miss_when_candidate_list_differs() {
+        let now = Instant::now();
+        let entry = cache_entry(&["https://a", "https://b"], "https://a", now);
+        // Different order is a different list -- must not silently reuse a stale ranking.
+        assert_eq!(
+            relay_selection_cache_lookup(
+                Some(&entry),
+                &["https://b".to_string(), "https://a".to_string()],
+                now,
+                Duration::from_secs(60)
+            ),
+            None
+        );
+        // Extra/missing candidate is also a different list.
+        assert_eq!(
+            relay_selection_cache_lookup(
+                Some(&entry),
+                &["https://a".to_string()],
+                now,
+                Duration::from_secs(60)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn relay_cache_miss_once_ttl_has_elapsed() {
+        let now = Instant::now();
+        let candidates = ["https://a", "https://b"];
+        let ttl = Duration::from_secs(60);
+        let sampled_at = now - Duration::from_secs(61);
+        let entry = cache_entry(&candidates, "https://a", sampled_at);
+        assert_eq!(
+            relay_selection_cache_lookup(
+                Some(&entry),
+                &candidates.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                now,
+                ttl
+            ),
+            None,
+            "an entry exactly at the TTL boundary must be treated as stale, not fresh"
+        );
+        // One tick before the boundary it must still be a hit.
+        let fresh_entry = cache_entry(&candidates, "https://a", now - Duration::from_secs(59));
+        assert_eq!(
+            relay_selection_cache_lookup(
+                Some(&fresh_entry),
+                &candidates.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                now,
+                ttl
+            ),
+            Some("https://a".to_string())
+        );
     }
 }

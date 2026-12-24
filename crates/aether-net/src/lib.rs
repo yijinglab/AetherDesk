@@ -839,6 +839,107 @@ pub fn is_relay_forced_env() -> bool {
     )
 }
 
+/// Phase 3 V-B: `AETHER_DIAL_RACE=1` makes [`AetherNode::connect_resolved`] race same-LAN direct,
+/// global-IPv6 direct, and the relay-aware Happy-Eyeballs dial concurrently (see
+/// [`AetherNode::race_connect`]) instead of the pre-existing serial chain (LAN, then v6, then
+/// Happy Eyeballs) that every session uses by default.
+///
+/// Default OFF. Unlike most of this project's dial logic, the behavior of the same iroh
+/// `Endpoint` having multiple concurrent `connect` calls in flight for the same remote
+/// `EndpointId` -- whether address/path state is shared cleanly, whether dropping a losing
+/// `Connecting` future cleanly cancels it -- is an acknowledged open question (07 design doc's
+/// §6 point 1) that cannot be exercised by this repo's CI: CI builds and runs the unit test
+/// suite, it has no real multi-path network to race dial attempts over. Flip this on only after
+/// validating it manually against real LAN / IPv6 / relay-only network scenarios.
+pub fn dial_race_enabled() -> bool {
+    std::env::var("AETHER_DIAL_RACE")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// RFC 8305-style head start before [`race_two_direct_candidates_against_fallback`]'s fallback
+/// starts. A LAN handshake normally completes in well under 20ms, so this keeps almost all LAN
+/// sessions from ever producing a second ("Happy Eyeballs") connection attempt at all, while
+/// capping the worst case -- both direct probes disqualified or simply inapplicable -- at ~60ms,
+/// instead of the serial chain's up to 560ms (260ms same-LAN timeout + 300ms global-IPv6 timeout)
+/// before the fallback even started.
+const HAPPY_EYEBALLS_HEAD_START: Duration = Duration::from_millis(60);
+
+/// Phase 3 V-B winner-selection core, kept generic and free-standing (no `AetherNode`, no real
+/// iroh `Connection`) specifically so unit tests can drive it with mock futures under
+/// `tokio::time::pause` instead of a real network. [`AetherNode::race_connect`] is the only
+/// production caller.
+///
+/// `lan` and `v6` each resolve to `Some(w)` when they produce a qualifying winner, `None` when
+/// they don't (never blocking forever -- both of this function's real callers already have their
+/// own internal timeouts). Whichever of `lan`, `v6`, or the fallback resolves to a winner first,
+/// in that priority order when more than one happens to be ready in the same poll, wins outright.
+///
+/// Everything still in flight at that point is simply dropped, never explicitly closed. This is
+/// safe by construction, not just by assumption: `tokio::select!` polls exactly one ready branch
+/// per loop iteration and returns with its value immediately, so by the time this function
+/// returns, every *other* branch's future has -- at most -- been polled and found `Pending`; none
+/// of them can be holding an already-resolved, already-established connection that this function
+/// simply chose not to look at. There is no "race_loser" case to explicitly close here, only
+/// "mid-handshake, never observed as complete" futures, which drop cleanly.
+///
+/// `spawn_fallback` is called at most once: as soon as both `lan` and `v6` have resolved (with
+/// neither winning), or after `head_start`, whichever comes first.
+async fn race_two_direct_candidates_against_fallback<W, LFut, VFut, FFut>(
+    lan: LFut,
+    v6: VFut,
+    head_start: Duration,
+    spawn_fallback: impl FnOnce() -> FFut,
+) -> anyhow::Result<W>
+where
+    LFut: Future<Output = Option<W>>,
+    VFut: Future<Output = Option<W>>,
+    FFut: Future<Output = anyhow::Result<W>>,
+{
+    tokio::pin!(lan);
+    tokio::pin!(v6);
+    let head_start_timer = tokio::time::sleep(head_start);
+    tokio::pin!(head_start_timer);
+
+    let mut lan_done = false;
+    let mut v6_done = false;
+    let mut fallback: Option<Pin<Box<FFut>>> = None;
+    let mut spawn_fallback = Some(spawn_fallback);
+
+    loop {
+        tokio::select! {
+            biased;
+            w = &mut lan, if !lan_done => {
+                lan_done = true;
+                if let Some(w) = w {
+                    return Ok(w);
+                }
+                if v6_done && fallback.is_none() {
+                    let spawn = spawn_fallback.take().expect("fallback spawned at most once");
+                    fallback = Some(Box::pin(spawn()));
+                }
+            }
+            w = &mut v6, if !v6_done => {
+                v6_done = true;
+                if let Some(w) = w {
+                    return Ok(w);
+                }
+                if lan_done && fallback.is_none() {
+                    let spawn = spawn_fallback.take().expect("fallback spawned at most once");
+                    fallback = Some(Box::pin(spawn()));
+                }
+            }
+            _ = &mut head_start_timer, if fallback.is_none() => {
+                let spawn = spawn_fallback.take().expect("fallback spawned at most once");
+                fallback = Some(Box::pin(spawn()));
+            }
+            res = fallback.as_mut().unwrap(), if fallback.is_some() => {
+                return res;
+            }
+        }
+    }
+}
+
 /// Returns the process-wide [`SignalClient`] for `signal_server_url`, creating it on first use.
 ///
 /// `SignalClient::new` builds a fresh `reqwest::Client` (and therefore a fresh DNS/TCP/TLS
@@ -2448,6 +2549,40 @@ impl AetherNode {
         }
     }
 
+    /// Phase 3 V-B: the same relay-aware "Happy Eyeballs" dial the pre-existing serial chain in
+    /// [`Self::connect_resolved`] falls back to, extracted so [`Self::race_connect`] can use it
+    /// too without touching that pre-existing, default-active branch at all.
+    async fn happy_eyeballs_connect(&self, target: EndpointAddr) -> anyhow::Result<Connection> {
+        if tokio::time::timeout(Duration::from_millis(1200), self.endpoint.online())
+            .await
+            .is_err()
+        {
+            tracing::warn!("relay rendezvous not ready after 1.2s; dialing anyway");
+        }
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            self.endpoint.connect(target, AETHER_ALPN),
+        )
+        .await
+        .context("connection timed out after 15s")?
+        .context("QUIC connection failed")
+    }
+
+    /// Phase 3 V-B, behind `AETHER_DIAL_RACE=1` (see [`dial_race_enabled`]): races
+    /// [`Self::try_same_lan_direct`], [`Self::try_global_ipv6_direct`], and
+    /// [`Self::happy_eyeballs_connect`] concurrently instead of the default serial chain
+    /// (LAN, then v6, then Happy Eyeballs) in [`Self::connect_resolved`].
+    async fn race_connect(&self, target: &EndpointAddr) -> anyhow::Result<Connection> {
+        let fallback_target = target.clone();
+        race_two_direct_candidates_against_fallback(
+            self.try_same_lan_direct(target),
+            self.try_global_ipv6_direct(target),
+            HAPPY_EYEBALLS_HEAD_START,
+            move || self.happy_eyeballs_connect(fallback_target),
+        )
+        .await
+    }
+
     /// Resolves either an `aether://` direct ticket or a 9-digit short code (`382-910-447` / `382-910-447@server`),
     /// dials the remote peer over QUIC, and executes the MITM-bound SPAKE2+ handshake with
     /// default interactive capabilities.
@@ -2726,6 +2861,12 @@ impl AetherNode {
 
         // Tier 1 (Same-LAN / VPN direct, 150ms) -> Tier 2 (Global IPv6 direct, 300ms).
         // Pure LAN IP targets dial directly with zero cloud relay wait!
+        //
+        // Phase 3 V-B (`AETHER_DIAL_RACE=1`, default off -- see `dial_race_enabled`): races LAN,
+        // v6, and Happy Eyeballs concurrently via `race_connect` instead of this serial chain.
+        // `dial_race` short-circuits this block's own LAN/v6 attempts in that case so
+        // `race_connect` (called below) is the only thing that ever dials them.
+        let dial_race = !is_direct_ip && !force_relay_only && dial_race_enabled();
         let direct_fast_conn = if is_direct_ip {
             let conn = tokio::time::timeout(
                 Duration::from_secs(6),
@@ -2735,7 +2876,7 @@ impl AetherNode {
             .context("direct LAN IP QUIC connect timed out after 6s")?
             .context("direct LAN IP QUIC connection failed")?;
             Some(conn)
-        } else if force_relay_only {
+        } else if force_relay_only || dial_race {
             None
         } else if let Some(conn) = self.try_same_lan_direct(&endpoint_addr).await {
             Some(conn)
@@ -2776,6 +2917,9 @@ impl AetherNode {
             .with_context(|| format!("relay connection via {relay_url} timed out after 15s"))?
             .with_context(|| format!("QUIC relay connection via {relay_url} failed"))?;
             (conn, relay_ep)
+        } else if dial_race {
+            let conn = self.race_connect(&endpoint_addr).await?;
+            (conn, self.endpoint.clone())
         } else {
             // Happy Eyeballs: cap pre-dial `online()` wait to 1.2s so reconnect attempts leave
             // ample budget for QUIC connect + SPAKE2+/Ed25519 authentication.
@@ -8934,4 +9078,147 @@ mod realtime_cc_tests {
         assert!(!is_unsafe_unc_or_device_path(Path::new(r"C:\Users\alice\Downloads")));
         assert!(!is_unsafe_unc_or_device_path(Path::new("/home/alice/Downloads")));
     }
+
+    // --- Phase 3 V-B: race_two_direct_candidates_against_fallback -----------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn race_lan_winner_wins_before_fallback_ever_spawns() {
+        let fallback_spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fallback_spawned_check = fallback_spawned.clone();
+        let result = race_two_direct_candidates_against_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Some(1u32)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Some(2u32)
+            },
+            Duration::from_millis(60),
+            move || {
+                fallback_spawned_check.store(true, Ordering::SeqCst);
+                async { Ok::<u32, anyhow::Error>(3) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 1, "LAN must win: it resolves well before the 60ms head start");
+        assert!(
+            !fallback_spawned.load(Ordering::SeqCst),
+            "fallback must never spawn when LAN wins before the head start elapses"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_biased_prefers_lan_over_v6_when_both_qualify() {
+        // Both resolve at the exact same virtual instant; `biased` must still pick LAN.
+        let result = race_two_direct_candidates_against_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Some(1u32)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Some(2u32)
+            },
+            Duration::from_millis(60),
+            move || async { Ok::<u32, anyhow::Error>(3) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_fallback_starts_as_soon_as_both_direct_attempts_are_done_not_after_full_head_start(
+    ) {
+        let start = tokio::time::Instant::now();
+        let result = race_two_direct_candidates_against_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                None::<u32>
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                None::<u32>
+            },
+            Duration::from_millis(60),
+            move || async { Ok::<u32, anyhow::Error>(9) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, 9);
+        assert!(
+            start.elapsed() < Duration::from_millis(60),
+            "fallback must start right after both direct attempts finish (~8ms), not wait out \
+             the full 60ms head start: took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_fallback_wins_when_direct_attempts_are_slower_than_head_start() {
+        let result = race_two_direct_candidates_against_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Some(1u32)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Some(2u32)
+            },
+            Duration::from_millis(60),
+            move || async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<u32, anyhow::Error>(9)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result, 9,
+            "fallback must win once it resolves, even though both direct attempts would \
+             eventually succeed later -- still in-flight attempts are dropped, not awaited"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_direct_attempt_can_still_win_after_fallback_has_started() {
+        let result = race_two_direct_candidates_against_fallback(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some(1u32)
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                None::<u32>
+            },
+            Duration::from_millis(60),
+            move || async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Ok::<u32, anyhow::Error>(9)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result, 1,
+            "a direct attempt merely slower than the head start, not disqualified, must still \
+             be able to win against a slower fallback already in flight"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn race_propagates_fallback_error_when_both_direct_attempts_fail() {
+        let err = race_two_direct_candidates_against_fallback(
+            async { None::<u32> },
+            async { None::<u32> },
+            Duration::from_millis(60),
+            move || async { anyhow::bail!("fallback exhausted") },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("fallback exhausted"));
+    }
 }
+
