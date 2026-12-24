@@ -2204,7 +2204,12 @@ impl AmfDecoder {
         // `WinD3d11ZeroCopySurface::with_locked_nv12` serializes `Map` with AMF's VCN thread via
         // the same `ID3D11Multithread` lock (`SetMultithreadProtected(TRUE)` on this device), and
         // the `Arc::strong_count == 1` slot check guarantees the texture is not still in use.
-        if need_in_place_uv_shift == 0 && crate::gpu_surface::gpu_zero_copy_allowed() {
+        // The staging texture is decoder-owned (AMF's DPB is never handed out), so AMF's outer
+        // `LockDX11` is not needed on the render side.
+        if need_in_place_uv_shift == 0
+            && self.multithread.is_some()
+            && crate::gpu_surface::gpu_zero_copy_allowed()
+        {
             let mut all_zero = true;
             let step_y = (h / 8).max(1);
             let step_x = (w / 8).max(1);

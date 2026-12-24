@@ -1278,8 +1278,16 @@ impl UdpFastPath {
     /// path deliberately uses the shorter adaptive threshold for fast failover.
     #[inline]
     fn direct_route_liveness_ms(route: &DirectRoute) -> u64 {
+        Self::direct_route_liveness_from_stats(
+            route.rx_gap_samples.load(Ordering::Relaxed),
+            route.rx_gap_ewma_ms.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    fn direct_route_liveness_from_stats(samples: u32, ewma_ms: u32) -> u64 {
         let probe_floor_ms = (UDP_FASTPATH_PUNCH_INTERVAL.as_millis() as u64).saturating_mul(2);
-        Self::direct_silence_threshold_ms(route)
+        Self::direct_silence_threshold_from_stats(samples, ewma_ms)
             .max(probe_floor_ms)
             .min(DIRECT_ROUTE_SILENCE_MS)
     }
@@ -1952,7 +1960,7 @@ impl UdpFastPath {
 
         if let Some(cur) = guard.as_ref() {
             let cur_alive = now_ms.saturating_sub(cur.last_rx_ms.load(Ordering::Relaxed))
-                < Self::direct_silence_threshold_ms(cur);
+                < Self::direct_route_liveness_ms(cur);
             if cur_alive {
                 let cur_cost = Self::route_cost_us(cur.mode_label, cur.rtt_us.load(Ordering::Relaxed));
                 let new_cost = Self::route_cost_us(mode_label, rtt_us);
@@ -2173,7 +2181,7 @@ impl UdpFastPath {
             if !is_primary {
                 let losing_aux = self.active_direct.read().as_ref().is_some_and(|r| {
                     now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed))
-                        < Self::direct_silence_threshold_ms(r)
+                        < Self::direct_route_liveness_ms(r)
                         && !Arc::ptr_eq(&r.socket, via_sock)
                 });
                 if losing_aux {
@@ -3145,6 +3153,12 @@ mod tests {
                 probe_ms
             ),
             u64::from(probe_ms) * DIRECT_ROUTE_SILENCE_GAP_MULTIPLIER
+        );
+        // Public liveness queries must span at least two probe periods so a healthy idle route
+        // polled on the same 400 ms cadence never flaps.
+        assert_eq!(
+            UdpFastPath::direct_route_liveness_from_stats(DIRECT_ROUTE_MIN_GAP_SAMPLES, 16),
+            u64::from(probe_ms) * 2
         );
         // Large estimates are capped at the original 1600 ms (never more conservative).
         assert_eq!(
