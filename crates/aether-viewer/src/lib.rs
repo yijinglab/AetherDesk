@@ -5541,6 +5541,27 @@ async fn run_viewer_streams(
             let _ = audio_active;
             let _ = muted_hud.load(Ordering::Relaxed);
 
+            // Phase-0 observability: the HUD already computes this full capture->encode->network
+            // ->decode->present latency breakdown every ~1 Hz, but it previously never left the
+            // UI event (lost once the session ends, and never captured in diagnostic bundles).
+            // Logging it lets real sessions become a source of ground-truth numbers instead of
+            // only ever having code-derived estimates or adversarial chaos-test SLA bounds.
+            tracing::info!(
+                target: "aether_viewer::telemetry",
+                rtt_ms,
+                total_ms,
+                enc_ms,
+                net_ms,
+                dec_ms,
+                fps,
+                loss_pct,
+                bitrate = %rate_str,
+                codec = %codec_short,
+                width = vw,
+                height = vh,
+                channel = mode_short,
+                "viewer pipeline telemetry"
+            );
             if let Some(obs) = TELEMETRY_OBSERVER.get() {
                 obs(&peer_label_hud, &details);
             }

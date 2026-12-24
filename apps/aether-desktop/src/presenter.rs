@@ -381,6 +381,7 @@ pub async fn serve_authenticated_peer(
                 }
             };
             let mut unconfirmed_attempt: u32 = 0;
+            let mut was_quic_direct_clean = false;
 
             while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                 let fp_path_stats = aether_net::active_path_stats(&conn_fp);
@@ -390,6 +391,27 @@ pub async fn serve_authenticated_peer(
                     quic_backup_relay_rtt,
                     live_loss_fp.load(Ordering::Relaxed),
                 );
+                // Phase-0 observability: this decision previously had no log trail at all, which
+                // hid a real-world "slow start" where sessions ran 15-46 s on the plain QUIC path
+                // before `UdpFastPathOffer` was ever sent, purely because this flag stayed true
+                // right at `should_prefer_quic_direct`'s LAN/VPN RTT boundary. See investigation
+                // 02-network-fec-abr.md section 1/6 for the full threshold inventory.
+                if quic_direct_clean != was_quic_direct_clean {
+                    was_quic_direct_clean = quic_direct_clean;
+                    tracing::info!(
+                        quic_direct_clean,
+                        rtt_ms = fp_path_stats
+                            .as_ref()
+                            .map(|s| s.rtt.as_secs_f64() * 1000.0)
+                            .unwrap_or(-1.0),
+                        mode = fp_path_stats.as_ref().map_or("none", |s| s.mode_label),
+                        relay_rtt_ms = quic_backup_relay_rtt
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(-1.0),
+                        loss_permille = live_loss_fp.load(Ordering::Relaxed),
+                        "UDP fast-path negotiator: QUIC-direct-clean state changed"
+                    );
+                }
                 if quic_direct_clean {
                     if let Some(old_fp) = fp_slot.lock().take() {
                         old_fp.mark_closed();
@@ -4303,6 +4325,25 @@ pub async fn serve_authenticated_peer(
                 let enc_lat_us = if idle_stalled { 0 } else { encode_latency_ewma_us };
                 let enc_fps_u16 = (*encoded_count).min(u32::from(u16::MAX)) as u16;
                 crate::diagnostics::update_host_telemetry(&encoder_label, enc_lat_us, enc_fps_u16, "");
+                // Phase-0 observability: surface the already-computed per-second encode latency,
+                // capture->encode-submit pipeline latency, target bitrate, and queue depth into
+                // the log file (previously only visible in the in-process `DiagnosticTelemetry`
+                // cell, lost once the session ends). Note `host_pipeline_us` is measured from
+                // `captured_at` (after `AcquireNextFrame` returns on Windows), so it does NOT yet
+                // include the capture-side idle-poll wait; see investigation 01-capture-encode.md
+                // finding W1 for the separate `capture_wait_us` metric still to be added.
+                tracing::info!(
+                    target: "aether_host::telemetry",
+                    encode_latency_us = enc_lat_us,
+                    encoded_fps = enc_fps_u16,
+                    host_pipeline_us = if idle_stalled { 0 } else { host_pipeline_ewma_us },
+                    target_kbps = hud_target_kbps.load(Ordering::Relaxed),
+                    queue_ms = hud_queue_ms.load(Ordering::Relaxed),
+                    local_drops = local_drop_count,
+                    backlog_events,
+                    encoder = %reported_backend,
+                    "host pipeline telemetry"
+                );
                 if privacy_enc.lock().take_emergency_unlocked() {
                     let tx_unlock = ctrl_tx_fallback.clone();
                     rt_enc.spawn(async move {

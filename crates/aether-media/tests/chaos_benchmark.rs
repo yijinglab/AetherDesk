@@ -703,3 +703,89 @@ fn chaos_vpn_derp_high_rtt_tier_guard_prevents_lan_bufferbloat() {
         "ABR failed to clamp bitrate on 6 Mbps / 160 ms DERP tunnel (tail_br={tail_br} kbps)"
     );
 }
+
+/// Clean-LAN baseline: a lossless 1 Gbps path with 2 ms RTT and sub-millisecond jitter.
+///
+/// The four chaos scenarios above prove the pipeline survives loss and bandwidth cliffs. This
+/// baseline records the best case instead, so future latency/throughput work has a reproducible
+/// number to compare against in CI rather than only proving "does not fall over" under degradation.
+#[test]
+fn chaos_clean_lan_baseline() {
+    const DURATION_MS: u64 = 12_000;
+    const TARGET_KBPS: u32 = 20_000;
+    const FPS: u64 = 60;
+    const IDR_SIZE_BYTES: usize = 45_000;
+
+    let res = run_chaos_simulation(
+        0xAE7E_0005,
+        DURATION_MS,
+        TARGET_KBPS,
+        TARGET_KBPS,
+        NetworkTier::Tier1Lan,
+        180,
+        IDR_SIZE_BYTES,
+        |_| LinkProfile {
+            // 1 Gbps leaves 50x headroom over the 20 Mbps target, so the simulated bottleneck
+            // never shapes the traffic; the 2 MB FIFO is 16 ms at this rate.
+            capacity_kbps: 1_000_000,
+            // 2 ms RTT: below aether-net's <15 ms true-LAN cutoff and ABR's <5 ms zero-loss
+            // FEC exemption, matching a wired same-subnet path.
+            base_one_way_us: 1_000,
+            jitter_us: 300,
+            loss_permille: 0,
+            burst_loss_continue_permille: 0,
+            queue_limit_bytes: 2_000_000,
+        },
+    );
+
+    let p50 = percentile_ms(&res.latencies_us, 0.50);
+    let p95 = percentile_ms(&res.latencies_us, 0.95);
+    let p99 = percentile_ms(&res.latencies_us, 0.99);
+    let completion = f64::from(res.completed_frames) / f64::from(res.sent_frames.max(1));
+    let target_kbps = res
+        .phase_bitrates_kbps
+        .last()
+        .map(|&(_, br)| br)
+        .unwrap_or(TARGET_KBPS);
+    // The target is pinned at 20 Mbps, so completed payload volume is known exactly: P-frames use
+    // the same bitrate/FPS sizing as run_chaos_simulation, IDRs use IDR_SIZE_BYTES.
+    let p_frame_bytes = u64::from(target_kbps) * 1000 / 8 / FPS;
+    let completed_bytes = u64::from(res.completed_keyframes) * IDR_SIZE_BYTES as u64
+        + u64::from(res.completed_frames - res.completed_keyframes) * p_frame_bytes;
+    let achieved_kbps = completed_bytes * 8 / DURATION_MS;
+
+    eprintln!(
+        "[chaos_clean_lan_baseline] completion={:.2}% ({}/{}), target={target_kbps}kbps achieved={achieved_kbps}kbps p50={p50:.1}ms p95={p95:.1}ms p99={p99:.1}ms q_drops={} loss_drops={}",
+        completion * 100.0,
+        res.completed_frames,
+        res.sent_frames,
+        res.dropped_queue,
+        res.dropped_loss
+    );
+
+    assert!(
+        completion >= 0.995,
+        "clean LAN completion regressed: {:.2}%",
+        completion * 100.0
+    );
+    assert_eq!(
+        res.dropped_queue, 0,
+        "clean LAN queue limit must never be hit"
+    );
+    assert_eq!(
+        res.dropped_loss, 0,
+        "clean LAN must not lose packets to the impairment model"
+    );
+    assert!(
+        p50 <= 5.0,
+        "clean LAN median (p50) latency exceeded 5 ms baseline: {p50:.1} ms"
+    );
+    assert!(
+        p95 <= 10.0,
+        "clean LAN p95 frame latency exceeded 10 ms baseline: {p95:.1} ms"
+    );
+    assert!(
+        p99 <= 15.0,
+        "clean LAN p99 frame latency exceeded 15 ms baseline: {p99:.1} ms"
+    );
+}
