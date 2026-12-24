@@ -1238,6 +1238,10 @@ pub async fn serve_authenticated_peer(
         let mut last_abr_sample_at: Option<Instant> = None;
         let mut highest_processed_fb_seq: u32 = 0;
         let mut path_arbiter_shadow_last_log_at = Instant::now() - Duration::from_secs(2);
+        // Phase 3 A3 ABR companion (05 doc §2.9 point 1): last arbiter epoch this task has
+        // already reacted to, so `AbrController::on_carrier_switch`/`ack_rtt_floor.clear()`
+        // fire at most once per real carrier hand-off, not once per feedback tick.
+        let mut last_arbiter_epoch_for_abr: Option<u64> = None;
         let mut fb_dgram_open = true;
         let mut xdp_severe_loss_since: Option<Instant> = None;
         let mut xdp_severe_loss_samples: u32 = 0;
@@ -1440,7 +1444,19 @@ pub async fn serve_authenticated_peer(
                                     first.rtt,
                                 )
                             });
-                            arbiter.decide(now_shadow, &candidates, u32::from(loss_rate_permille))
+                            let decision =
+                                arbiter.decide(now_shadow, &candidates, u32::from(loss_rate_permille));
+                            // Phase 3 A3 ABR companion (05 doc §2.9 point 1): the RTT of
+                            // whichever candidate the decision actually picked, so a caller can
+                            // feed it to `AbrController::on_carrier_switch` without having to
+                            // re-derive "which candidate is this" from `path_stats`/`fp_route`
+                            // again outside this block.
+                            let winner_rtt_us = candidates
+                                .iter()
+                                .find(|c| c.carrier == decision.carrier)
+                                .map(|c| c.rtt.as_micros().min(u128::from(u32::MAX)) as u32)
+                                .unwrap_or(0);
+                            (decision, winner_rtt_us)
                         })
                     };
                     // Under sustained 10%-35% cross-ISP packet loss, emit periodic gradual
@@ -1482,7 +1498,7 @@ pub async fn serve_authenticated_peer(
                     // the real decision's `is_direct`/`xdp_active` don't cleanly separate
                     // transport from path-kind the way the new `Carrier` type does, so a
                     // same-turn equivalence check would itself need validating. 1Hz-throttled.
-                    if let Some(sd) = shadow_decision {
+                    if let Some((sd, sd_winner_rtt_us)) = shadow_decision {
                         if path_arbiter_shadow_last_log_at.elapsed() >= Duration::from_secs(1) {
                             path_arbiter_shadow_last_log_at = Instant::now();
                             tracing::debug!(
@@ -1496,6 +1512,27 @@ pub async fn serve_authenticated_peer(
                                 real_xdp_active = xdp_active,
                                 "path arbiter shadow decision"
                             );
+                        }
+                        // Phase 3 A3 ABR companion (05 doc §2.9 point 1), `AETHER_PATH_ARBITER=1`
+                        // + `CAP_MEDIA_PATH_V2`, default off: when the carrier the arbiter is
+                        // actually driving real behavior with (negotiator/encode loop/cursor/
+                        // audio/NACK, per the prior A3 commits) hands off to a different carrier
+                        // -- including a same-PathKind transport-only handoff that would not
+                        // otherwise look like a "tier change" to the code below -- reset the ABR
+                        // and ack-RTT floors so the new carrier's own baseline is never read as
+                        // standing queue against the old carrier's floor (05 doc §1.3 point 3).
+                        // `Init` (the session's very first decision) is excluded: there is no
+                        // prior carrier for this to be a hand-off *from*, and both floors start
+                        // empty anyway.
+                        if aether_net::path_policy::path_arbiter_enabled()
+                            && media_path_v2_granted
+                            && last_arbiter_epoch_for_abr != Some(sd.epoch)
+                        {
+                            last_arbiter_epoch_for_abr = Some(sd.epoch);
+                            if sd.reason != aether_net::path_policy::SwitchReason::Init {
+                                abr.on_carrier_switch(sd_winner_rtt_us);
+                                ack_rtt_floor.clear();
+                            }
                         }
                     }
                     let transport_rtt_us = if (xdp_active || fp_rtt_us > 0) && measured_rtt_us > 0 {

@@ -452,6 +452,30 @@ impl AbrController {
         }
     }
 
+    /// Phase 3 A3 ABR companion change (05-phase3-design doc §2.9 point 1): called when the
+    /// media carrier switches to a *different carrier of the same physical path* -- e.g. the
+    /// arbiter handing the same LAN/P2P link from QUIC to the UDP fast path, or back -- as
+    /// opposed to [`Self::on_tier_upgrade`]/[`Self::on_tier_downgrade_at`], which are for a
+    /// genuine change in path quality. Deliberately touches nothing about bitrate, FPS, or
+    /// congestion streaks: unlike a real tier change, a same-path carrier switch is not evidence
+    /// that the link itself got better or worse, so there is nothing to reset there. Its only
+    /// job is the RTT floor: the two carriers typically measure RTT slightly differently (05 doc
+    /// §3.5 R9: fast-path RTT comes from probe-ACK EWMA, QUIC's comes from `srtt`), and without
+    /// this, a new carrier whose own baseline reads a few ms higher than the old floor would
+    /// otherwise be misread as 20-30ms of standing queue for up to the floor's full 30s window
+    /// (05 doc §1.3 point 3). A *lower* new baseline needs no special handling: `WindowedMin`
+    /// already adopts a new minimum on the very next sample.
+    pub fn on_carrier_switch(&mut self, new_base_rtt_us_hint: u32) {
+        if new_base_rtt_us_hint == 0 {
+            return;
+        }
+        let stale_floor_us = self.rtt_floor.min().unwrap_or(0).max(0) as u32;
+        if stale_floor_us > 0 && new_base_rtt_us_hint > stale_floor_us.saturating_add(5_000) {
+            self.rtt_floor.clear();
+            self.baseline_rtt_us = None;
+        }
+    }
+
     /// Called when desktop motion resumes after `>= 12 s` of 0-FPS idle on a non-XDP TCP WebSocket
     /// relay (`L5-Relay`). Because the OS TCP socket resets `cwnd` via `tcp_slow_start_after_idle`,
     /// soft-starting ABR at `<= 10 Mbps` for one `RAMP_COOLDOWN` (`850 ms`) prevents post-idle
@@ -1064,6 +1088,74 @@ mod tests {
                 d.target_bitrate_kbps
             );
         }
+    }
+
+    #[test]
+    fn carrier_switch_resets_a_much_higher_new_baseline_so_it_is_not_misread_as_congestion() {
+        let mut abr = AbrController::new(20_000, 60);
+        // Establish a clean 8ms floor on the old carrier.
+        for _ in 0..3 {
+            abr.on_network_sample(0, 1_000, 8_000);
+        }
+        // The new carrier's own baseline reads 20ms higher than the old floor -- e.g. the
+        // arbiter handing the same link from a fast-path probe-ACK RTT measurement to QUIC's own
+        // `srtt`. Without resetting the floor, every one of these samples would compute
+        // `rtt_inflation_us` ~= 20_000 (stuck comparing against the old 8ms floor), which is
+        // well past the 10ms moderate-congestion threshold.
+        abr.on_carrier_switch(28_000);
+        let mut last = AbrDecision {
+            target_bitrate_kbps: 20_000,
+            max_fps: 60,
+            fec_redundancy_ratio: 0.0,
+            release_qp_cap: false,
+        };
+        for _ in 0..3 {
+            last = abr.on_network_sample(0, 1_000, 28_000);
+        }
+        assert!(
+            last.target_bitrate_kbps >= 20_000,
+            "un-reset floor misread the new carrier's own baseline as congestion: {}",
+            last.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn baseline_without_carrier_switch_the_same_rtt_jump_is_misread_as_congestion() {
+        // Control case for the test above: the exact same post-switch RTT sequence, but without
+        // ever calling `on_carrier_switch` first. Confirms the old floor really would otherwise
+        // misread the new carrier's baseline as congestion -- i.e. that the test above is
+        // actually exercising the fix, not passing regardless of whether it exists.
+        let mut abr = AbrController::new(20_000, 60);
+        for _ in 0..3 {
+            abr.on_network_sample(0, 1_000, 8_000);
+        }
+        let mut last = AbrDecision {
+            target_bitrate_kbps: 20_000,
+            max_fps: 60,
+            fec_redundancy_ratio: 0.0,
+            release_qp_cap: false,
+        };
+        for _ in 0..3 {
+            last = abr.on_network_sample(0, 1_000, 28_000);
+        }
+        assert!(
+            last.target_bitrate_kbps < 20_000,
+            "expected the un-reset floor to misread this as congestion in this baseline test, \
+             got {} -- if this now fails, `carrier_switch_resets_a_much_higher_new_baseline_...` \
+             above may no longer be exercising what it claims to",
+            last.target_bitrate_kbps
+        );
+    }
+
+    #[test]
+    fn carrier_switch_with_no_rtt_hint_is_a_harmless_no_op() {
+        let mut abr = AbrController::new(20_000, 60);
+        for _ in 0..3 {
+            abr.on_network_sample(0, 1_000, 8_000);
+        }
+        abr.on_carrier_switch(0);
+        let d = abr.on_network_sample(0, 1_000, 8_000);
+        assert!(d.target_bitrate_kbps >= 20_000);
     }
 
     #[test]
