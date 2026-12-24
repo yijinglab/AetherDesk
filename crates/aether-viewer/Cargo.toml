@@ -14,6 +14,7 @@ aether-net = { path = "../aether-net" }
 aether-proto = { path = "../aether-proto" }
 aether-render = { path = "../aether-render" }
 anyhow.workspace = true
+rand.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
 tokio.workspace = true

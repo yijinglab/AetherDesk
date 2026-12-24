@@ -38,7 +38,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -75,7 +75,30 @@ const INTERNAL_RELAY_PING: u8 = 0xFB;
 /// Relay RTT ping reply: `[0xFA, echo_ts_us (8B BE)]`.
 const INTERNAL_RELAY_PONG: u8 = 0xFA;
 
+/// Upper bound / cold-start value of the direct-route silence timeout.
+///
+/// Active video feedback refreshes the direct route every ~16 ms, so a fixed 1.6 s timeout keeps
+/// sending into a dead direct path long after it failed. The live timeout is now adaptive:
+/// `clamp(3 × EWMA(inter-arrival gap), 300 ms, 1600 ms)` (see `direct_silence_threshold_ms`), with
+/// the fixed 1600 ms retained until enough gap samples exist and whenever the estimate is large.
 const DIRECT_ROUTE_SILENCE_MS: u64 = 1_600;
+/// Lower bound of the adaptive direct-route silence timeout. Protects against jitter while still
+/// cutting the direct -> relay failover black screen from ~1.6 s to ~0.3 s.
+const DIRECT_ROUTE_SILENCE_FLOOR_MS: u64 = 300;
+/// Conservative multiplier applied to the measured inter-arrival EWMA. This is a deterministic
+/// approximation of `k × p99(arrival gap)` from the investigation report, not a real percentile:
+/// the EWMA uses fast attack / slow decay so it tracks the upper envelope of recent gaps.
+const DIRECT_ROUTE_SILENCE_GAP_MULTIPLIER: u64 = 3;
+/// Number of inter-arrival samples required before the adaptive timeout is trusted. Until then
+/// the historical fixed 1600 ms timeout is used so an early noisy estimate cannot cause a
+/// spurious direct -> relay failover during cold start.
+const DIRECT_ROUTE_MIN_GAP_SAMPLES: u32 = 8;
+/// Cap for a single inter-arrival sample so a long idle period cannot poison the EWMA.
+const DIRECT_ROUTE_MAX_GAP_SAMPLE_MS: u64 = 10_000;
+/// Consecutive unanswered direct probes required before a silent direct route is torn down.
+/// The adaptive timeout may be shorter than the 400 ms probe cadence when video stops (static
+/// screen), so teardown additionally requires explicit probe misses to avoid false positives.
+const DIRECT_PROBE_MISS_LIMIT: u32 = 2;
 const RELAY_ROUTE_SILENCE_MS: u64 = 4_000;
 const INITIAL_RELAY_RTT_GRACE_MS: u64 = 1_500;
 const STANDBY_PROBE_INTERVAL_MS: u64 = 2_000;
@@ -591,6 +614,23 @@ fn normalize_sock_addr(addr: SocketAddr) -> SocketAddr {
 
 const MAX_RELAY_HTTP_BODY_BYTES: usize = 64 * 1024;
 
+/// Process-wide shared relay control-plane client. `reqwest::Client` owns the connection pool, so
+/// reusing one instance avoids a fresh TCP + TLS handshake on every `/ping`, `/udp/session` call.
+/// Per-request timeouts are still passed via `RequestBuilder::timeout` because call sites use
+/// different budgets (800 ms ping, 2 s allocate/renew, 1.2 s delete).
+static RELAY_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn relay_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    if let Some(client) = RELAY_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("failed to build relay HTTP client")?;
+    Ok(RELAY_HTTP_CLIENT.get_or_init(|| client))
+}
+
 /// Returns `true` when two relay URLs share the exact same `(scheme, host, effective_port)`
 /// origin. Used to ensure `AETHER_RELAY_CONTROL_TOKEN` is NEVER leaked to third-party relays.
 pub fn same_relay_origin(a: &str, b: &str) -> bool {
@@ -621,14 +661,12 @@ async fn http_request_simple(
         .join(path)
         .with_context(|| format!("failed to join relay control path {path}"))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("failed to build relay HTTP client")?;
+    let client = relay_http_client()?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
         .with_context(|| format!("invalid HTTP method {method}"))?;
-    let mut req = client.request(http_method, full_url);
+    let mut req = client
+        .request(http_method, full_url)
+        .timeout(timeout);
     if let Some(tok) = bearer_token.filter(|t| !t.is_empty()) {
         req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
     }
@@ -790,6 +828,15 @@ struct DirectRoute {
     mode_label: &'static str,
     rtt_us: AtomicU32,
     last_rx_ms: AtomicU64,
+    /// EWMA of authenticated direct-packet inter-arrival gaps (ms), fast attack / slow decay.
+    rx_gap_ewma_ms: AtomicU32,
+    /// Number of inter-arrival samples folded into `rx_gap_ewma_ms` (saturates at the
+    /// cold-start sample threshold).
+    rx_gap_samples: AtomicU32,
+    /// Last time this route sent a direct liveness probe; used to detect unanswered probes.
+    last_probe_tx_ms: AtomicU64,
+    /// Consecutive 400 ms probe rounds with no direct packet received since the probe was sent.
+    probe_miss_streak: AtomicU32,
     slower_than_relay_streak: AtomicU32,
 }
 
@@ -1186,10 +1233,100 @@ impl UdpFastPath {
     #[inline]
     pub fn is_direct_active(&self) -> bool {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
-        self.active_direct
-            .read()
-            .as_ref()
-            .is_some_and(|r| now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed)) < DIRECT_ROUTE_SILENCE_MS)
+        self.active_direct.read().as_ref().is_some_and(|r| {
+            now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed))
+                < Self::direct_route_liveness_ms(r)
+        })
+    }
+
+    /// Adaptive direct-route silence timeout derived from measured packet inter-arrival gaps.
+    ///
+    /// This is a deterministic approximation of the investigation report's
+    /// `clamp(k × p99(arrival gap), 300 ms, 1600 ms)`, not an exact percentile. `rx_gap_ewma_ms`
+    /// tracks the upper envelope of recent gaps (fast attack / slow decay) and is multiplied by a
+    /// conservative factor of 3.
+    ///
+    /// Boundary behavior:
+    /// - Cold start: until `DIRECT_ROUTE_MIN_GAP_SAMPLES` samples exist the historical fixed
+    ///   1600 ms is returned, so an unreliable early estimate cannot cause a false disconnect.
+    /// - Active video: feedback arrives every ~16 ms, so `3 × 16 ms` is clamped to the 300 ms floor
+    ///   and direct -> relay failover happens in ~0.3 s instead of 1.6 s.
+    /// - Static screen: only the 400 ms keepalive probes refresh the route, so the EWMA rises to
+    ///   ~`UDP_FASTPATH_PUNCH_INTERVAL` and `3 × 400 ms = 1200 ms` (probe period × 3) is used.
+    #[inline]
+    fn direct_silence_threshold_ms(route: &DirectRoute) -> u64 {
+        Self::direct_silence_threshold_from_stats(
+            route.rx_gap_samples.load(Ordering::Relaxed),
+            route.rx_gap_ewma_ms.load(Ordering::Relaxed),
+        )
+    }
+
+    #[inline]
+    fn direct_silence_threshold_from_stats(samples: u32, ewma_ms: u32) -> u64 {
+        if samples < DIRECT_ROUTE_MIN_GAP_SAMPLES || ewma_ms == 0 {
+            return DIRECT_ROUTE_SILENCE_MS;
+        }
+        u64::from(ewma_ms)
+            .saturating_mul(DIRECT_ROUTE_SILENCE_GAP_MULTIPLIER)
+            .clamp(DIRECT_ROUTE_SILENCE_FLOOR_MS, DIRECT_ROUTE_SILENCE_MS)
+    }
+
+    /// Route-liveness threshold for public path-state queries (`is_direct_active`,
+    /// `active_route_snapshot`). It must span at least two 400 ms probe periods: callers poll on
+    /// that same cadence, and a healthy static-screen route may legitimately go ~400 ms between
+    /// packets, so a 300 ms liveness threshold would flap with probe phase. The data-plane send
+    /// path deliberately uses the shorter adaptive threshold for fast failover.
+    #[inline]
+    fn direct_route_liveness_ms(route: &DirectRoute) -> u64 {
+        let probe_floor_ms = (UDP_FASTPATH_PUNCH_INTERVAL.as_millis() as u64).saturating_mul(2);
+        Self::direct_silence_threshold_ms(route)
+            .max(probe_floor_ms)
+            .min(DIRECT_ROUTE_SILENCE_MS)
+    }
+
+    /// Records an authenticated direct packet from the active peer and folds its inter-arrival
+    /// gap into the route's adaptive-timeout estimator.
+    ///
+    /// `last_rx_ms` is advanced with `fetch_max` so the very first packet after promotion seeds
+    /// the estimator instead of being measured against the promotion timestamp. Zero-length gaps
+    /// (multiple calls within the same millisecond) are ignored.
+    #[inline]
+    fn note_direct_rx(route: &DirectRoute, now_ms: u64) {
+        let prev = route.last_rx_ms.fetch_max(now_ms, Ordering::Relaxed);
+        if prev == 0 || now_ms <= prev {
+            return;
+        }
+        let gap_ms = now_ms
+            .saturating_sub(prev)
+            .min(DIRECT_ROUTE_MAX_GAP_SAMPLE_MS) as u32;
+        let _ = route.rx_gap_ewma_ms.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |est| {
+                Some(if est == 0 || gap_ms > est {
+                    // Fast attack: a single large gap immediately raises the timeout so an
+                    // active -> static transition cannot be mistaken for a dead link.
+                    gap_ms
+                } else {
+                    // Slow decay: keep the timeout conservative after jitter/loss bursts.
+                    ((u64::from(est) * 3 + u64::from(gap_ms)) / 4) as u32
+                })
+            },
+        );
+        let _ = route.rx_gap_samples.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |samples| (samples < DIRECT_ROUTE_MIN_GAP_SAMPLES).then_some(samples + 1),
+        );
+    }
+
+    /// Sends one direct liveness probe and records its transmit timestamp for the unanswered-probe
+    /// check in `send_punch`.
+    #[inline]
+    fn probe_direct_route(&self, route: &DirectRoute, now_ms: u64) {
+        route.last_probe_tx_ms.store(now_ms, Ordering::Relaxed);
+        let nonce = OsRng.next_u64();
+        let _ = self.send_direct_probe_req(&route.socket, route.peer_addr, nonce);
     }
 
     /// Temporarily parks the XDP UDP relay route (e.g. when sustained >=35% UDP packet loss
@@ -1234,7 +1371,9 @@ impl UdpFastPath {
     pub fn active_route_snapshot(&self) -> Option<UdpFastPathRoute> {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         if let Some(route) = self.active_direct.read().as_ref() {
-            if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed)) < DIRECT_ROUTE_SILENCE_MS {
+            if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
+                < Self::direct_route_liveness_ms(route)
+            {
                 return Some(UdpFastPathRoute::DirectP2p {
                     peer_addr: route.peer_addr,
                     rtt_us: route.rtt_us.load(Ordering::Relaxed),
@@ -1336,7 +1475,7 @@ impl UdpFastPath {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         if let Some(route) = self.active_direct.read().as_ref() {
             if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
-                < DIRECT_ROUTE_SILENCE_MS
+                < Self::direct_silence_threshold_ms(route)
             {
                 if route.peer_addr.is_ipv6() || route.mode_label == "VPN-Direct" {
                     return 1180;
@@ -1429,7 +1568,8 @@ impl UdpFastPath {
 
     /// Periodic 400ms keepalive & path-health heartbeat:
     /// - Keeps active Direct P2P NAT pinhole warm and refreshes live direct RTT.
-    /// - Detects mid-session Direct P2P drop (`>= 1.6 s`) for 0-ms XDP Relay failback + re-punch.
+    /// - Detects mid-session Direct P2P drop using the adaptive silence timeout plus explicit
+    ///   unanswered-probe confirmation, then fails back to XDP Relay and triggers re-punch.
     /// - Keeps standby XDP Relay `SESSION_MAP` warm (41 B every 400 ms = 0.8 Kbps) for hitless failover.
     pub fn send_punch(&self) -> bool {
         if self.closed.load(Ordering::Acquire) {
@@ -1437,30 +1577,52 @@ impl UdpFastPath {
         }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         let mut direct_alive = false;
-        let stale_direct = {
+        let mut stale_direct = false;
+        let mut stale_detail: Option<(u64, u64)> = None;
+        {
             let guard = self.active_direct.read();
             if let Some(route) = guard.as_ref() {
-                if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
-                    >= DIRECT_ROUTE_SILENCE_MS
-                {
-                    true
+                let last_rx = route.last_rx_ms.load(Ordering::Relaxed);
+                let silence_ms = now_ms.saturating_sub(last_rx);
+                let silence_limit_ms = Self::direct_silence_threshold_ms(route);
+
+                // Track whether the previous probe round produced any direct packet. This is
+                // evaluated every tick (even while silence is below the limit) so the miss streak
+                // is already warm when the adaptive limit is reached.
+                let last_probe_tx = route.last_probe_tx_ms.load(Ordering::Relaxed);
+                if last_probe_tx == 0 || last_rx > last_probe_tx {
+                    route.probe_miss_streak.store(0, Ordering::Relaxed);
                 } else {
-                    let nonce = OsRng.next_u64();
-                    let _ = self.send_direct_probe_req(&route.socket, route.peer_addr, nonce);
-                    direct_alive = true;
-                    false
+                    let _ = route.probe_miss_streak.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |misses| Some(misses.saturating_add(1)),
+                    );
                 }
-            } else {
-                false
+                let probe_misses = route.probe_miss_streak.load(Ordering::Relaxed);
+
+                // The adaptive limit can be shorter than the 400 ms probe cadence when video
+                // feedback stops (static screen). Require explicit unanswered probes before
+                // tearing the route down so a live-but-idle direct path is not mistaken for dead.
+                if silence_ms >= silence_limit_ms && probe_misses >= DIRECT_PROBE_MISS_LIMIT {
+                    stale_direct = true;
+                    stale_detail = Some((silence_limit_ms, silence_ms));
+                } else {
+                    self.probe_direct_route(route, now_ms);
+                    direct_alive = true;
+                }
             }
-        };
+        }
         if stale_direct {
             if let Some(old) = self.active_direct.write().take() {
+                let (limit_ms, silence_ms) = stale_detail.unwrap_or((DIRECT_ROUTE_SILENCE_MS, 0));
                 tracing::warn!(
-                    "Direct P2P UDP path {} ({}) silent >= {}ms; failing back to relay & triggering re-punch",
+                    "Direct P2P UDP path {} ({}) silent {}ms (adaptive limit {}ms, {} unanswered probes); failing back to relay & triggering re-punch",
                     old.peer_addr,
                     old.mode_label,
-                    DIRECT_ROUTE_SILENCE_MS
+                    silence_ms,
+                    limit_ms,
+                    DIRECT_PROBE_MISS_LIMIT
                 );
                 self.repunch_needed.store(true, Ordering::Release);
             }
@@ -1515,7 +1677,7 @@ impl UdpFastPath {
             let guard = self.active_direct.read();
             if let Some(route) = guard.as_ref() {
                 if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
-                    < DIRECT_ROUTE_SILENCE_MS
+                    < Self::direct_silence_threshold_ms(route)
                 {
                     if self.seal_and_send_on(&route.socket, route.peer_addr, true, plaintext) {
                         return true;
@@ -1542,7 +1704,7 @@ impl UdpFastPath {
             let guard = self.active_direct.read();
             if let Some(route) = guard.as_ref() {
                 if now_ms.saturating_sub(route.last_rx_ms.load(Ordering::Relaxed))
-                    < DIRECT_ROUTE_SILENCE_MS
+                    < Self::direct_silence_threshold_ms(route)
                 {
                     return Some((Arc::clone(&route.socket), route.peer_addr, true));
                 }
@@ -1730,7 +1892,7 @@ impl UdpFastPath {
                     ((u64::from(prev_rtt) * 3 + u64::from(rtt_us)) / 4) as u32
                 };
                 cur.rtt_us.store(smoothed_rtt, Ordering::Relaxed);
-                cur.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                Self::note_direct_rx(cur, now_ms);
 
                 if should_keep_direct_over_relay(
                     cur.mode_label,
@@ -1790,7 +1952,7 @@ impl UdpFastPath {
 
         if let Some(cur) = guard.as_ref() {
             let cur_alive = now_ms.saturating_sub(cur.last_rx_ms.load(Ordering::Relaxed))
-                < DIRECT_ROUTE_SILENCE_MS;
+                < Self::direct_silence_threshold_ms(cur);
             if cur_alive {
                 let cur_cost = Self::route_cost_us(cur.mode_label, cur.rtt_us.load(Ordering::Relaxed));
                 let new_cost = Self::route_cost_us(mode_label, rtt_us);
@@ -1806,6 +1968,10 @@ impl UdpFastPath {
             mode_label,
             rtt_us: AtomicU32::new(rtt_us),
             last_rx_ms: AtomicU64::new(now_ms),
+            rx_gap_ewma_ms: AtomicU32::new(0),
+            rx_gap_samples: AtomicU32::new(0),
+            last_probe_tx_ms: AtomicU64::new(0),
+            probe_miss_streak: AtomicU32::new(0),
             slower_than_relay_streak: AtomicU32::new(0),
         });
         *guard = Some(promoted);
@@ -1994,7 +2160,7 @@ impl UdpFastPath {
             let guard = self.active_direct.read();
             if let Some(cur) = guard.as_ref() {
                 if cur.peer_addr == src_addr {
-                    cur.last_rx_ms.store(now_ms, Ordering::Relaxed);
+                    Self::note_direct_rx(cur, now_ms);
                 }
             }
         }
@@ -2007,7 +2173,7 @@ impl UdpFastPath {
             if !is_primary {
                 let losing_aux = self.active_direct.read().as_ref().is_some_and(|r| {
                     now_ms.saturating_sub(r.last_rx_ms.load(Ordering::Relaxed))
-                        < DIRECT_ROUTE_SILENCE_MS
+                        < Self::direct_silence_threshold_ms(r)
                         && !Arc::ptr_eq(&r.socket, via_sock)
                 });
                 if losing_aux {
@@ -2948,6 +3114,44 @@ impl UdpFastPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_silence_threshold_adaptive_bounds_and_cold_start() {
+        // Cold start: an unreliable early estimate must keep the historical fixed 1600 ms.
+        assert_eq!(
+            UdpFastPath::direct_silence_threshold_from_stats(0, 16),
+            DIRECT_ROUTE_SILENCE_MS
+        );
+        assert_eq!(
+            UdpFastPath::direct_silence_threshold_from_stats(
+                DIRECT_ROUTE_MIN_GAP_SAMPLES - 1,
+                16
+            ),
+            DIRECT_ROUTE_SILENCE_MS
+        );
+        // Active video: ~16 ms feedback gaps -> 3 × 16 ms, clamped to the 300 ms floor.
+        assert_eq!(
+            UdpFastPath::direct_silence_threshold_from_stats(
+                DIRECT_ROUTE_MIN_GAP_SAMPLES,
+                16
+            ),
+            DIRECT_ROUTE_SILENCE_FLOOR_MS
+        );
+        // Static screen: only 400 ms probes arrive -> probe period × 3 = 1200 ms.
+        let probe_ms = UDP_FASTPATH_PUNCH_INTERVAL.as_millis() as u32;
+        assert_eq!(
+            UdpFastPath::direct_silence_threshold_from_stats(
+                DIRECT_ROUTE_MIN_GAP_SAMPLES,
+                probe_ms
+            ),
+            u64::from(probe_ms) * DIRECT_ROUTE_SILENCE_GAP_MULTIPLIER
+        );
+        // Large estimates are capped at the original 1600 ms (never more conservative).
+        assert_eq!(
+            UdpFastPath::direct_silence_threshold_from_stats(u32::MAX, 4_000),
+            DIRECT_ROUTE_SILENCE_MS
+        );
+    }
 
     #[test]
     fn e2ee_seal_and_open_roundtrip_and_tamper_reject() {

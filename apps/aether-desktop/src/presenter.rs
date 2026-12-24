@@ -4020,9 +4020,19 @@ pub async fn serve_authenticated_peer(
                 let last_in = last_input_cap.load(Ordering::Relaxed);
                 let now_ms = session_input_epoch.elapsed().as_millis() as u64;
                 let input_active = last_in > 0 && now_ms.saturating_sub(last_in) <= 1_500;
+                // Phase 2.1 (01-W1): a 60 Hz video/animation/scroll frame arriving with no input
+                // at all (watching playback, a passive screen-share) used to always fall into the
+                // 8 ms low-power branch below -- unsynchronized with the ~16.6 ms frame cadence,
+                // so the DXGI-ready-to-discovered delay averaged ~+4-4.5 ms (p99 ~+8-9 ms) on top
+                // of whatever DWM/VBlank already costs. `last_pixel_store_at` (already tracked for
+                // the backpressure check above) doubles as "motion is actively ongoing": within
+                // ~300 ms of the last real stored frame, keep the tight 1 ms poll even without
+                // input, and only fall back to the lazy 8 ms wait once the desktop has genuinely
+                // settled.
+                let recently_moving = last_pixel_store_at.elapsed() < Duration::from_millis(300);
                 wake_cap.wait_since_timeout(
                     wake_gen_before_poll,
-                    Duration::from_millis(if input_active || has_cursor_tick {
+                    Duration::from_millis(if input_active || has_cursor_tick || recently_moving {
                         1
                     } else {
                         8

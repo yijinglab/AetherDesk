@@ -1394,10 +1394,10 @@ pub struct AmfDecoder {
         u32,
         u32,
     )>,
-    /// Cached 2-slot ping-pong linear NV12 staging textures matching `(desc.Width, desc.Height)`
-    /// 1:1 so WDDM never stalls `CopyResource` waiting for the prior frame's `Unmap` fence.
-    staging_nv12: [Option<(ID3D11Texture2D, u32, u32)>; 2],
-    staging_cursor: usize,
+    /// Up to 3-slot `Arc`-owned linear NV12 staging textures matching `(desc.Width, desc.Height)`
+    /// 1:1. A slot is only reused when `Arc::strong_count == 1` (the render thread no longer holds
+    /// the previous zero-copy frame), mirroring the MF-DXVA `staging_ring` handoff.
+    staging_nv12: Vec<(std::sync::Arc<ID3D11Texture2D>, u32, u32)>,
     verified_good_frames: u32,
     cached_zero_uv_rows: Option<usize>,
     codec: VideoCodec,
@@ -1426,8 +1426,7 @@ impl Drop for AmfDecoder {
             {
                 let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
                 self.gpu_srv_ring.clear();
-                self.staging_nv12 = [None, None];
-                self.staging_cursor = 0;
+                self.staging_nv12.clear();
                 self.verified_good_frames = 0;
                 self.cached_zero_uv_rows = None;
                 self.d3d_context.Flush();
@@ -1558,8 +1557,7 @@ impl AmfDecoder {
                 multithread,
                 shared_adapter_luid,
                 gpu_srv_ring: Vec::with_capacity(4),
-                staging_nv12: [None, None],
-                staging_cursor: 0,
+                staging_nv12: Vec::with_capacity(3),
                 verified_good_frames: 0,
                 cached_zero_uv_rows: None,
                 codec,
@@ -1709,8 +1707,7 @@ impl AmfDecoder {
             // `AMFDX11Locker` (`LockDX11`) + `ID3D11Multithread` right after releasing old AMF DPB & staging textures.
             let _lock = AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
             self.gpu_srv_ring.clear();
-            self.staging_nv12 = [None, None];
-            self.staging_cursor = 0;
+            self.staging_nv12.clear();
             self.verified_good_frames = 0;
             self.cached_zero_uv_rows = None;
             self.d3d_context.Flush();
@@ -1825,8 +1822,7 @@ impl AmfDecoder {
                     let _lock =
                         AmfContextDx11Lock::acquire(self.context, self.multithread.as_ref());
                     self.gpu_srv_ring.clear();
-                    self.staging_nv12 = [None, None];
-                    self.staging_cursor = 0;
+                    self.staging_nv12.clear();
                     self.verified_good_frames = 0;
                     self.cached_zero_uv_rows = None;
                     self.d3d_context.Flush();
@@ -2065,15 +2061,28 @@ impl AmfDecoder {
             }
         }
 
-        let slot_idx = self.staging_cursor & 1;
-        self.staging_cursor = self.staging_cursor.wrapping_add(1);
-        let need_staging = !matches!(
-            self.staging_nv12[slot_idx],
-            Some((_, sw, sh)) if sw == desc.Width && sh == desc.Height
-        );
-        if need_staging {
-            if self.staging_nv12[slot_idx].take().is_some() {
-                self.d3d_context.Flush();
+        // Drop any idle mismatched-size staging textures without touching slots still owned by
+        // in-flight zero-copy render frames (`Arc::strong_count > 1`).
+        let before_len = self.staging_nv12.len();
+        self.staging_nv12.retain(|(t, sw, sh)| {
+            std::sync::Arc::strong_count(t) > 1 || (*sw == desc.Width && *sh == desc.Height)
+        });
+        if self.staging_nv12.len() != before_len {
+            self.d3d_context.Flush();
+        }
+
+        // Only reuse a staging texture whose `Arc::strong_count == 1` (100% exclusive to the
+        // decoder) so `CopyResource` can never race with the render thread `Map`ping an
+        // in-flight zero-copy frame.
+        let mut chosen_idx = self.staging_nv12.iter().position(|(t, sw, sh)| {
+            *sw == desc.Width && *sh == desc.Height && std::sync::Arc::strong_count(t) == 1
+        });
+        if chosen_idx.is_none() {
+            if self.staging_nv12.len() >= 3 {
+                tracing::debug!(
+                    "AMF NV12 staging ring saturated (3 in-flight frames); falling back to host readback"
+                );
+                return None;
             }
             let st_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.Width,
@@ -2091,18 +2100,25 @@ impl AmfDecoder {
                 MiscFlags: 0,
             };
             let mut tex: Option<ID3D11Texture2D> = None;
-            if self
+            if let Err(e) = self
                 .d3d_device
                 .CreateTexture2D(&st_desc, None, Some(&mut tex))
-                .is_err()
             {
+                tracing::debug!(
+                    "AMF NV12 staging CreateTexture2D failed ({e}); falling back to host readback"
+                );
                 return None;
             }
-            self.staging_nv12[slot_idx] = tex.map(|t| (t, desc.Width, desc.Height));
+            let created = tex?;
+            self.staging_nv12
+                .push((std::sync::Arc::new(created), desc.Width, desc.Height));
+            chosen_idx = Some(self.staging_nv12.len() - 1);
         }
-        let (staging_tex, st_w, st_h) = self.staging_nv12[slot_idx].as_ref()?;
+        let slot_idx = chosen_idx?;
+        let (staging_tex, st_w, st_h) = &self.staging_nv12[slot_idx];
+        let staging_tex_arc = std::sync::Arc::clone(staging_tex);
         let (st_w, st_h) = (*st_w, *st_h);
-        let dst_res: ID3D11Resource = staging_tex.cast().ok()?;
+        let dst_res: ID3D11Resource = staging_tex.as_ref().cast().ok()?;
         let src_res: ID3D11Resource = src_tex.cast().ok()?;
         if desc.ArraySize <= 1 && desc.MipLevels <= 1 && subresource == 0 {
             self.d3d_context.CopyResource(&dst_res, &src_res);
@@ -2179,6 +2195,75 @@ impl AmfDecoder {
                 need_in_place_uv_shift = zero_uv_rows;
             }
         }
+
+        // Fast-path Viewer GPU Zero-Copy: when no in-place UV shift repair is required and
+        // `AETHER_GPU_ZERO_COPY != 0`, verify non-zero canary samples directly on the mapped DX11
+        // staging slice and hand the `ID3D11Texture2D` straight to `aether-render` with ZERO
+        // `Vec<u8>` intermediate copy. This mirrors the MF-DXVA `staging_ring` handoff:
+        // `dxgi_manager` is None because AMF has no `IMFDXGIDeviceManager`; the render-side
+        // `WinD3d11ZeroCopySurface::with_locked_nv12` serializes `Map` with AMF's VCN thread via
+        // the same `ID3D11Multithread` lock (`SetMultithreadProtected(TRUE)` on this device), and
+        // the `Arc::strong_count == 1` slot check guarantees the texture is not still in use.
+        if need_in_place_uv_shift == 0 && crate::gpu_surface::gpu_zero_copy_allowed() {
+            let mut all_zero = true;
+            let step_y = (h / 8).max(1);
+            let step_x = (w / 8).max(1);
+            'canary: for ry in (0..h).step_by(step_y) {
+                let row_off = ry * pitch;
+                for rx in (0..w).step_by(step_x) {
+                    if src[row_off + rx] != 0 {
+                        all_zero = false;
+                        break 'canary;
+                    }
+                }
+            }
+            if all_zero {
+                let step_uv = (ch / 8).max(1);
+                'uv_canary: for ry in (0..ch).step_by(step_uv) {
+                    let row_off = uv_base + ry * pitch;
+                    for rx in (0..w).step_by(step_x) {
+                        if src[row_off + rx] != 0 {
+                            all_zero = false;
+                            break 'uv_canary;
+                        }
+                    }
+                }
+            }
+            if !all_zero {
+                self.d3d_context.Unmap(&dst_res, 0);
+                let surf = crate::gpu_surface::GpuDecodedSurface::from_win_d3d11_staging(
+                    self.d3d_context.clone(),
+                    self.multithread.clone(),
+                    None,
+                    staging_tex_arc,
+                    w as u32,
+                    h as u32,
+                    uv_base,
+                    mapped_cap,
+                );
+                let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
+                    width: 0,
+                    height: 0,
+                    chroma: ChromaMode::Nv12,
+                    bt709,
+                    y_plane: Vec::new(),
+                    u_plane: Vec::new(),
+                    v_plane: Vec::new(),
+                    gpu_surface: None,
+                });
+                out.width = w as u32;
+                out.height = h as u32;
+                out.chroma = ChromaMode::Nv12;
+                out.bt709 = bt709;
+                out.y_plane.clear();
+                out.u_plane.clear();
+                out.v_plane.clear();
+                out.gpu_surface = Some(surf);
+                self.verified_good_frames = self.verified_good_frames.saturating_add(1);
+                return Some(Ok(out));
+            }
+        }
+
         let mut out = recycle.unwrap_or_else(|| DecodedYuvPlanes {
             width: w as u32,
             height: h as u32,

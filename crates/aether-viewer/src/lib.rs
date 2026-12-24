@@ -797,7 +797,19 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
                     let _ = proxy_net.send_event(ViewportEvent::CloseSession);
                     break;
                 }
-                let backoff = if attempt <= 8 {
+                let backoff = if attempt == 1 {
+                    // Phase 2.5 (02-§5): the very first reconnect attempt used to wait a fixed
+                    // 1000 ms before trying again. The common case is a brief network blip that
+                    // has already cleared by the time we notice, so most reconnects only need
+                    // this first attempt to succeed -- waiting a full second before even trying
+                    // wastes ~0.8-0.9 s on the critical path. 0-200 ms jitter (instead of, say, a
+                    // fixed 100 ms) also avoids a fleet of Viewers all reconnecting to the same
+                    // Host/relay in lockstep after a shared outage; subsequent attempts can stay
+                    // on the fixed schedule below since this one jittered offset already
+                    // desynchronizes their absolute timing.
+                    use rand::Rng;
+                    Duration::from_millis(rand::rngs::OsRng.gen_range(0..=200))
+                } else if attempt <= 8 {
                     Duration::from_millis(1000)
                 } else {
                     Duration::from_millis(1600)
@@ -2023,7 +2035,19 @@ fn spawn_hosted_session_in_hub(
                     }
                     break;
                 }
-                let backoff = if attempt <= 8 {
+                let backoff = if attempt == 1 {
+                    // Phase 2.5 (02-§5): the very first reconnect attempt used to wait a fixed
+                    // 1000 ms before trying again. The common case is a brief network blip that
+                    // has already cleared by the time we notice, so most reconnects only need
+                    // this first attempt to succeed -- waiting a full second before even trying
+                    // wastes ~0.8-0.9 s on the critical path. 0-200 ms jitter (instead of, say, a
+                    // fixed 100 ms) also avoids a fleet of Viewers all reconnecting to the same
+                    // Host/relay in lockstep after a shared outage; subsequent attempts can stay
+                    // on the fixed schedule below since this one jittered offset already
+                    // desynchronizes their absolute timing.
+                    use rand::Rng;
+                    Duration::from_millis(rand::rngs::OsRng.gen_range(0..=200))
+                } else if attempt <= 8 {
                     Duration::from_millis(1000)
                 } else {
                     Duration::from_millis(1600)
