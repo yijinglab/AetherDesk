@@ -25,7 +25,7 @@ use aether_proto::{
     FileTransferFrame, InputEvent, InputOrderer, ReceiverFeedbackDatagram, SequencedInputFrame,
     TerminalStreamMsg, CAP_AUDIO_STREAM, CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA,
     CAP_CLIPBOARD_SYNC, CAP_CODEC_NEGOTIATION, CAP_DRAG_DROP_FILES, CAP_FILE_RESUME,
-    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH,
+    CAP_FILE_TRANSFER, CAP_INPUT_CONTROL, CAP_INTRA_REFRESH, CAP_MEDIA_PATH_V2, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC,
     CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION, CURSOR_SHAPE_CACHE_CAPACITY,
 };
@@ -306,6 +306,18 @@ pub async fn serve_authenticated_peer(
         .or_else(crate::load_saved_relay_url);
     let granted_caps = session.granted_caps;
     let p2p_punch_enabled = (granted_caps & CAP_P2P_UDP_PUNCH) != 0 && !relay_forced;
+    // Phase 3 A3 (`CAP_MEDIA_PATH_V2`, aether-proto doc comment): per-session gate for every
+    // `path_arbiter_enabled()` check below. The env flag alone is process-wide and says nothing
+    // about which Viewer is on the other end of *this* session -- an old Viewer that never
+    // requested this bit (or a Host build that granted it before this Viewer connected and then
+    // had the flag flipped, though that is not a supported runtime reconfiguration) would keep
+    // running its own independent fast-path teardown (`emit_hud`'s old A3f logic) while this
+    // Host's negotiator stopped doing the one thing that used to keep both sides' judgment in
+    // sync. `session.granted_caps` already reflects the Host's own grant decision
+    // (`grant_media_path_v2_if_requested` in aether-net, itself conditioned on
+    // `path_arbiter_enabled()`), so checking both here is belt-and-suspenders, not redundant: it
+    // stays correct even if the flag were ever toggled mid-process.
+    let media_path_v2_granted = (granted_caps & CAP_MEDIA_PATH_V2) != 0;
     let ctrl_tx = Arc::new(tokio::sync::Mutex::new(session.ctrl_tx));
     let frame_sent_times = Arc::new(Mutex::new(VecDeque::<(u32, Instant, u32)>::with_capacity(64)));
     let retransmit_cache = Arc::new(Mutex::new(ShardRetransmitCache::new(32)));
@@ -540,7 +552,9 @@ pub async fn serve_authenticated_peer(
                 // traces exactly this -- judging "is QUIC clean" from the currently-active
                 // carrier's own loss reading forms a feedback loop that tears the fast path back
                 // down the instant it successfully takes over.
-                if quic_direct_clean && !aether_net::path_policy::path_arbiter_enabled() {
+                if quic_direct_clean
+                    && !(aether_net::path_policy::path_arbiter_enabled() && media_path_v2_granted)
+                {
                     if let Some(old_fp) = fp_slot.lock().take() {
                         old_fp.mark_closed();
                     }
@@ -749,7 +763,8 @@ pub async fn serve_authenticated_peer(
                                 // cursor/audio are. Unchanged with the flag off: always prefer
                                 // fast path when it can send.
                                 let prefer_fastpath_nack =
-                                    !aether_net::path_policy::path_arbiter_enabled()
+                                    !(aether_net::path_policy::path_arbiter_enabled()
+                                        && media_path_v2_granted)
                                         || rx_path_arbiter.lock().as_ref().is_none_or(|a| {
                                             a.current().transport
                                                 == aether_net::path_policy::Transport::FastPath
@@ -833,7 +848,8 @@ pub async fn serve_authenticated_peer(
                     // further down in this loop are untouched and still apply regardless.
                     if quic_direct_clean
                         && !fp.is_direct_active()
-                        && !aether_net::path_policy::path_arbiter_enabled()
+                        && !(aether_net::path_policy::path_arbiter_enabled()
+                            && media_path_v2_granted)
                     {
                         tracing::info!(
                             "low-RTT clean QUIC direct path promoted; parking Tier-4 XDP UDP fast-path"
@@ -2396,7 +2412,9 @@ pub async fn serve_authenticated_peer(
                         // encode loop's `fast_direct_path` (same meaning, same fallback when the
                         // arbiter has no decision yet) without sharing any state with it -- NACK
                         // retransmission runs in its own task, decoupled from the video pacer.
-                        let fast_direct_now = if aether_net::path_policy::path_arbiter_enabled() {
+                        let fast_direct_now = if aether_net::path_policy::path_arbiter_enabled()
+                            && media_path_v2_granted
+                        {
                             path_arbiter_nack
                                 .lock()
                                 .as_ref()
@@ -4308,7 +4326,8 @@ pub async fn serve_authenticated_peer(
                     // independent of whatever the video encode loop was doing. With the flag off,
                     // or before the arbiter has any decision yet, this is unchanged: always
                     // prefer fast path when it can send, fall back to QUIC otherwise.
-                    let prefer_fastpath_cursor = !aether_net::path_policy::path_arbiter_enabled()
+                    let prefer_fastpath_cursor = !(aether_net::path_policy::path_arbiter_enabled()
+                        && media_path_v2_granted)
                         || path_arbiter_cap.lock().as_ref().is_none_or(|a| {
                             a.current().transport == aether_net::path_policy::Transport::FastPath
                         });
@@ -5282,7 +5301,9 @@ pub async fn serve_authenticated_peer(
                 // `udp_fp_ready_now`, the pacer filter); only its source changes here. Falls back
                 // to the RTT-based reading if the shared arbiter has not been initialized yet
                 // (e.g. the very first tick, before `ctrl_task` has processed any feedback).
-                let fast_direct_path = if aether_net::path_policy::path_arbiter_enabled() {
+                let fast_direct_path = if aether_net::path_policy::path_arbiter_enabled()
+                    && media_path_v2_granted
+                {
                     path_arbiter_enc
                         .lock()
                         .as_ref()
@@ -6205,7 +6226,8 @@ pub async fn serve_authenticated_peer(
                 // share any state with the video pacer's `fast_direct_path`. Unchanged with the
                 // flag off or before the arbiter has a decision yet: always prefer fast path when
                 // it can send.
-                let prefer_fastpath_audio = !aether_net::path_policy::path_arbiter_enabled()
+                let prefer_fastpath_audio = !(aether_net::path_policy::path_arbiter_enabled()
+                    && media_path_v2_granted)
                     || path_arbiter_audio.lock().as_ref().is_none_or(|a| {
                         a.current().transport == aether_net::path_policy::Transport::FastPath
                     });

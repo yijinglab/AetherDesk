@@ -19,7 +19,7 @@ use aether_proto::{
     ReceiverFeedbackDatagram, TerminalStreamMsg, VideoShardHeader, CAP_AUDIO_CONTROL,
     CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
-    CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
+    CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_MEDIA_PATH_V2, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
     CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIDEO_PIPELINE_WATCHDOG, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
@@ -5425,7 +5425,20 @@ async fn run_viewer_streams(
             let quic_direct_preferred =
                 aether_net::should_prefer_quic_direct(path.as_ref(), effective_relay_rtt, loss_pm);
             let fp_is_direct = matches!(fp_route, Some(UdpFastPathRoute::DirectP2p { .. }));
-            if quic_direct_preferred && !fp_is_direct && udp_fp_hud.read().is_some() {
+            // Phase 3 A3 (05-phase3-design doc §2.7/§3.3, `CAP_MEDIA_PATH_V2`): once the Host has
+            // granted this bit, it has promised this session's negotiator is itself running the
+            // new unconditional-establish / lazy-teardown logic and no longer depends on this
+            // Viewer's own independent judgment -- tearing the fast path down here too would
+            // fight the Host for control (05 doc §1.3 "机制3": the Host keeps it alive, the
+            // Viewer tears it down, the Host's receive side goes silent for ~4s, rebinds, and the
+            // cycle repeats). Unchanged -- this HUD-local teardown still runs exactly as before --
+            // whenever the Host has not granted it: an old Host, or a new Host that was not
+            // itself opted into `AETHER_PATH_ARBITER`.
+            if quic_direct_preferred
+                && !fp_is_direct
+                && udp_fp_hud.read().is_some()
+                && (granted_caps & CAP_MEDIA_PATH_V2) == 0
+            {
                 if let Some(old_fp) = udp_fp_hud.write().take() {
                     old_fp.mark_closed();
                 }

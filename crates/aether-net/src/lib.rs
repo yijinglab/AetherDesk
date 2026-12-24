@@ -18,7 +18,7 @@ use aether_proto::{
     SignedNodeLease, AETHER_ALPN, AUTH_REJECT_INVALID_DUAL_PASSCODE, AUTH_REJECT_INVALID_PASSCODE,
     AUTH_REJECT_MANUAL_DECLINED, AUTH_REJECT_MANUAL_TIMEOUT, CAP_AUDIO_CONTROL,
     CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
-    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
+    CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_MEDIA_PATH_V2, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE,
     CAP_VIDEO_PIPELINE_WATCHDOG,
     CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC, CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION,
@@ -824,6 +824,20 @@ impl KnownPeerStore {
         if let Ok(json) = serde_json::to_vec_pretty(map) {
             let _ = std::fs::write(&self.file_path, json);
         }
+    }
+}
+
+/// Phase 3 A3 (`CAP_MEDIA_PATH_V2`, `aether-proto`): the one capability bit a Host grants
+/// conditionally rather than unconditionally masking into `granted_caps` like every other bit.
+/// Granting it when this Host is not itself running the new arbiter-driven negotiator logic
+/// (`AETHER_PATH_ARBITER` off) would tell the Viewer to stop its own independent fast-path
+/// teardown for no reason, with nothing on the Host side actually taking over that
+/// responsibility -- see `CAP_MEDIA_PATH_V2`'s doc comment for the full "机制3" rationale.
+fn grant_media_path_v2_if_requested(requested_caps: u32) -> u32 {
+    if path_policy::path_arbiter_enabled() {
+        requested_caps & CAP_MEDIA_PATH_V2
+    } else {
+        0
     }
 }
 
@@ -3007,7 +3021,8 @@ impl AetherNode {
                     | CAP_INTRA_REFRESH
                     | CAP_AV1_CODEC
                     | CAP_VIDEO_PAUSE
-                    | CAP_CLIPBOARD_LAZY,
+                    | CAP_CLIPBOARD_LAZY
+                    | CAP_MEDIA_PATH_V2,
             },
         )
         .await?;
@@ -3505,7 +3520,8 @@ impl AetherNode {
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
                         | CAP_CLIPBOARD_LAZY
-                        | CAP_VIDEO_PIPELINE_WATCHDOG);
+                        | CAP_VIDEO_PIPELINE_WATCHDOG)
+                    | grant_media_path_v2_if_requested(requested_caps);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -3685,7 +3701,8 @@ impl AetherNode {
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
                         | CAP_CLIPBOARD_LAZY
-                        | CAP_VIDEO_PIPELINE_WATCHDOG);
+                        | CAP_VIDEO_PIPELINE_WATCHDOG)
+                    | grant_media_path_v2_if_requested(requested_caps);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3849,7 +3866,8 @@ impl AetherNode {
                     | CAP_AV1_CODEC
                     | CAP_VIDEO_PAUSE
                     | CAP_CLIPBOARD_LAZY
-                    | CAP_VIDEO_PIPELINE_WATCHDOG);
+                    | CAP_VIDEO_PIPELINE_WATCHDOG)
+                | grant_media_path_v2_if_requested(requested_caps);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

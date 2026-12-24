@@ -114,6 +114,18 @@ pub const CAP_CLIPBOARD_LAZY: u32 = 1 << 24;
 /// which exist because a stuck/wedged hardware capture or encoder session cannot be unstuck by a
 /// keyframe request alone (nothing is flowing through the pipeline to re-key).
 pub const CAP_VIDEO_PIPELINE_WATCHDOG: u32 = 1 << 25;
+/// Phase 3 A3 (05-phase3-design-network-path-unification.md §2.7/§3.3): indicates the Viewer
+/// will stop independently tearing down the UDP fast path whenever it judges QUIC direct "clean
+/// enough" on its own (`emit_hud`'s historical teardown, since removed behind this capability --
+/// see `aether_viewer::lib`). A Host only grants this when `AETHER_PATH_ARBITER=1` is active for
+/// this session (`aether_net::path_policy::path_arbiter_enabled`): granting it is the promise
+/// that this specific session's negotiator is itself using the new unconditional-establish /
+/// lazy-teardown logic and will not depend on the Viewer's own independent judgment anymore. A
+/// Viewer that never requests it (older binaries) or whose Host never grants it (flag off, or an
+/// older Host that predates this bit) keeps doing its own teardown exactly as before -- the two
+/// sides disagreeing about who owns this decision is exactly the oscillation (05 doc §1.3
+/// "机制3") this capability exists to prevent.
+pub const CAP_MEDIA_PATH_V2: u32 = 1 << 26;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
