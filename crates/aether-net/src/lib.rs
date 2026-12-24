@@ -3,6 +3,7 @@ pub mod dir_browse;
 pub mod file_transfer_v2;
 pub mod lan_discovery;
 pub mod nat_traversal;
+pub mod path_policy;
 pub mod tcp_tunnel;
 pub mod udp_fastpath;
 
