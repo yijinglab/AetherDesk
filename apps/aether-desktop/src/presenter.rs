@@ -293,6 +293,28 @@ pub async fn serve_authenticated_peer(
     let last_idr_sent_us = Arc::new(AtomicU64::new(0));
     let idr_clock_epoch = Instant::now();
     let capture_wake = Arc::new(CaptureWakeSignal::new());
+    // Phase 1.1 (04-F1): `RequestVideoPipelineRestart` false-positive guard. These are the
+    // Host-side ground truth the Viewer cannot see on its own: `capture_last_ok_us` /
+    // `capture_consecutive_errors` are written every `poll_next()` call on the capture thread,
+    // `encoder_last_ok_us` is written after every successful encode call on the encoder thread,
+    // and all three are read only by `ctrl_task` when the Viewer reports zero decoded frames.
+    // `Relaxed` is sufficient throughout: independent liveness timestamps/counters, never used
+    // to order or gate access to other memory.
+    let capture_last_ok_us = Arc::new(AtomicU64::new(0));
+    let capture_last_ok_us_ctrl = capture_last_ok_us.clone();
+    let capture_last_ok_us_cap = capture_last_ok_us;
+    let capture_consecutive_errors_shared = Arc::new(AtomicU32::new(0));
+    let capture_consecutive_errors_ctrl = capture_consecutive_errors_shared.clone();
+    let capture_consecutive_errors_cap = capture_consecutive_errors_shared;
+    let encoder_last_ok_us = Arc::new(AtomicU64::new(0));
+    let encoder_last_ok_us_ctrl = encoder_last_ok_us.clone();
+    let encoder_last_ok_us_enc = encoder_last_ok_us;
+    // Relocated from just above `cap_handle` below (still assigned there via the `fatal_cap`
+    // clone) so `ctrl_task` can also hold a clone and escalate a stuck encoder straight to a
+    // full disconnect (see `RequestVideoPipelineRestart` below) instead of only being able to
+    // report fatal errors from the capture thread.
+    let fatal_disconnect_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fatal_disconnect_reason_ctrl = fatal_disconnect_reason.clone();
     let udp_fastpath: Arc<Mutex<Option<Arc<aether_net::udp_fastpath::UdpFastPath>>>> =
         Arc::new(Mutex::new(None));
     let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
@@ -1036,6 +1058,12 @@ pub async fn serve_authenticated_peer(
         let mut last_p2p_punch_at: Option<Instant> = None;
         let privacy_op_sem = Arc::new(tokio::sync::Semaphore::new(1));
         let privacy_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Phase 1.1 (04-F1): exponential backoff (6 -> 12 -> 24 -> 60s) between two capture
+        // re-acquisition actions taken in response to repeated `RequestVideoPipelineRestart`, so
+        // a persistently unhealthy capture path still degrades to at most one DXGI rebuild per
+        // window instead of thrashing. Owned solely by this task; `0` means "never armed yet".
+        let mut pipeline_restart_next_allowed_us: u64 = 0;
+        let mut pipeline_restart_backoff_us: u64 = 6_000_000;
         while !stop_ctrl.load(Ordering::Relaxed) {
             let msg = tokio::select! {
                 maybe_res = ctrl_msg_rx.recv() => {
@@ -1716,24 +1744,95 @@ pub async fn serve_authenticated_peer(
                 }
                 ControlMessage::RequestVideoPipelineRestart => {
                     // Viewer reported zero decoded video frames for an extended period despite
-                    // being connected: a keyframe request alone cannot help when the capture or
-                    // encoder pipeline itself has stopped producing frames. Modeled on RustDesk's
+                    // being connected. A keyframe request alone cannot help when the capture or
+                    // encoder pipeline itself has stopped producing frames -- but the Viewer
+                    // cannot tell a truly stuck pipeline apart from a genuinely healthy static
+                    // desktop (idle-freeze guard in `presenter_helpers.rs` intentionally stops
+                    // encoding once the screen settles). Only the Host knows which one this is,
+                    // from `capture_last_ok_us` / `capture_consecutive_errors` (updated every
+                    // `poll_next()` on the capture thread) and `encoder_last_ok_us` (updated
+                    // after every successful encode). Modeled on RustDesk's
                     // `refresh_video_display` -> `video_service::refresh()` and Sunshine's
-                    // capture `reinit` recovery: bump `capture_epoch` (forces the encoder thread
-                    // to drop all cached/pending state and force a fresh keyframe) and, on
-                    // Windows, also force DXGI to fully re-acquire its output duplication
-                    // in-place (same code path as a manual monitor switch, zero encoder teardown).
-                    tracing::warn!(
-                        "viewer reported zero decoded video frames for an extended period; forcing encoder soft-reset and capture re-acquisition"
-                    );
-                    force_capture_reacquire_ctrl.store(true, Ordering::Relaxed);
+                    // capture `reinit` recovery, refined per 04-protocol-threading-stability.md
+                    // F1 to stop the original unconditional handler from false-triggering a DXGI
+                    // rebuild + IDR roughly every ~7s on an idle session (S1).
+                    let now_us = idr_clock_epoch.elapsed().as_micros() as u64;
+                    let capture_age_us =
+                        now_us.saturating_sub(capture_last_ok_us_ctrl.load(Ordering::Relaxed));
+                    let encoder_age_us =
+                        now_us.saturating_sub(encoder_last_ok_us_ctrl.load(Ordering::Relaxed));
+                    let capture_errors = capture_consecutive_errors_ctrl.load(Ordering::Relaxed);
+                    // Capture polls far more often than this when healthy (non-blocking on
+                    // Windows/Linux, <=8ms waits on macOS), so 3s of silence is already abnormal.
+                    const CAPTURE_STALE_US: u64 = 3_000_000;
+                    // Matches 04-F1's S3 escalation spec: an encoder thread stuck inside a
+                    // driver call (e.g. a hung NVENC session) never observes a bumped
+                    // `capture_epoch`, so a capture-side DXGI rebuild cannot recover it.
+                    const ENCODER_STALE_DISCONNECT_US: u64 = 2_000_000;
+
+                    if capture_errors == 0
+                        && capture_age_us < CAPTURE_STALE_US
+                        && encoder_age_us < ENCODER_STALE_DISCONNECT_US
                     {
-                        let mut g = cfg_ctrl.lock();
-                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
-                        g.force_keyframe = true;
-                        g.last_ack_at = Instant::now();
+                        // Capture is ticking and the encoder ran recently: this is the idle
+                        // static-desktop false positive. Explicitly allowed to no-op by 04-F1
+                        // ("or just ignore entirely") -- the Viewer's own watchdog keeps
+                        // re-arming on a healthy session, so silently ignoring a harmless repeat
+                        // request is safe and avoids any action at all.
+                        tracing::debug!(
+                            capture_age_ms = capture_age_us / 1_000,
+                            encoder_age_ms = encoder_age_us / 1_000,
+                            "ignoring RequestVideoPipelineRestart: capture and encoder both healthy (idle static desktop)"
+                        );
+                    } else if encoder_age_us >= ENCODER_STALE_DISCONNECT_US {
+                        // Encoder thread has not produced a frame in >= 2s: escalate straight to
+                        // a full disconnect (S3) instead of a no-op DXGI rebuild. Reuses the
+                        // exact fatal-reason + stop_flag path `cap_handle`'s own fatal errors
+                        // already use, so teardown (`conn.close()` with
+                        // `DISCONNECT_REASON_TRANSPORT_INTERRUPTED`) happens exactly once, in
+                        // the existing end-of-session sequence.
+                        tracing::warn!(
+                            encoder_age_ms = encoder_age_us / 1_000,
+                            capture_age_ms = capture_age_us / 1_000,
+                            "video encoder pipeline appears stuck (no encoded frame for over 2s); disconnecting so the Viewer reconnects with a fresh encoder session"
+                        );
+                        *fatal_disconnect_reason_ctrl.lock() =
+                            Some(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED.to_string());
+                        stop_ctrl.store(true, Ordering::Relaxed);
+                    } else {
+                        // Capture itself is stale or erroring: the original recovery applies,
+                        // rate-limited by exponential backoff so a persistently unhealthy path
+                        // gets at most one DXGI rebuild per window instead of the original
+                        // once-per-~7s thrash.
+                        let due = pipeline_restart_next_allowed_us == 0
+                            || now_us >= pipeline_restart_next_allowed_us;
+                        if due {
+                            tracing::warn!(
+                                capture_age_ms = capture_age_us / 1_000,
+                                capture_errors,
+                                next_backoff_s = pipeline_restart_backoff_us / 1_000_000,
+                                "Host capture looks unhealthy after a viewer 0-FPS report; forcing encoder soft-reset and capture re-acquisition"
+                            );
+                            force_capture_reacquire_ctrl.store(true, Ordering::Relaxed);
+                            {
+                                let mut g = cfg_ctrl.lock();
+                                g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                g.force_keyframe = true;
+                                g.last_ack_at = Instant::now();
+                            }
+                            wake_ctrl.notify();
+                            pipeline_restart_next_allowed_us =
+                                now_us + pipeline_restart_backoff_us;
+                            pipeline_restart_backoff_us =
+                                (pipeline_restart_backoff_us * 2).min(60_000_000);
+                        } else {
+                            tracing::debug!(
+                                retry_in_ms =
+                                    pipeline_restart_next_allowed_us.saturating_sub(now_us) / 1_000,
+                                "rate-limiting repeated RequestVideoPipelineRestart (exponential backoff)"
+                            );
+                        }
                     }
-                    wake_ctrl.notify();
                 }
                 ControlMessage::P2pUdpCandidates {
                     round,
@@ -2629,7 +2728,6 @@ pub async fn serve_authenticated_peer(
     let udp_fp_cap = udp_fastpath.clone();
     let last_input_cap = last_user_input_ms.clone();
     let wake_cap = capture_wake.clone();
-    let fatal_disconnect_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let fatal_cap = fatal_disconnect_reason.clone();
 
     let cap_handle = std::thread::spawn(move || -> Option<SessionDisplay> {
@@ -3363,6 +3461,11 @@ pub async fn serve_authenticated_peer(
             let mut tick = match capturer.poll_next(poll_timeout_ms) {
                 Ok(tick) => {
                     consecutive_poll_errors = 0;
+                    capture_consecutive_errors_cap.store(0, Ordering::Relaxed);
+                    capture_last_ok_us_cap.store(
+                        idr_clock_epoch.elapsed().as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
                     tick
                 }
                 Err(err) => {
@@ -3376,6 +3479,8 @@ pub async fn serve_authenticated_peer(
                         }
                     } else {
                         consecutive_poll_errors = consecutive_poll_errors.saturating_add(1);
+                        capture_consecutive_errors_cap
+                            .store(consecutive_poll_errors, Ordering::Relaxed);
                         tracing::warn!(
                             "capture poll_next error ({consecutive_poll_errors}/25): {err:#}"
                         );
@@ -5332,6 +5437,10 @@ pub async fn serve_authenticated_peer(
                         });
                     }
                     live_encode_calls = live_encode_calls.saturating_add(1);
+                    encoder_last_ok_us_enc.store(
+                        idr_clock_epoch.elapsed().as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
                     // Advance the submission deadline as soon as a live desktop frame is accepted
                     // into the encoder pipeline (even if a 4K hardware frame finishes 3-5ms later
                     // via `poll_pending_encoded()`), preventing unthrottled back-to-back submits.

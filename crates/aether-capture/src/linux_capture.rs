@@ -411,9 +411,12 @@ fn shm_format_priority(fmt: wl_shm::Format) -> Option<u8> {
     }
 }
 
-/// Fast zero-allocation sampled hash directly over the compositor SHM buffer (reads 1/128th of
-/// pixels). Lets Wayland backends reject identical static frames BEFORE allocating and copying a
-/// 15.6 MiB BGRA buffer (cutting idle Linux RAM churn from ~1.5 GiB/s to 0 B/s).
+/// Fast zero-allocation sampled hash directly over the compositor SHM buffer. Every pixel row is
+/// covered, with 8 of every 64 bytes sampled per row (1/8th of pixels), so localized updates can no
+/// longer hide inside an entirely skipped row. Lets Wayland backends reject identical static frames
+/// BEFORE allocating and copying a 15.6 MiB BGRA buffer (cutting idle Linux RAM churn from
+/// ~1.5 GiB/s to 0 B/s). Callers must prefer compositor damage rectangles when available and only
+/// fall back to this sampler when no damage information is reported.
 fn hash_shm_quick(buf: &ShmMemBuf, y_inv: bool) -> Option<(u32, u32, u64)> {
     let even_w = (buf.width & !1) as usize;
     let even_h = (buf.height & !1) as usize;
@@ -430,7 +433,7 @@ fn hash_shm_quick(buf: &ShmMemBuf, y_inv: bool) -> Option<(u32, u32, u64)> {
     let mut quick_hash: u64 =
         0x9E37_79B9_7F4A_7C15 ^ (even_w as u64) ^ ((even_h as u64) << 32);
     unsafe {
-        for dst_row in (0..even_h).step_by(16) {
+        for dst_row in 0..even_h {
             let src_row = if y_inv {
                 (buf.height as usize - 1).saturating_sub(dst_row)
             } else {
@@ -1506,8 +1509,27 @@ impl ExtImageCopyCapturer {
             });
         };
 
+        // Compositor damage is authoritative: when present, never let the sampled hash veto the
+        // frame (it can miss small localized updates). The hash is only a fallback for frames
+        // that carry no damage information.
+        let has_damage = !self.state.frame_damage_rects.is_empty();
+        if has_damage && quick_hash == self.last_frame_hash {
+            // Diagnostic only, zero behavior change: the compositor reports this frame as dirty
+            // but our own sampled hash disagrees. Expected occasionally for a real, very
+            // localized change the sampler still misses; frequent hits while the desktop is
+            // genuinely idle would instead mean this compositor sends spurious damage and the
+            // idle-skip optimization below is being bypassed more than intended for this
+            // session -- grep for this line if idle Linux CPU/bandwidth ever regresses.
+            tracing::trace!(
+                "linux_capture: compositor damage present but sampled hash unchanged; \
+                 processing frame anyway"
+            );
+        }
         let idle_elapsed = self.last_emit_at.elapsed();
-        if quick_hash == self.last_frame_hash && idle_elapsed < Duration::from_secs(2) {
+        if !has_damage
+            && quick_hash == self.last_frame_hash
+            && idle_elapsed < Duration::from_secs(2)
+        {
             let sleep_ms = if idle_elapsed >= Duration::from_millis(250) {
                 24
             } else {
@@ -1767,8 +1789,27 @@ impl WlrCapturer {
             });
         };
 
+        // Compositor damage is authoritative: when present, never let the sampled hash veto the
+        // frame (it can miss small localized updates). The hash is only a fallback for frames
+        // that carry no damage information.
+        let has_damage = !self.state.frame_damage_rects.is_empty();
+        if has_damage && quick_hash == self.last_frame_hash {
+            // Diagnostic only, zero behavior change: the compositor reports this frame as dirty
+            // but our own sampled hash disagrees. Expected occasionally for a real, very
+            // localized change the sampler still misses; frequent hits while the desktop is
+            // genuinely idle would instead mean this compositor sends spurious damage and the
+            // idle-skip optimization below is being bypassed more than intended for this
+            // session -- grep for this line if idle Linux CPU/bandwidth ever regresses.
+            tracing::trace!(
+                "linux_capture: compositor damage present but sampled hash unchanged; \
+                 processing frame anyway"
+            );
+        }
         let idle_elapsed = self.last_emit_at.elapsed();
-        if quick_hash == self.last_frame_hash && idle_elapsed < Duration::from_secs(2) {
+        if !has_damage
+            && quick_hash == self.last_frame_hash
+            && idle_elapsed < Duration::from_secs(2)
+        {
             let sleep_ms = if idle_elapsed >= Duration::from_millis(250) {
                 24
             } else {

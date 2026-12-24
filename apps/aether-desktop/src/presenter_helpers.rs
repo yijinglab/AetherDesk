@@ -183,13 +183,28 @@ impl PreciseWaiter {
     }
 }
 
+/// Above this, ABR's curve can only be reporting a *real*, measured, non-zero loss rate: its
+/// `loss_rate_permille == 0 -> fec_floor` / `<= 5 -> fec_floor.max(0.08)` shape (`abr.rs`) means
+/// ANY non-zero loss (even 0.1 permille) is floored at `>= 0.08`, strictly above the direct-P2P
+/// zero-loss resting value (`1/16 == 0.0625`) and at the relay zero-loss resting value (`0.08`
+/// itself). So a value at or below this ceiling can only be a path's fixed zero-measured-loss
+/// resting floor, never a loss-driven one -- see `compute_effective_fec_ratio`.
+const ABR_ZERO_LOSS_RESTING_FLOOR_CEILING: f32 = 0.07;
+
 /// Computes the final per-frame RS-FEC redundancy ratio from ABR's recommendation:
 /// - Clean zero-loss Gigabit LAN (`< 5 ms`) or lossless TCP L5 Relay (`Tier5PublicRelay`): `0.0`
 ///   for both P-frames and IDRs (zero FFT CPU / zero parity overhead; NACK handles rare flukes and
 ///   any non-zero loss immediately re-arms ABR FEC).
-/// - Clean zero-loss WAN UDP / L4-XDP (`fec_ratio <= 0.08`): keeps ABR's 8% P-frame floor and a
-///   compact `0.15` IDR floor (half the old 30% IDR overhead) to absorb sudden first-burst drops.
-/// - Lossy links (`fec_ratio > 0.08`): full adaptive FEC + 1.25× IDR super-protection (`0.25..=1.10`).
+/// - ABR sitting at a path's zero-measured-loss resting floor (`<= ABR_ZERO_LOSS_RESTING_FLOOR_CEILING`,
+///   e.g. clean public direct P2P's fixed `1/16` floor): IDRs get no extra loading on top of
+///   what ABR already recommends for P-frames, instead of being inflated to the 15% WAN baseline
+///   just because that path type isn't LAN/TCP-relay-exempt.
+/// - Small but non-zero ABR FEC (`ABR_ZERO_LOSS_RESTING_FLOOR_CEILING < fec_ratio <= 0.085`, e.g.
+///   real measured loss on WAN UDP / L4-XDP, which ABR floors at `0.08`): keeps ABR's P-frame
+///   ratio and a compact `0.15` IDR floor (half the old 30% IDR overhead) to absorb sudden
+///   first-burst drops.
+/// - Lossy links (`fec_ratio > 0.085`): full adaptive FEC + 1.25× IDR super-protection
+///   (`0.25..=1.10`).
 pub(crate) fn compute_effective_fec_ratio(
     abr_fec_ratio: f32,
     is_keyframe: bool,
@@ -208,8 +223,14 @@ pub(crate) fn compute_effective_fec_ratio(
         return 0.0;
     }
     if is_keyframe {
-        if abr_fec_ratio <= 0.085 {
-            // Compact IDR baseline on zero-loss WAN UDP / L4-XDP links.
+        if abr_fec_ratio <= ABR_ZERO_LOSS_RESTING_FLOOR_CEILING {
+            // ABR cannot be reacting to real loss here (see the constant's doc comment): this is
+            // a path's fixed zero-measured-loss resting floor (0.0 for the exempt cases above,
+            // or exactly 1/16 for clean public direct P2P). Pass it through unchanged instead of
+            // inflating it to the 15% WAN baseline.
+            abr_fec_ratio
+        } else if abr_fec_ratio <= 0.085 {
+            // Compact IDR baseline for small but non-zero ABR FEC on WAN UDP / L4-XDP links.
             0.15
         } else {
             (abr_fec_ratio * 1.25).clamp(if low_rtt_direct { 0.25 } else { 0.30 }, 1.10)
@@ -549,6 +570,31 @@ mod tests {
             0.0
         );
 
+        // ABR already at zero FEC on a non-exempt WAN path (0% loss public P2P direct,
+        // RTT >= 5 ms): IDR must stay at 0.0 instead of being lifted to the 15% WAN baseline.
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                true,
+                false,
+                false,
+                Duration::from_millis(22),
+                NetworkTier::Tier3Ipv4P2p,
+            ),
+            0.0
+        );
+        assert_eq!(
+            compute_effective_fec_ratio(
+                0.0,
+                false,
+                false,
+                false,
+                Duration::from_millis(22),
+                NetworkTier::Tier3Ipv4P2p,
+            ),
+            0.0
+        );
+
         // 0% loss WAN UDP / L4-XDP: 8% P-frame / 15% IDR compact baseline.
         assert!(
             (compute_effective_fec_ratio(
@@ -570,6 +616,40 @@ mod tests {
                 false,
                 Duration::from_millis(25),
                 NetworkTier::Tier4XdpRelay,
+            ) - 0.15)
+                .abs()
+                < 1e-6
+        );
+
+        // Direct P2P's zero-measured-loss resting floor (1/16 == 0.0625, from abr.rs's
+        // `fec_floor` when `loss_rate_permille == 0`) must NOT be inflated to the 15% IDR
+        // baseline: ABR's curve can only produce this exact value when there is zero real loss
+        // (any non-zero loss floors it at >= 0.08), so the IDR gets no extra loading.
+        assert!(
+            (compute_effective_fec_ratio(
+                0.0625,
+                true,
+                false,
+                false,
+                Duration::from_millis(22),
+                NetworkTier::Tier3Ipv4P2p,
+            ) - 0.0625)
+                .abs()
+                < 1e-6
+        );
+
+        // The moment ABR reports a value at/above its "real loss" floor (0.08 -- reached by
+        // relay's own zero-loss resting floor, or by ANY non-zero measured loss on either path
+        // type per abr.rs's `fec_floor.max(0.08)` for `loss_rate_permille in 1..=5`), the compact
+        // 15% IDR baseline still applies: at this boundary we can no longer prove loss is zero.
+        assert!(
+            (compute_effective_fec_ratio(
+                0.08,
+                true,
+                false,
+                false,
+                Duration::from_millis(22),
+                NetworkTier::Tier3Ipv4P2p,
             ) - 0.15)
                 .abs()
                 < 1e-6

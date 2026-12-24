@@ -26,7 +26,8 @@ use aether_proto::{
     MAX_CLIPBOARD_IMAGE_PNG_BYTES, MAX_DROP_FILE_BATCH_ITEMS, MAX_FILE_TRANSFER_BYTES,
     PACKET_TYPE_AUDIO, PACKET_TYPE_CURSOR_POS, PACKET_TYPE_RECEIVER_FEEDBACK,
     PACKET_TYPE_URGENT_INPUT, PACKET_TYPE_VIDEO, PACKET_TYPE_VIDEO_NACK, PROTOCOL_VERSION,
-    ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, TerminalStreamMsg, VideoNackDatagram,
+    ProtoError, ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, TerminalStreamMsg,
+    VideoNackDatagram,
 };
 use aether_signal::SignalClient;
 use anyhow::Context;
@@ -6928,40 +6929,176 @@ pub async fn read_control_msg(rx: &mut RecvStream) -> anyhow::Result<ControlMess
     read_control_msg_bounded(rx, ControlMessage::MAX_FRAME_LEN).await
 }
 
+/// Consecutive control frames that may fail payload decoding before the stream is treated as
+/// desynchronized (or the peer as protocol-incompatible) and the session is torn down.
+const MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES: u32 = 10;
+
+/// Outcome of applying the skip-vs-fatal policy to one already fully-received, length-delimited
+/// control frame payload. Kept separate from [`read_control_msg_bounded`]'s async I/O purely so
+/// the policy itself is unit-testable without standing up a real `RecvStream`.
+#[derive(Debug)]
+enum ControlFrameDecodeOutcome {
+    Decoded(ControlMessage),
+    /// Payload failed to decode but the stream stays byte-aligned (the frame was read in full by
+    /// its length prefix); the caller should read and attempt the next frame.
+    SkippedUndecodable,
+    Fatal(anyhow::Error),
+}
+
+/// Decides what to do with one fully-received control frame payload: a decode failure (e.g. an
+/// unknown enum variant sent by a newer peer) is logged and skipped, bumping
+/// `consecutive_failures`, UNLESS that counter reaches [`MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES`]
+/// -- at which point the stream is treated as desynchronized (or the peer genuinely
+/// protocol-incompatible) and the error becomes fatal. Any other decode error (currently only
+/// [`ProtoError::FrameTooLarge`], unreachable through [`read_control_msg_bounded`] since its
+/// caller already enforces the same size limit before this is ever called, but kept fatal as
+/// defense in depth) is never treated as skippable.
+fn decode_control_frame_payload(
+    payload: &[u8],
+    frame_len: usize,
+    consecutive_failures: &mut u32,
+) -> ControlFrameDecodeOutcome {
+    match ControlMessage::decode_payload(payload) {
+        Ok(msg) => {
+            *consecutive_failures = 0;
+            ControlFrameDecodeOutcome::Decoded(msg)
+        }
+        Err(ProtoError::Codec(err)) => {
+            *consecutive_failures += 1;
+            let failures = *consecutive_failures;
+            tracing::warn!(
+                frame_len,
+                consecutive_decode_failures = failures,
+                "skipping undecodable control frame ({frame_len} bytes, peer may run a newer protocol version): {err}"
+            );
+            if failures >= MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES {
+                ControlFrameDecodeOutcome::Fatal(anyhow::anyhow!(
+                    "control stream desynchronized: {failures} consecutive frames failed to decode"
+                ))
+            } else {
+                ControlFrameDecodeOutcome::SkippedUndecodable
+            }
+        }
+        Err(err) => ControlFrameDecodeOutcome::Fatal(err.into()),
+    }
+}
+
 /// Reads a length-prefixed [`ControlMessage`] enforcing `max_len` AND growing the receive buffer
 /// incrementally in `<= 16 KiB` chunks so a forged 4-byte length header can never force an
 /// immediate 1 MiB upfront allocation before data actually arrives.
+///
+/// Frame-level failures (length prefix I/O, oversized frame, payload I/O) stay fatal. A fully
+/// received frame whose payload fails to decode (e.g. an unknown enum variant from a newer peer)
+/// is logged and skipped so protocol evolution does not tear down the whole session; see
+/// [`decode_control_frame_payload`] (separately unit-tested) for the exact skip-vs-fatal policy.
 pub async fn read_control_msg_bounded(
     rx: &mut RecvStream,
     max_len: usize,
 ) -> anyhow::Result<ControlMessage> {
-    let mut len_buf = [0u8; 4];
-    rx.read_exact(&mut len_buf)
-        .await
-        .context("control stream closed")?;
-    let frame_len = u32::from_be_bytes(len_buf) as usize;
-    let effective_limit = max_len.min(ControlMessage::MAX_FRAME_LEN);
-    if frame_len > effective_limit {
-        anyhow::bail!(
-            "control frame length {frame_len} exceeds safety limit {effective_limit}"
-        );
+    let mut consecutive_decode_failures = 0u32;
+    loop {
+        let mut len_buf = [0u8; 4];
+        rx.read_exact(&mut len_buf)
+            .await
+            .context("control stream closed")?;
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        let effective_limit = max_len.min(ControlMessage::MAX_FRAME_LEN);
+        if frame_len > effective_limit {
+            anyhow::bail!(
+                "control frame length {frame_len} exceeds safety limit {effective_limit}"
+            );
+        }
+        let mut payload = Vec::with_capacity(frame_len.min(16 * 1024));
+        let mut remaining = frame_len;
+        let mut chunk = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            rx.read_exact(&mut chunk[..want]).await?;
+            payload.extend_from_slice(&chunk[..want]);
+            remaining -= want;
+        }
+        match decode_control_frame_payload(&payload, frame_len, &mut consecutive_decode_failures) {
+            ControlFrameDecodeOutcome::Decoded(msg) => return Ok(msg),
+            ControlFrameDecodeOutcome::SkippedUndecodable => continue,
+            ControlFrameDecodeOutcome::Fatal(err) => return Err(err),
+        }
     }
-    let mut payload = Vec::with_capacity(frame_len.min(16 * 1024));
-    let mut remaining = frame_len;
-    let mut chunk = [0u8; 16 * 1024];
-    while remaining > 0 {
-        let want = remaining.min(chunk.len());
-        rx.read_exact(&mut chunk[..want]).await?;
-        payload.extend_from_slice(&chunk[..want]);
-        remaining -= want;
-    }
-    Ok(ControlMessage::decode_payload(&payload)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use aether_proto::derive_short_code_from_pubkey;
+
+    #[test]
+    fn decode_control_frame_payload_skips_unknown_variant_then_resyncs() {
+        let mut failures = 0u32;
+
+        // Simulates a frame sent by a newer peer carrying an enum variant this build does not
+        // know about: bincode encodes the leading discriminant as a plain integer, so a buffer
+        // whose first bytes are far beyond `ControlMessage`'s actual variant count can never
+        // successfully decode, regardless of what follows.
+        let unknown_variant_payload = [0xFFu8; 16];
+        match decode_control_frame_payload(&unknown_variant_payload, 16, &mut failures) {
+            ControlFrameDecodeOutcome::SkippedUndecodable => {}
+            other => panic!("expected SkippedUndecodable, got {other:?}"),
+        }
+        assert_eq!(failures, 1);
+
+        // The stream stays byte-aligned: the very next, fully valid frame decodes normally and
+        // the consecutive-failure counter resets, proving a single unknown variant never tears
+        // down the session.
+        let framed = ControlMessage::RequestVideoPipelineRestart
+            .encode_framed()
+            .unwrap();
+        let valid_payload = &framed[4..]; // strip the 4-byte length prefix `encode_framed` adds
+        match decode_control_frame_payload(valid_payload, valid_payload.len(), &mut failures) {
+            ControlFrameDecodeOutcome::Decoded(ControlMessage::RequestVideoPipelineRestart) => {}
+            other => panic!("expected Decoded(RequestVideoPipelineRestart), got {other:?}"),
+        }
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn decode_control_frame_payload_becomes_fatal_after_max_consecutive_failures() {
+        let mut failures = 0u32;
+        let garbage = [0xFFu8; 16];
+        for attempt in 1..MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES {
+            match decode_control_frame_payload(&garbage, 16, &mut failures) {
+                ControlFrameDecodeOutcome::SkippedUndecodable => {}
+                other => panic!("expected SkippedUndecodable on attempt {attempt}, got {other:?}"),
+            }
+        }
+        assert_eq!(failures, MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES - 1);
+
+        match decode_control_frame_payload(&garbage, 16, &mut failures) {
+            ControlFrameDecodeOutcome::Fatal(_) => {}
+            other => panic!(
+                "expected Fatal at the {MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES}th consecutive \
+                 failure, got {other:?}"
+            ),
+        }
+        assert_eq!(failures, MAX_CONSECUTIVE_CONTROL_DECODE_FAILURES);
+    }
+
+    #[test]
+    fn decode_control_frame_payload_oversized_frame_is_fatal_not_skipped() {
+        // `ControlMessage::decode_payload`'s own internal `MAX_FRAME_LEN` guard is unreachable
+        // through `read_control_msg_bounded` today (its caller already enforces the same limit
+        // before ever calling this), but if that ever changed it must stay fatal -- a forged
+        // giant length header is exactly the kind of attack the surrounding bounded reader
+        // exists to stop, and must never be swallowed as a routine "newer peer" skip.
+        let mut failures = 0u32;
+        let oversized = vec![0u8; ControlMessage::MAX_FRAME_LEN + 1];
+        match decode_control_frame_payload(&oversized, oversized.len(), &mut failures) {
+            ControlFrameDecodeOutcome::Fatal(_) => {}
+            other => panic!("expected Fatal for an oversized payload, got {other:?}"),
+        }
+        assert_eq!(
+            failures, 0,
+            "FrameTooLarge must not increment the decode-failure counter"
+        );
+    }
 
     #[test]
     fn test_classify_quic_close_text() {

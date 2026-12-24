@@ -461,7 +461,12 @@ impl AmfEncoder {
                     "Av1VBVBufferSize",
                     AMFVariantStruct::from_i64(vbv_bits as i64),
                 );
-                let _ = try_set_prop(self.encoder, "Av1GOPSize", AMFVariantStruct::from_i64(600));
+                // `AMF_Video_Encode_AV1_API.md` (`AMF_VIDEO_ENCODER_AV1_GOP_SIZE`): "The period to
+                // insert key frame in fixed size mode. 0 means only insert the first frame
+                // (infinite GOP size)." `VideoEncoderAV1.h` adds that the GOP may be interrupted
+                // by `AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE`, which is how `request_idr()`
+                // injects on-demand key frames, so no fixed periodic GOP is needed.
+                let _ = try_set_prop(self.encoder, "Av1GOPSize", AMFVariantStruct::from_i64(0));
                 let _ = try_set_prop(self.encoder, "Av1HeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 let _ = try_set_prop(self.encoder, "Av1QueryTimeout", AMFVariantStruct::from_i64(1));
                 // ITU-T H.273 / CICP BT.709 Studio colorimetry (primaries=1, transfer=1, matrix=1).
@@ -557,7 +562,11 @@ impl AmfEncoder {
                     "HevcVBVBufferSize",
                     AMFVariantStruct::from_i64(vbv_bits as i64),
                 );
-                set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(600));
+                // `AMF_Video_Encode_HEVC_API.md` (`AMF_VIDEO_ENCODER_HEVC_GOP_SIZE`): "The period
+                // to insert IDR/CRA in fixed size mode. `0` means only insert the first IDR/CRA
+                // (infinite GOP size)." Runtime `HevcForcePictureType` covers on-demand IDR, so
+                // keep the GOP open instead of spending bandwidth on a periodic 600-frame IDR.
+                set_prop(self.encoder, "HevcGOPSize", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "HevcMaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 set_prop(self.encoder, "HevcHeaderInsertionMode", AMFVariantStruct::from_i64(2));
                 let _ = try_set_prop(
@@ -683,7 +692,11 @@ impl AmfEncoder {
                     "VBVBufferSize",
                     AMFVariantStruct::from_i64(vbv_bits as i64),
                 );
-                set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(300));
+                // `AMF_Video_Encode_API.md`: "Sets IDR period. IDRPeriod = `0` turns IDR off."
+                // It also requires `AMF_VIDEO_ENCODER_IDR_PERIOD = 0` for
+                // `AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE` to take effect, so keep periodic IDR off
+                // and rely on the explicit `ForcePictureType` request path (`request_idr`).
+                set_prop(self.encoder, "IDRPeriod", AMFVariantStruct::from_i64(0));
                 set_prop(self.encoder, "MaxNumRefFrames", AMFVariantStruct::from_i64(1));
                 let _ =
                     try_set_prop(self.encoder, "EnableVBAQ", AMFVariantStruct::from_bool(false));
