@@ -1146,6 +1146,12 @@ pub async fn serve_authenticated_peer(
         let mut delivery = DeliveryRate::new(Duration::from_millis(600));
         let mut last_abr_sample_at: Option<Instant> = None;
         let mut highest_processed_fb_seq: u32 = 0;
+        // Phase 3 A1 shadow mode (path_policy.rs module doc): observes the same inputs the real
+        // decision below already gathers and logs what the new PathArbiter would have decided,
+        // without using its output for anything real. Lazily created on the first feedback that
+        // has at least one candidate, since `PathArbiter::new` needs an initial carrier.
+        let mut path_arbiter_shadow: Option<aether_net::path_policy::PathArbiter> = None;
+        let mut path_arbiter_shadow_last_log_at = Instant::now() - Duration::from_secs(2);
         let mut fb_dgram_open = true;
         let mut xdp_severe_loss_since: Option<Instant> = None;
         let mut xdp_severe_loss_samples: u32 = 0;
@@ -1292,6 +1298,53 @@ pub async fn serve_authenticated_peer(
                         effective_relay_rtt,
                         u32::from(loss_rate_permille),
                     );
+                    // Phase 3 A1 shadow mode: build the candidate list from the same
+                    // already-gathered `path_stats`/`fp_route` the real decision below uses, feed
+                    // it to the shadow arbiter, and remember the result to log after the real
+                    // decision (further down) so both can be compared side by side. Reads
+                    // `fp_route.as_ref()` here specifically so the existing `match fp_route` below
+                    // (which consumes it by value) is untouched.
+                    let shadow_decision = {
+                        use aether_net::path_policy::{Carrier, PathKind, PathObservation, Transport};
+                        let mut candidates: Vec<PathObservation> = Vec::with_capacity(2);
+                        if let Some(stats) = path_stats.as_ref() {
+                            let kind = if stats.is_direct {
+                                PathKind::from_direct_mode_label(stats.mode_label)
+                            } else {
+                                PathKind::QuicRelay
+                            };
+                            candidates.push(PathObservation {
+                                carrier: Carrier::new(Transport::Quic, kind),
+                                available: true,
+                                rtt: stats.rtt,
+                            });
+                        }
+                        if let Some(route) = fp_route.as_ref() {
+                            let (kind, rtt_us) = match *route {
+                                UdpFastPathRoute::DirectP2p { rtt_us, mode_label, .. } => {
+                                    (PathKind::from_direct_mode_label(mode_label), rtt_us)
+                                }
+                                UdpFastPathRoute::Relay { rtt_us, .. } => (PathKind::XdpRelay, rtt_us),
+                            };
+                            candidates.push(PathObservation {
+                                carrier: Carrier::new(Transport::FastPath, kind),
+                                available: true,
+                                rtt: Duration::from_micros(u64::from(rtt_us)),
+                            });
+                        }
+                        candidates.first().copied().map(|first| {
+                            let now_shadow = Instant::now();
+                            let arbiter = path_arbiter_shadow
+                                .get_or_insert_with(|| {
+                                    aether_net::path_policy::PathArbiter::new(
+                                        now_shadow,
+                                        first.carrier,
+                                        first.rtt,
+                                    )
+                                });
+                            arbiter.decide(now_shadow, &candidates, u32::from(loss_rate_permille))
+                        })
+                    };
                     // Under sustained 10%-35% cross-ISP packet loss, emit periodic gradual
                     // Intra-Refresh waves (~1.2s cadence) so reference drift heals smoothly
                     // without 10x IDR bitrate bursts.
@@ -1326,6 +1379,27 @@ pub async fn serve_authenticated_peer(
                         .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
                         .unwrap_or(0);
+                    // Phase 3 A1 shadow mode: log the shadow arbiter's decision next to the real
+                    // one so they can be compared by hand later. No computed "agrees" boolean --
+                    // the real decision's `is_direct`/`xdp_active` don't cleanly separate
+                    // transport from path-kind the way the new `Carrier` type does, so a
+                    // same-turn equivalence check would itself need validating. 1Hz-throttled.
+                    if let Some(sd) = shadow_decision {
+                        if path_arbiter_shadow_last_log_at.elapsed() >= Duration::from_secs(1) {
+                            path_arbiter_shadow_last_log_at = Instant::now();
+                            tracing::debug!(
+                                target: "aether_host::path_arbiter_shadow",
+                                shadow_transport = ?sd.carrier.transport,
+                                shadow_kind = ?sd.carrier.kind,
+                                shadow_epoch = sd.epoch,
+                                shadow_reason = ?sd.reason,
+                                real_is_direct = is_direct,
+                                real_mode_label = mode_label,
+                                real_xdp_active = xdp_active,
+                                "path arbiter shadow decision"
+                            );
+                        }
+                    }
                     let transport_rtt_us = if (xdp_active || fp_rtt_us > 0) && measured_rtt_us > 0 {
                         measured_rtt_us
                     } else if fp_rtt_us > 0 {

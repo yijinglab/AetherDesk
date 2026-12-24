@@ -1,0 +1,14 @@
+feat(desktop): Phase 3 Layer 3 A1 shadow-mode wiring in presenter.rs ctrl_task
+
+Feeds the shadow PathArbiter (path_policy.rs, landed in afbbc5e) the same path_stats/fp_route
+data ctrl_task's real path decision already gathers on every ReceiverFeedback tick, and logs its
+decision (transport/kind/epoch/reason) next to the real one's (is_direct/mode_label/xdp_active)
+at debug level, 1Hz-throttled. The shadow decision is never read by anything else -- this is
+purely to start accumulating real-session data on what the new arbiter's rules would do, before
+anyone decides whether to let it drive real behavior (which needs its own flag-gated change, and
+ideally this shadow data first).
+
+No computed "agrees with the real decision" boolean: the real decision's is_direct/xdp_active
+don't cleanly separate transport from path-kind the way path_policy's Carrier type does, so that
+comparison would itself need separate validation. Logging both sides lets a human correlate them
+instead.
