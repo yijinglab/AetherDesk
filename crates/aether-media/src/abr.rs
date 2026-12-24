@@ -198,6 +198,12 @@ pub struct AbrController {
     /// reductions require a short streak so a single stale-timestamp sample cannot collapse the
     /// encoder bitrate (which previously produced the "mosaic after idle" artifact).
     congested_streak: u32,
+    /// Consecutive feedback samples on a direct (non-LAN-fast, non-relay-exempt) path with zero
+    /// measured loss and no congestion. Gates the reduced direct-WAN FEC floor (see
+    /// `DIRECT_CLEAN_STREAK_CONFIRM` in `on_path_sample_at`) so a path freshly connecting or
+    /// still accumulating its first loss-estimator samples -- which reads identically to a truly
+    /// clean path until enough traffic has flowed to reveal otherwise -- keeps full protection.
+    direct_clean_streak: u32,
     /// Set by the sender when its local QUIC datagram queue exceeded the latency budget. This is
     /// direct evidence that the path is slower than the encoder, so it backs off immediately.
     sender_backlog: bool,
@@ -244,6 +250,7 @@ impl AbrController {
             last_fps_up_at: None,
             last_fps_down_at: None,
             congested_streak: 0,
+            direct_clean_streak: 0,
             sender_backlog: false,
             active_tier: None,
             smoothed_qdelay_us: 0,
@@ -300,6 +307,7 @@ impl AbrController {
             self.last_fps_up_at = None;
             self.last_fps_down_at = None;
             self.congested_streak = 0;
+            self.direct_clean_streak = 0;
             self.smoothed_qdelay_us = 0;
             self.recent_sent_kbps = None;
             self.congested_qp_released = false;
@@ -374,6 +382,7 @@ impl AbrController {
             self.last_fps_up_at = None;
             self.last_fps_down_at = None;
             self.congested_streak = 0;
+            self.direct_clean_streak = 0;
             self.smoothed_qdelay_us = 0;
             self.recent_sent_kbps = None;
             self.congested_qp_released = false;
@@ -393,6 +402,7 @@ impl AbrController {
     pub fn on_tier_upgrade(&mut self, new_tier: NetworkTier) {
         self.active_tier = Some(new_tier);
         self.congested_streak = 0;
+        self.direct_clean_streak = 0;
         self.congested_qp_released = false;
         self.sender_backlog = false;
         self.smoothed_qdelay_us = 0;
@@ -452,6 +462,7 @@ impl AbrController {
 
     pub fn on_relay_idle_resume_at(&mut self, now: Instant) {
         self.congested_streak = 0;
+        self.direct_clean_streak = 0;
         self.smoothed_qdelay_us = 0;
         self.last_ramp_at = Some(now);
         if self.auto_bitrate {
@@ -471,6 +482,7 @@ impl AbrController {
 
     pub fn on_wan_idle_resume_at(&mut self, now: Instant) {
         self.congested_streak = 0;
+        self.direct_clean_streak = 0;
         self.smoothed_qdelay_us = 0;
         self.last_ramp_at = Some(now);
     }
@@ -670,10 +682,38 @@ impl AbrController {
                         && baseline_rtt_us > 0
                         && baseline_rtt_us < 5_000)))
                 || matches!(self.active_tier, Some(NetworkTier::Tier5PublicRelay)));
+        // Tracks consecutive samples with zero measured loss and no congestion on a direct path
+        // that is NOT already LAN/relay-exempt above (i.e. a WAN public-direct P2P path). Any
+        // non-clean sample -- real loss, however small, or congestion -- resets it immediately,
+        // so this can only grow on a path that has stayed genuinely clean sample after sample.
+        if is_direct && loss_rate_permille == 0 && !severe_congestion && !moderate_congestion {
+            self.direct_clean_streak = self.direct_clean_streak.saturating_add(1);
+        } else {
+            self.direct_clean_streak = 0;
+        }
+        // `DIRECT_CLEAN_STREAK_CONFIRM` consecutive clean samples before trusting a direct WAN
+        // path enough to drop its FEC floor from 0.15 to 1/16 (one RS parity shard for a typical
+        // K<=16 P-frame). This exists because a path's FIRST few samples -- before the loss
+        // estimator has seen enough traffic to reveal real loss -- read identically to a truly
+        // clean path, and `02-network-fec-abr.md`'s "0% loss direct pays 15-30% overhead"
+        // complaint is about a *sustained* clean link, not that cold-start window. 200 is a large
+        // margin on purpose: on a path with a true 5% Bernoulli loss rate, the chance of 200
+        // consecutive clean samples happening purely by chance is 0.95^200 =~ 3.5e-5, so this
+        // cannot realistically misfire during the exact "real loss, briefly reads as 0" scenario
+        // that regressed `chaos_loss_80ms_rtt_with_idr_bursts` and
+        // `chaos_step_bandwidth_20_to_4_to_15_mbps` when the floor itself (not just the
+        // zero-loss branch) was lowered instead.
+        const DIRECT_CLEAN_STREAK_CONFIRM: u32 = 200;
+        let direct_confirmed_clean = is_direct
+            && !zero_loss_exempt
+            && !severe_congestion
+            && self.direct_clean_streak >= DIRECT_CLEAN_STREAK_CONFIRM;
         let fec_floor: f32 = if severe_congestion {
             0.15
         } else if zero_loss_exempt {
             0.0
+        } else if direct_confirmed_clean {
+            1.0 / 16.0
         } else if is_direct {
             0.15
         } else {
@@ -1854,5 +1894,101 @@ mod tests {
         p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
         let d_p2p_clean = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
         assert!((d_p2p_clean.fec_redundancy_ratio - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_direct_clean_streak_drops_fec_floor_only_after_sustained_confirmation() {
+        let t0 = Instant::now();
+        let mut p2p_wan = AbrController::new(20_000, 60);
+        p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+
+        // Calls 1..=199 (streak 1..=199): still below `DIRECT_CLEAN_STREAK_CONFIRM` (200), so the
+        // full 0.15 floor must hold throughout -- this is exactly the cold-start window a
+        // session's first IDR is sent in, and must never be under-protected just because the
+        // very first samples happen to read as zero loss.
+        let mut decision = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
+        assert!(
+            (decision.fec_redundancy_ratio - 0.15).abs() < 1e-6,
+            "call 1 (streak=1) must still be the full floor, got {}",
+            decision.fec_redundancy_ratio
+        );
+        for call_num in 2u32..=199 {
+            decision = p2p_wan.on_path_sample_at(
+                t0 + Duration::from_millis(u64::from(call_num) * 16),
+                0,
+                1_000,
+                22_000,
+                true,
+            );
+            assert!(
+                (decision.fec_redundancy_ratio - 0.15).abs() < 1e-6,
+                "call {call_num} (streak={call_num}) must still be below the confirmation \
+                 threshold, got {}",
+                decision.fec_redundancy_ratio
+            );
+        }
+
+        // Call 200 (streak=200): now confirmed, drops to the 1/16 floor.
+        decision = p2p_wan.on_path_sample_at(
+            t0 + Duration::from_millis(200 * 16),
+            0,
+            1_000,
+            22_000,
+            true,
+        );
+        assert!(
+            (decision.fec_redundancy_ratio - 1.0 / 16.0).abs() < 1e-6,
+            "the 200th consecutive clean sample must confirm the reduced 1/16 floor, got {}",
+            decision.fec_redundancy_ratio
+        );
+    }
+
+    #[test]
+    fn test_direct_clean_streak_resets_on_any_loss_so_next_clean_sample_is_full_floor_again() {
+        let t0 = Instant::now();
+        let mut p2p_wan = AbrController::new(20_000, 60);
+        p2p_wan.set_network_tier(NetworkTier::Tier3Ipv4P2p);
+
+        // Reach the confirmed-clean state (200 consecutive clean samples).
+        let mut decision = p2p_wan.on_path_sample_at(t0, 0, 1_000, 22_000, true);
+        for call_num in 2u32..=200 {
+            decision = p2p_wan.on_path_sample_at(
+                t0 + Duration::from_millis(u64::from(call_num) * 16),
+                0,
+                1_000,
+                22_000,
+                true,
+            );
+        }
+        assert!(
+            (decision.fec_redundancy_ratio - 1.0 / 16.0).abs() < 1e-6,
+            "setup: must be confirmed clean (1/16 floor) before testing the reset, got {}",
+            decision.fec_redundancy_ratio
+        );
+
+        // A single lossy sample (0.1 permille) must immediately re-arm the full 0.15 floor --
+        // `fec_floor.max(0.08)` with the un-confirmed `is_direct` floor (0.15), not 1/16.
+        let after_loss =
+            p2p_wan.on_path_sample_at(t0 + Duration::from_secs(10), 1, 1_000, 22_000, true);
+        assert!(
+            (after_loss.fec_redundancy_ratio - 0.15).abs() < 1e-6,
+            "a single lossy sample must immediately re-arm the full 0.15 floor, got {}",
+            after_loss.fec_redundancy_ratio
+        );
+
+        // The very next clean sample must still be the full floor, not instantly reconfirmed at
+        // 1/16 -- proving the streak actually restarted from zero rather than merely pausing.
+        let right_after = p2p_wan.on_path_sample_at(
+            t0 + Duration::from_secs(10) + Duration::from_millis(16),
+            0,
+            1_000,
+            22_000,
+            true,
+        );
+        assert!(
+            (right_after.fec_redundancy_ratio - 0.15).abs() < 1e-6,
+            "expected the full 0.15 floor on the first clean sample after a reset, got {}",
+            right_after.fec_redundancy_ratio
+        );
     }
 }

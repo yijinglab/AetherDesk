@@ -718,7 +718,18 @@ impl MfH264Encoder {
         let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &VARIANT::from(1u32));
-        let gop_frames = if codec == VideoCodec::Hevc { 600u32 } else { 300u32 };
+        // Unlike AMD AMF's `*GOPSize`/`IDRPeriod` (where `0` is officially documented as
+        // "infinite GOP / IDR off", see amf.rs), Microsoft's own docs mark
+        // `CODECAPI_AVEncMPVGOPSize = 0` as "encoder dependent": different vendors' MF encoder
+        // MFTs (Intel/AMD/NVIDIA/Qualcomm, whichever this generic MF-DXVA fallback happens to
+        // bind to) are free to interpret it differently, so it cannot be relied on the same way.
+        // Chromium's own MediaFoundationVideoEncodeAccelerator uses a 3000-frame default GOP for
+        // the same reason (avoiding periodic-GOP/event-driven-keyframe interference without
+        // depending on an underspecified value); mirrored here (doubled for HEVC, preserving the
+        // codec-specific ratio this file already had) so periodic IDR becomes rare enough to stop
+        // competing with the existing event-driven `CODECAPI_AVEncVideoForceKeyFrame` path
+        // (`pending_force_idr`, set from `force_keyframe`) instead of firing every 5-20s.
+        let gop_frames = if codec == VideoCodec::Hevc { 6_000u32 } else { 3_000u32 };
         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
         if codec == VideoCodec::H264 {
             let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
