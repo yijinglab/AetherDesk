@@ -28,12 +28,16 @@
 //!   emergency bypass, and a short memory of recently-abandoned carriers so the same carrier
 //!   doesn't immediately win back a fight it just lost (design doc §2.4-2.5, §3.3 "震荡"
 //!   analysis). `presenter.rs`'s `ctrl_task` is the sole writer (calls [`PathArbiter::decide`]
-//!   once per feedback tick); behind the flag, the negotiator (A3a/A3b: whether the fast path
-//!   should even exist right now) and the encode loop (A3e: which carrier serves each frame) are
-//!   readers of [`PathArbiter::current`]. `ctrl_task`'s own `is_direct`/`mode_label`/`xdp_active`
-//!   reporting (A3c), the two NACK entry points (A3d), cursor/audio senders, `udp_fastpath.rs`'s
-//!   internal direct-vs-relay promotion (A4-A6), the Viewer's own NACK/HUD logic (A3f/A8), and
-//!   tier classification (C1) are not wired to this module yet -- each is its own follow-up pass.
+//!   once per feedback tick); behind the flag, these are independent readers of
+//!   [`PathArbiter::current`], each with its own fallback when the arbiter has no decision yet
+//!   and none sharing state with any other: the negotiator (A3a/A3b: whether the fast path
+//!   should even exist right now), the encode loop (A3e: which carrier serves each video frame),
+//!   both NACK retransmission entry points (A3d, now also consistent with each other -- the
+//!   fast-path-side one never consulted this at all before), and the cursor and audio senders.
+//!   `ctrl_task`'s own `is_direct`/`mode_label`/`xdp_active` reporting (A3c),
+//!   `udp_fastpath.rs`'s internal direct-vs-relay promotion (A4-A6), the Viewer's own NACK/HUD
+//!   logic (A3f/A8), and tier classification (C1) are not wired to this module yet -- each is
+//!   its own follow-up pass.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

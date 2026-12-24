@@ -722,6 +722,7 @@ pub async fn serve_authenticated_peer(
                 let rx_fb_tx = fp_fb_tx.clone();
                 let rx_nack_cache = fp_nack_cache.clone();
                 let rx_conn = conn_fp.clone();
+                let rx_path_arbiter = path_arbiter_fp.clone();
                 let rx_task = tokio::spawn(async move {
                     while !stop_rx.load(Ordering::Relaxed) {
                         let Ok(raw) = fp_rx.recv_datagram().await else {
@@ -738,8 +739,26 @@ pub async fn serve_authenticated_peer(
                             }
                             Ok(IncomingDatagram::VideoNack(nack)) => {
                                 let shards = rx_nack_cache.lock().take_retransmits(&nack);
+                                // Phase 3 A3 stage 1-3 continuation, `AETHER_PATH_ARBITER=1`
+                                // (default off): this entry point (NACKs arriving *via* the fast
+                                // path itself) previously never consulted A3 at all, unlike the
+                                // other NACK entry point (QUIC-side) -- 05 doc §1.2 A3d flags
+                                // this as a pre-existing inconsistency. Own independent read of
+                                // the shared `path_arbiter`, computed once for the whole batch,
+                                // not per shard; decoupled from the video pacer the same way
+                                // cursor/audio are. Unchanged with the flag off: always prefer
+                                // fast path when it can send.
+                                let prefer_fastpath_nack =
+                                    !aether_net::path_policy::path_arbiter_enabled()
+                                        || rx_path_arbiter.lock().as_ref().is_none_or(|a| {
+                                            a.current().transport
+                                                == aether_net::path_policy::Transport::FastPath
+                                        });
                                 for shard in shards {
-                                    if !(fp_rx.can_send_now() && fp_rx.try_send_datagram(&shard)) {
+                                    let sent_fp = prefer_fastpath_nack
+                                        && fp_rx.can_send_now()
+                                        && fp_rx.try_send_datagram(&shard);
+                                    if !sent_fp {
                                         let _ = rx_conn.send_datagram(shard);
                                     }
                                 }
@@ -2335,6 +2354,7 @@ pub async fn serve_authenticated_peer(
     let dgram_fb_tx = fb_dgram_tx;
     let nack_cache_rx = retransmit_cache.clone();
     let udp_fp_nack = udp_fastpath.clone();
+    let path_arbiter_nack = path_arbiter.clone();
     let live_loss_nack = live_loss_permille.clone();
     let input_dgram_task = tokio::spawn(async move {
         loop {
@@ -2366,11 +2386,28 @@ pub async fn serve_authenticated_peer(
                                 (us > 0).then(|| Duration::from_micros(u64::from(us)))
                             })
                             .or_else(|| aether_net::best_relay_path_rtt(&conn_urgent));
-                        let fast_direct_now = aether_net::should_prefer_quic_direct(
+                        let fast_direct_now_rtt_based = aether_net::should_prefer_quic_direct(
                             nack_path.as_ref(),
                             effective_relay_rtt,
                             live_loss_nack.load(Ordering::Relaxed),
                         );
+                        // Phase 3 A3 stage 1-3 continuation, `AETHER_PATH_ARBITER=1` (default
+                        // off): own independent read of the shared `path_arbiter`, mirroring the
+                        // encode loop's `fast_direct_path` (same meaning, same fallback when the
+                        // arbiter has no decision yet) without sharing any state with it -- NACK
+                        // retransmission runs in its own task, decoupled from the video pacer.
+                        let fast_direct_now = if aether_net::path_policy::path_arbiter_enabled() {
+                            path_arbiter_nack
+                                .lock()
+                                .as_ref()
+                                .map(|a| {
+                                    a.current().transport
+                                        == aether_net::path_policy::Transport::Quic
+                                })
+                                .unwrap_or(fast_direct_now_rtt_based)
+                        } else {
+                            fast_direct_now_rtt_based
+                        };
                         let fp_opt =
                             fp_candidate.filter(|fp| fp.is_direct_active() || !fast_direct_now);
                         for shard in shards {
@@ -3028,6 +3065,7 @@ pub async fn serve_authenticated_peer(
     let rect_cap = active_monitor_rect.clone();
     let conn_cap = conn.clone();
     let udp_fp_cap = udp_fastpath.clone();
+    let path_arbiter_cap = path_arbiter.clone();
     let last_input_cap = last_user_input_ms.clone();
     let wake_cap = capture_wake.clone();
     let fatal_cap = fatal_disconnect_reason.clone();
@@ -4261,10 +4299,24 @@ pub async fn serve_authenticated_peer(
                         visible: cur.visible,
                     }
                     .to_bytes();
-                    let sent_fp = udp_fp_cap
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|fp| fp.can_send_now() && fp.try_send_datagram(&dgram));
+                    // Phase 3 A3 stage 1-3 continuation, `AETHER_PATH_ARBITER=1` (default off):
+                    // cursor is its own independent decision, deliberately not sharing any state
+                    // with the video pacer's `fast_direct_path` (which lives in a different task
+                    // entirely and is irrelevant here) -- it only reads the same shared
+                    // `path_arbiter` snapshot through its own lock, same as before this flag
+                    // existed, when the choice was purely "is fast path healthy right now",
+                    // independent of whatever the video encode loop was doing. With the flag off,
+                    // or before the arbiter has any decision yet, this is unchanged: always
+                    // prefer fast path when it can send, fall back to QUIC otherwise.
+                    let prefer_fastpath_cursor = !aether_net::path_policy::path_arbiter_enabled()
+                        || path_arbiter_cap.lock().as_ref().is_none_or(|a| {
+                            a.current().transport == aether_net::path_policy::Transport::FastPath
+                        });
+                    let sent_fp = prefer_fastpath_cursor
+                        && udp_fp_cap
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|fp| fp.can_send_now() && fp.try_send_datagram(&dgram));
                     if !sent_fp {
                         let _ = conn_cap.send_datagram(dgram);
                     }
@@ -6131,6 +6183,7 @@ pub async fn serve_authenticated_peer(
     let audio_handle = if (granted_caps & CAP_AUDIO_STREAM) != 0 {
         let conn_audio = conn.clone();
         let udp_fp_audio = udp_fastpath.clone();
+        let path_arbiter_audio = path_arbiter.clone();
         let live_loss_audio = live_loss_permille.clone();
         let red_ring = std::sync::Mutex::new(aether_audio::AudioRedundancyRing::new());
         Some(aether_audio::spawn_host_audio_sender_with_mute(
@@ -6147,12 +6200,25 @@ pub async fn serve_authenticated_peer(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_and_collect(dgram, loss_pm);
-                let fp_opt = udp_fp_audio
-                    .lock()
-                    .as_ref()
-                    // Phase 3 L1: send-decision, so `can_send_now()` not `is_ready()`.
-                    .filter(|fp| fp.can_send_now())
-                    .cloned();
+                // Phase 3 A3 stage 1-3 continuation, `AETHER_PATH_ARBITER=1` (default off): own
+                // independent read of the shared `path_arbiter`, same as cursor -- audio does not
+                // share any state with the video pacer's `fast_direct_path`. Unchanged with the
+                // flag off or before the arbiter has a decision yet: always prefer fast path when
+                // it can send.
+                let prefer_fastpath_audio = !aether_net::path_policy::path_arbiter_enabled()
+                    || path_arbiter_audio.lock().as_ref().is_none_or(|a| {
+                        a.current().transport == aether_net::path_policy::Transport::FastPath
+                    });
+                let fp_opt = prefer_fastpath_audio
+                    .then(|| {
+                        udp_fp_audio
+                            .lock()
+                            .as_ref()
+                            // Phase 3 L1: send-decision, so `can_send_now()` not `is_ready()`.
+                            .filter(|fp| fp.can_send_now())
+                            .cloned()
+                    })
+                    .flatten();
                 for pkt in packets {
                     let sent_fp = fp_opt
                         .as_ref()
