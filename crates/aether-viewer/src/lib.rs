@@ -20,7 +20,7 @@ use aether_proto::{
     CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
     CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIEW_ONLY_CONTROL,
+    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIDEO_PIPELINE_WATCHDOG, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -706,7 +706,8 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_INTRA_REFRESH
         | CAP_AV1_CODEC
         | CAP_VIDEO_PAUSE
-        | CAP_CLIPBOARD_LAZY;
+        | CAP_CLIPBOARD_LAZY
+        | CAP_VIDEO_PIPELINE_WATCHDOG;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1890,7 +1891,8 @@ impl PreparedSessionDial {
             | CAP_INTRA_REFRESH
             | CAP_AV1_CODEC
             | CAP_VIDEO_PAUSE
-            | CAP_CLIPBOARD_LAZY;
+            | CAP_CLIPBOARD_LAZY
+            | CAP_VIDEO_PIPELINE_WATCHDOG;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -5265,6 +5267,7 @@ async fn run_viewer_streams(
     let last_ctrl_rx_fb = last_ctrl_rx_at.clone();
     let local_watchdog_recovery = Arc::new(AtomicBool::new(false));
     let watchdog_recovery_fb = local_watchdog_recovery.clone();
+    let video_paused_fb = video_paused.clone();
     let feedback_task = tokio::spawn(async move {
         let _ = aether_net::write_control_msg_bounded(
             &mut ctrl_tx,
@@ -5284,6 +5287,7 @@ async fn run_viewer_streams(
         let mut relay_explained = false;
         let mut last_rx_mbps = 0.0f64;
         let mut xdp_dead_loss_secs: u32 = 0;
+        let mut zero_frame_ticks: u32 = 0;
         let mut last_rx_bytes_watch: u64 = 0;
         let mut last_video_rx_watch = Instant::now();
 
@@ -5756,6 +5760,36 @@ async fn run_viewer_streams(
 
                     if half_ticks % 2 == 0 {
                         last_fps = fps_fb.swap(0, Ordering::Relaxed);
+                        // General video-pipeline stall watchdog: if connected, unpaused, and
+                        // >= 8 s into the session yet zero frames have been decoded for >= 6
+                        // consecutive ~1 Hz ticks, ask the Host to fully re-acquire its capturer
+                        // and soft-reset its encoder instead of only requesting a keyframe (which
+                        // cannot help when nothing is being captured/encoded at all). Modeled on
+                        // RustDesk's `ClientFirstFrameWatchdog` -> `refresh_video_display` ->
+                        // `video_service::refresh()` recovery path and Sunshine's capture `reinit`
+                        // handling; keeps retrying every ~6 s until frames resume.
+                        if (granted_caps & CAP_VIDEO_PIPELINE_WATCHDOG) != 0
+                            && !video_paused_fb.load(Ordering::Acquire)
+                            && session_started.elapsed() >= Duration::from_secs(8)
+                        {
+                            if last_fps == 0 {
+                                zero_frame_ticks = zero_frame_ticks.saturating_add(1);
+                                if zero_frame_ticks >= 6 {
+                                    zero_frame_ticks = 0;
+                                    tracing::warn!(
+                                        "no video frames decoded for >=6s while connected; requesting Host video pipeline restart"
+                                    );
+                                    let _ = aether_net::write_control_msg_bounded(
+                                        &mut ctrl_tx,
+                                        &ControlMessage::RequestVideoPipelineRestart,
+                                        Duration::from_millis(1200),
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                zero_frame_ticks = 0;
+                            }
+                        }
                         // Viewer-side XDP Severe-Loss Circuit Breaker: if L4-XDP stays at 0 FPS
                         // with >=35% shard loss for >=2 consecutive seconds (tiny keepalives still
                         // passing so 4s silence timer never trips), park local UDP relay for 25s

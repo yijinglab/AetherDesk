@@ -19,6 +19,7 @@ use aether_proto::{
     CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
     CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE,
+    CAP_VIDEO_PIPELINE_WATCHDOG,
     CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC, CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION,
     FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
@@ -3251,7 +3252,8 @@ impl AetherNode {
                         | CAP_INTRA_REFRESH
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
-                        | CAP_CLIPBOARD_LAZY);
+                        | CAP_CLIPBOARD_LAZY
+                        | CAP_VIDEO_PIPELINE_WATCHDOG);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
                     write_control_msg(
@@ -3430,7 +3432,8 @@ impl AetherNode {
                         | CAP_INTRA_REFRESH
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
-                        | CAP_CLIPBOARD_LAZY);
+                        | CAP_CLIPBOARD_LAZY
+                        | CAP_VIDEO_PIPELINE_WATCHDOG);
                 write_control_msg(
                     &mut ctrl_tx,
                     &ControlMessage::AuthResult {
@@ -3593,7 +3596,8 @@ impl AetherNode {
                     | CAP_INTRA_REFRESH
                     | CAP_AV1_CODEC
                     | CAP_VIDEO_PAUSE
-                    | CAP_CLIPBOARD_LAZY);
+                    | CAP_CLIPBOARD_LAZY
+                    | CAP_VIDEO_PIPELINE_WATCHDOG);
             write_control_msg(
                 &mut ctrl_tx,
                 &ControlMessage::AuthResult {

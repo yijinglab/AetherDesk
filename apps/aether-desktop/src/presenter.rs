@@ -273,6 +273,9 @@ pub async fn serve_authenticated_peer(
     let force_cursor_refresh = Arc::new(AtomicBool::new(false));
     let force_cursor_ctrl = force_cursor_refresh.clone();
     let force_cursor_cap = force_cursor_refresh;
+    let force_capture_reacquire = Arc::new(AtomicBool::new(false));
+    let force_capture_reacquire_ctrl = force_capture_reacquire.clone();
+    let force_capture_reacquire_cap = force_capture_reacquire;
     let active_monitor_rect = Arc::new(Mutex::new(None::<(i32, i32, i32, i32)>));
     let conn = session.conn.clone();
     let local_iface_ips = session.local_interface_ips();
@@ -1687,6 +1690,27 @@ pub async fn serve_authenticated_peer(
                 }
                 ControlMessage::RequestCursorShape => {
                     force_cursor_ctrl.store(true, Ordering::Relaxed);
+                    wake_ctrl.notify();
+                }
+                ControlMessage::RequestVideoPipelineRestart => {
+                    // Viewer reported zero decoded video frames for an extended period despite
+                    // being connected: a keyframe request alone cannot help when the capture or
+                    // encoder pipeline itself has stopped producing frames. Modeled on RustDesk's
+                    // `refresh_video_display` -> `video_service::refresh()` and Sunshine's
+                    // capture `reinit` recovery: bump `capture_epoch` (forces the encoder thread
+                    // to drop all cached/pending state and force a fresh keyframe) and, on
+                    // Windows, also force DXGI to fully re-acquire its output duplication
+                    // in-place (same code path as a manual monitor switch, zero encoder teardown).
+                    tracing::warn!(
+                        "viewer reported zero decoded video frames for an extended period; forcing encoder soft-reset and capture re-acquisition"
+                    );
+                    force_capture_reacquire_ctrl.store(true, Ordering::Relaxed);
+                    {
+                        let mut g = cfg_ctrl.lock();
+                        g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                        g.force_keyframe = true;
+                        g.last_ack_at = Instant::now();
+                    }
                     wake_ctrl.notify();
                 }
                 ControlMessage::P2pUdpCandidates {
@@ -3286,6 +3310,26 @@ pub async fn serve_authenticated_peer(
                 known_shapes.clear();
                 last_shape_hash = [0u8; 32];
                 capturer.request_cursor_shape_refresh();
+            }
+
+            if force_capture_reacquire_cap.swap(false, Ordering::Relaxed) {
+                // Re-acquire DXGI output duplication in-place on the SAME monitor index (the
+                // exact code path used by a manual monitor switch): unconditionally drops and
+                // recreates `IDXGIOutputDuplication` without any same-index short-circuit, and
+                // resets all capture-side bookkeeping, while leaving the shared `ID3D11Device`
+                // and the hardware encoder session untouched ("zero encoder teardown").
+                #[cfg(target_os = "windows")]
+                {
+                    let cur_idx = capturer.monitor_index();
+                    match capturer.switch_monitor(cur_idx) {
+                        Ok(()) => tracing::info!(
+                            "forced DXGI capture re-acquisition after viewer reported 0 decoded frames"
+                        ),
+                        Err(err) => tracing::warn!(
+                            "forced DXGI capture re-acquisition after viewer 0-FPS report failed: {err:#}"
+                        ),
+                    }
+                }
             }
 
             let wake_gen_before_poll = wake_cap.generation();

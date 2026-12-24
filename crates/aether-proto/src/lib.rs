@@ -106,6 +106,14 @@ pub const CAP_VIDEO_PAUSE: u32 = 1 << 23;
 /// `ClipboardOfferAnnounce`, `ClipboardPullImage`, `ClipboardPullFiles`, `ClipboardPullFileRange`)
 /// so copying files or images never transfers payload bytes until pasted or explicitly pulled.
 pub const CAP_CLIPBOARD_LAZY: u32 = 1 << 24;
+/// Indicates peer support for `ControlMessage::RequestVideoPipelineRestart`: the Viewer may ask
+/// the Host to fully re-acquire its desktop capturer and soft-reset its encoder (not just request
+/// a keyframe) after seeing zero decoded video frames for an extended period while connected.
+/// Modeled on RustDesk's `ClientFirstFrameWatchdog` -> `refresh_video_display` ->
+/// `video_service::refresh()` recovery path and Sunshine's capture `reinit` handling, both of
+/// which exist because a stuck/wedged hardware capture or encoder session cannot be unstuck by a
+/// keyframe request alone (nothing is flowing through the pipeline to re-key).
+pub const CAP_VIDEO_PIPELINE_WATCHDOG: u32 = 1 << 25;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -744,6 +752,13 @@ pub enum ControlMessage {
         offer_id: u64,
         meta: ClipboardOfferMeta,
     },
+    /// Viewer has been connected (unpaused, visible) for an extended period yet decoded ZERO
+    /// video frames; asks the Host to fully re-acquire its desktop capturer and soft-reset its
+    /// encoder session (bumping `capture_epoch`, forcing a fresh keyframe) instead of the lighter
+    /// in-place `ReceiverFeedback { request_keyframe: true }` recovery, which cannot help when the
+    /// capture/encode pipeline itself has stopped producing frames. Sent only when
+    /// `CAP_VIDEO_PIPELINE_WATCHDOG` is granted; appended last to preserve bincode discriminants.
+    RequestVideoPipelineRestart,
 }
 
 impl ControlMessage {
@@ -2078,6 +2093,18 @@ mod tests {
         let raw = ControlMessage::RequestCursorShape.encode_framed().unwrap();
         let decoded = ControlMessage::decode_payload(&raw[4..]).unwrap();
         assert!(matches!(decoded, ControlMessage::RequestCursorShape));
+    }
+
+    #[test]
+    fn test_request_video_pipeline_restart_appended_wire_roundtrip() {
+        let raw = ControlMessage::RequestVideoPipelineRestart
+            .encode_framed()
+            .unwrap();
+        let decoded = ControlMessage::decode_payload(&raw[4..]).unwrap();
+        assert!(matches!(
+            decoded,
+            ControlMessage::RequestVideoPipelineRestart
+        ));
     }
 
     #[test]
