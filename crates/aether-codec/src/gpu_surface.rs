@@ -33,6 +33,28 @@ pub fn gpu_zero_copy_allowed() -> bool {
     })
 }
 
+/// Returns whether the newer decoder-side GPU-to-GPU "copy ring" fast path (added for AMD AMF,
+/// NVIDIA NVDEC, and generic Media Foundation DXVA decode in the Wave-2 true-zero-copy rewrite)
+/// is enabled. Unlike [`gpu_zero_copy_allowed`] — which also gates the long-proven
+/// staging-texture-direct-bind / `IOSurface` zero-copy shipped since early releases — this extra
+/// ring is OFF by default because it is new and has not been field-validated: every hardware
+/// decoder falls back automatically to the exact pre-existing staging CPU-readback path (used by
+/// every release before this one) when it is disabled. Set `AETHER_GPU_DECODE_RING=1` to opt
+/// back in once it has been verified stable on a given GPU/driver.
+pub fn gpu_decoder_zero_copy_ring_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        matches!(
+            std::env::var("AETHER_GPU_DECODE_RING")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// Rounds `bytes` up to the next multiple of [`GPU_ROW_ALIGNMENT`] (256 bytes).
 #[inline]
 pub const fn align_gpu_row_bytes(bytes: usize) -> usize {

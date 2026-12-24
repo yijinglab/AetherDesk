@@ -2247,7 +2247,7 @@ impl GpuVideoState {
                 }
             }
         } else {
-            tracing::info!("AETHER_RENDER_BACKEND=wgpu set; using wgpu viewport backend");
+            tracing::info!("using default wgpu viewport backend (set AETHER_RENDER_BACKEND=d3d11 to opt into the native D3D11 presenter)");
             RenderBackend::Wgpu(Box::new(WgpuRenderCore::new(
                 &window, win_size, vw, vh, &uniforms,
             )?))

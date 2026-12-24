@@ -359,6 +359,7 @@ unsafe fn map_and_copy_decoded_frame(
     if state.verified_good_frames >= 1
         && state.d3d11_interop.is_some()
         && crate::gpu_surface::gpu_zero_copy_allowed()
+        && crate::gpu_surface::gpu_decoder_zero_copy_ring_allowed()
     {
         if let Some(out) = try_copy_nvdec_to_d3d11_vram(state, dev_ptr, pitch as usize, uv_offset) {
             let _ = (state.api.cuvidUnmapVideoFrame64)(state.decoder, dev_ptr);

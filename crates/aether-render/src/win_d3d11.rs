@@ -8,7 +8,9 @@
 //! - Zero-latency `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` present
 //! - Full feature parity with `wgpu`: Catmull-Rom upscale, 4-tap area downscale, FidelityFX CAS,
 //!   BT.601/BT.709 Studio & YUV444 Full, 1/4-res Frosted Glass Overlay, and Embedded Terminal blit.
-//! - Automatic fallback to `wgpu` if `AETHER_RENDER_BACKEND=wgpu` or D3D11 init fails.
+//! - Opt-in only: `wgpu` remains the default viewport backend (matching every release before the
+//!   Wave-2 rewrite). Set `AETHER_RENDER_BACKEND=d3d11` to select this presenter instead; if it
+//!   fails to initialize, the viewport falls back to `wgpu` automatically.
 
 use crate::{overlay, terminal_win, PresentUniforms};
 use aether_codec::{ChromaMode, DecodedYuvPlanes, GpuDecodedSurface};
@@ -119,16 +121,19 @@ impl D3d11PresentCb {
     }
 }
 
-/// Returns `true` when the user opted out of the native Windows D3D11 backend via
-/// `AETHER_RENDER_BACKEND=wgpu|dx12|vulkan|gl`.
+/// Selects the Windows viewport rendering backend. Defaults to the long-proven cross-platform
+/// `wgpu` backend (DX12/Vulkan/GL/WARP) used by every release before the Wave-2 native-D3D11
+/// rewrite, since that new `WinD3d11Core` presenter and its paired GPU-to-GPU decode zero-copy
+/// rings are not yet field-validated. Set `AETHER_RENDER_BACKEND=d3d11` (or `native`/`win-d3d11`)
+/// to opt back into the newer native Direct3D 11 presenter for testing.
 pub(crate) fn prefer_wgpu_backend() -> bool {
-    matches!(
+    !matches!(
         std::env::var("AETHER_RENDER_BACKEND")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase()
             .as_str(),
-        "wgpu" | "dx12" | "d3d12" | "vulkan" | "gl"
+        "d3d11" | "direct3d11" | "win-d3d11" | "native" | "nativewin" | "win32"
     )
 }
 

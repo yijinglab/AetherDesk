@@ -865,6 +865,7 @@ impl MfH264Decoder {
         if self.gpu_zc_verified
             && self.shared_adapter_luid.is_some()
             && crate::gpu_surface::gpu_zero_copy_allowed()
+            && crate::gpu_surface::gpu_decoder_zero_copy_ring_allowed()
         {
             let before_gpu = self.gpu_srv_ring.len();
             self.gpu_srv_ring.retain(|(t, _, _, sw, sh)| {
