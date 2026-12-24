@@ -933,7 +933,21 @@ where
                 let spawn = spawn_fallback.take().expect("fallback spawned at most once");
                 fallback = Some(Box::pin(spawn()));
             }
-            res = fallback.as_mut().unwrap(), if fallback.is_some() => {
+            res = async {
+                match fallback.as_mut() {
+                    // Wrapped in `async {}` so this match only ever runs at poll time, once the
+                    // `if fallback.is_some()` guard has already made the `Some` arm correct.
+                    // `tokio::select!` evaluates a branch's future-producing expression
+                    // unconditionally on every loop iteration, *before* consulting that guard --
+                    // guards only decide whether the resulting future gets polled, not whether
+                    // it gets constructed. A bare `fallback.as_mut().unwrap()` here (no `async`
+                    // wrapper) would therefore run its `.unwrap()` eagerly on the very first
+                    // loop iteration, while `fallback` is still `None`, and panic regardless of
+                    // the guard -- exactly what happened when this shipped without the wrapper.
+                    Some(f) => f.await,
+                    None => std::future::pending::<anyhow::Result<W>>().await,
+                }
+            }, if fallback.is_some() => {
                 return res;
             }
         }
