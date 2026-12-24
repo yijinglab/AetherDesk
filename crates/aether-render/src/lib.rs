@@ -17,7 +17,7 @@ use bytemuck::{Pod, Zeroable};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
