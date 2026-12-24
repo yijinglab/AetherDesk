@@ -14,7 +14,7 @@ use crate::nv12_layout::{
     is_nv12_zero_poisoned, plan_nv12_copy, repair_shifted_uv_plane_in_place,
 };
 use crate::rate_plan::single_frame_vbv_bits;
-use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use crate::{copy_strided_plane_into, ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -2043,6 +2043,7 @@ impl AmfDecoder {
                         height: disp_h,
                         chroma: ChromaMode::Nv12,
                         bt709,
+                        chroma_siting: ChromaSiting::Unknown,
                         y_plane: Vec::new(),
                         u_plane: Vec::new(),
                         v_plane: Vec::new(),
@@ -2251,6 +2252,7 @@ impl AmfDecoder {
                     height: 0,
                     chroma: ChromaMode::Nv12,
                     bt709,
+                    chroma_siting: ChromaSiting::Unknown,
                     y_plane: Vec::new(),
                     u_plane: Vec::new(),
                     v_plane: Vec::new(),
@@ -2274,6 +2276,7 @@ impl AmfDecoder {
             height: h as u32,
             chroma: ChromaMode::Nv12,
             bt709,
+            chroma_siting: ChromaSiting::Unknown,
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
@@ -2473,6 +2476,7 @@ impl AmfDecoder {
             height: h as u32,
             chroma: ChromaMode::Nv12,
             bt709,
+            chroma_siting: ChromaSiting::Unknown,
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),

@@ -6,7 +6,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
+use crate::{ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
@@ -950,6 +950,7 @@ impl GstHwDecoder {
                                             height,
                                             chroma: ChromaMode::Nv12,
                                             bt709,
+                                            chroma_siting: ChromaSiting::Unknown,
                                             y_plane: Vec::new(),
                                             u_plane: Vec::new(),
                                             v_plane: Vec::new(),
@@ -1006,6 +1007,7 @@ impl GstHwDecoder {
                     ChromaMode::I420
                 },
                 bt709,
+                chroma_siting: ChromaSiting::Unknown,
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),

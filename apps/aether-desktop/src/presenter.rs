@@ -7,8 +7,8 @@ use aether_input::{
     LazyFileRangeReader,
 };
 use aether_media::{
-    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, NetworkTier,
-    ShardRetransmitCache, WindowedMin,
+    packetize_frame_with_fec, AbrController, AbrDecision, DeliveryRate, KeyframeArbiter,
+    KeyframeReason, KeyframeRequestParams, NetworkTier, ShardRetransmitCache, WindowedMin,
 };
 use aether_net::{
     clipboard_lazy::{
@@ -94,6 +94,21 @@ struct SharedEncoderState {
 
 /// Channel used to surface short host-side notices (e.g. received files) in the launcher UI.
 pub type HostNotice = tokio::sync::mpsc::UnboundedSender<String>;
+
+/// Tracks whether this session's GPU can do hardware HEVC 4:4:4, and which probe last decided it.
+///
+/// Phase 3 H-A: the cheap "primary adapter" probe (`ScreenEncoder::probe_primary_hw_yuv444`) runs
+/// off the handshake-critical path because it can take tens to hundreds of ms (it may spin up a
+/// throwaway NVENC session). The authoritative per-device check that the encoder thread performs
+/// once it sees a real capture device (`ScreenEncoder::check_device_hw_yuv444` /
+/// `take_yuv444_rejection`) is strictly more trustworthy, so `device_checked` prevents a
+/// late-arriving primary-adapter probe result from clobbering it if the two race.
+#[derive(Clone)]
+struct Yuv444Status {
+    supported: bool,
+    reason: String,
+    device_checked: bool,
+}
 
 struct HostLazyRangeReader {
     rt: tokio::runtime::Handle,
@@ -234,6 +249,10 @@ pub async fn serve_authenticated_peer(
     stop_flag: Arc<AtomicBool>,
     updating_restart: Arc<AtomicBool>,
     on_notice: HostNotice,
+    // Phase 3 T3: `main.rs`'s `Instant::now()` taken right when `accept_incoming_conn()` returned
+    // this connection, so the two logs below can report true end-to-end "accept -> settled/first
+    // frame" latency instead of only "time since this function started".
+    accept_at: Instant,
 ) -> anyhow::Result<bool> {
     let _timer_guard = WinTimerPeriodGuard::activate_1ms();
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
@@ -292,6 +311,13 @@ pub async fn serve_authenticated_peer(
     let last_idr_sent_seq = Arc::new(AtomicU32::new(0));
     let last_idr_sent_us = Arc::new(AtomicU64::new(0));
     let idr_clock_epoch = Instant::now();
+    // Phase 3 T2 (06-phase3-design-keyframe-arbitration.md §4 stage A): shadow-mode keyframe
+    // arbiter. Every real keyframe-request call site also calls `observe_request` here so we get
+    // a real-traffic baseline of how many "repeated IDR" events its rules would have suppressed,
+    // without changing any real `force_keyframe` behavior (the existing `last_idr_sent_*`-based
+    // cooldown above is still what actually drives behavior). Kept in its own lock, never nested
+    // with `shared_cfg`'s, per the design doc's "two short critical sections, never nested" rule.
+    let keyframe_arbiter = Arc::new(Mutex::new(KeyframeArbiter::new()));
     let capture_wake = Arc::new(CaptureWakeSignal::new());
     // Phase 1.1 (04-F1): `RequestVideoPipelineRestart` false-positive guard. These are the
     // Host-side ground truth the Viewer cannot see on its own: `capture_last_ok_us` /
@@ -319,6 +345,14 @@ pub async fn serve_authenticated_peer(
         Arc::new(Mutex::new(None));
     let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
     let live_loss_permille = Arc::new(AtomicU32::new(0));
+    // Phase 3 T1 (05-phase3-design doc §2.10 stage 1-0): session-level path-decision counters.
+    // Simplified from the design doc's full per-carrier dwell-time breakdown to "switches since
+    // session start" + "time of the last switch" (from which dwell-since-last-switch is derived
+    // at log time) -- cheap to thread across the negotiator task and the encoder thread's
+    // existing 1Hz telemetry log without a new cross-task aggregation point.
+    let path_switch_count = Arc::new(AtomicU32::new(0));
+    let path_switch_triggered_idr_count = Arc::new(AtomicU32::new(0));
+    let last_path_switch_us = Arc::new(AtomicU64::new(0));
     let allocated_udp_session: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
     let (input_frame_tx, input_frame_rx) =
         std::sync::mpsc::sync_channel::<(SequencedInputFrame, bool)>(512);
@@ -329,30 +363,79 @@ pub async fn serve_authenticated_peer(
     let view_only_enforced = Arc::new(AtomicBool::new(false));
     let privacy_shield = Arc::new(Mutex::new(crate::privacy_shield::PrivacyShieldGuard::new()));
     let viewer_hw_yuv444 = (granted_caps & CAP_VIEWER_HW_YUV444_DEC) != 0;
-    let (init_444_ok, init_444_reason) = if !viewer_hw_yuv444 {
-        (false, "主控端显卡不支持硬件 HEVC 4:4:4 硬解".to_string())
-    } else {
-        match ScreenEncoder::probe_primary_hw_yuv444() {
-            Ok(()) => (true, String::new()),
-            Err(reason) => (false, reason),
-        }
-    };
-    let hw_yuv444_state = Arc::new(Mutex::new((init_444_ok, init_444_reason.clone())));
+    // Phase 3 H-A (07-phase3-design doc §2.3): used to be a synchronous
+    // `ScreenEncoder::probe_primary_hw_yuv444()` call right here, blocking this session's startup
+    // (and thus the handshake's tail: `ReportYuv444Support` gates the Viewer's codec negotiation)
+    // for however long the primary-adapter probe takes. The pipeline now starts assuming
+    // "unsupported" and the real answer follows asynchronously; `ReportYuv444Support` was already
+    // a fire-and-forget async message below, so this only changes *when* it is sent, not whether.
+    let hw_yuv444_state = Arc::new(Mutex::new(Yuv444Status {
+        supported: false,
+        reason: if viewer_hw_yuv444 {
+            "硬件 4:4:4 支持检测中".to_string()
+        } else {
+            "主控端显卡不支持硬件 HEVC 4:4:4 硬解".to_string()
+        },
+        device_checked: false,
+    }));
     if (granted_caps & CAP_YUV444_NEGOTIATION) != 0 {
         let tx_444 = ctrl_tx.clone();
-        let rep = ControlMessage::ReportYuv444Support {
-            supported: init_444_ok,
-            reason: init_444_reason,
-        };
-        tokio::spawn(async move {
-            let _ = aether_net::write_control_msg_locked_bounded(
-                &tx_444,
-                &rep,
-                Duration::from_millis(1200),
-                Duration::from_millis(2500),
-            )
-            .await;
-        });
+        if viewer_hw_yuv444 {
+            let state_444 = hw_yuv444_state.clone();
+            tokio::spawn(async move {
+                let probed = tokio::task::spawn_blocking(ScreenEncoder::probe_primary_hw_yuv444)
+                    .await
+                    .unwrap_or_else(|_| Err("4:4:4 探测任务异常退出".to_string()));
+                tracing::info!(
+                    target: "aether_host::handshake_timing",
+                    accept_to_probe444_settled_ms = accept_at.elapsed().as_millis() as u64,
+                    supported = probed.is_ok(),
+                    "handshake timing: primary-adapter 4:4:4 probe settled"
+                );
+                let (supported, reason) = match probed {
+                    Ok(()) => (true, String::new()),
+                    Err(reason) => (false, reason),
+                };
+                let report = {
+                    let mut g = state_444.lock();
+                    // A real per-device check from the encoder thread always wins if it already
+                    // landed first; never clobber it with this best-effort primary-adapter guess.
+                    if g.device_checked {
+                        None
+                    } else {
+                        let changed = g.supported != supported || g.reason != reason;
+                        g.supported = supported;
+                        g.reason = reason.clone();
+                        changed.then_some(ControlMessage::ReportYuv444Support { supported, reason })
+                    }
+                };
+                if let Some(rep) = report {
+                    let _ = aether_net::write_control_msg_locked_bounded(
+                        &tx_444,
+                        &rep,
+                        Duration::from_millis(1200),
+                        Duration::from_millis(2500),
+                    )
+                    .await;
+                }
+            });
+        } else {
+            // Known instantly (the Viewer never declared decode support): no probe needed, report
+            // it right away like before.
+            let rep = ControlMessage::ReportYuv444Support {
+                supported: false,
+                reason: "主控端显卡不支持硬件 HEVC 4:4:4 硬解".to_string(),
+            };
+            tokio::spawn(async move {
+                let _ = aether_net::write_control_msg_locked_bounded(
+                    &tx_444,
+                    &rep,
+                    Duration::from_millis(1200),
+                    Duration::from_millis(2500),
+                )
+                .await;
+            });
+        }
     }
 
     // Self-healing raw UDP relay fast-path supervisor (`aether-relay:3478/udp`, eBPF/XDP):
@@ -607,7 +690,7 @@ pub async fn serve_authenticated_peer(
                             Ok(IncomingDatagram::VideoNack(nack)) => {
                                 let shards = rx_nack_cache.lock().take_retransmits(&nack);
                                 for shard in shards {
-                                    if !(fp_rx.is_ready() && fp_rx.try_send_datagram(&shard)) {
+                                    if !(fp_rx.can_send_now() && fp_rx.try_send_datagram(&shard)) {
                                         let _ = rx_conn.send_datagram(shard);
                                     }
                                 }
@@ -724,28 +807,39 @@ pub async fn serve_authenticated_peer(
                         }
                     }
 
-                    if let Some(ref alloc) = alloc_opt {
-                        if fp.has_ever_connected() {
-                            unconfirmed_attempt = 0;
-                            if !fp.is_ready() {
-                                tracing::warn!(
-                                    "UDP fast-path peer silent for {}ms; self-healing onto fresh UDP session",
-                                    fp.peer_silence_ms()
-                                );
-                                need_rebind = true;
-                                break;
-                            }
-                        } else if bound_at.elapsed() >= unconfirmed_timeout {
-                            unconfirmed_attempt = unconfirmed_attempt.saturating_add(1);
-                            tracing::debug!(
-                                "UDP fast-path unconfirmed after {:?} (attempt #{}); refreshing session",
-                                unconfirmed_timeout,
-                                unconfirmed_attempt
+                    // Phase 3 L2 (05-phase3-design doc §1.5 "new obstacle 2" / §3.3): the
+                    // "peer went silent after connecting" and "never confirmed within the
+                    // timeout" checks are generic liveness checks (`has_ever_connected` /
+                    // `is_ready` cover direct-or-relay, see their own doc comments) and must run
+                    // whether or not a relay session was allocated. Previously both lived inside
+                    // `if let Some(ref alloc) = alloc_opt`, so a pure-direct session (no :3478
+                    // relay reachable, P2P punch only) that never got `has_ever_connected()` true
+                    // had no way back into the `unconfirmed_attempt` rebuild/backoff ladder: it
+                    // just sat there for the rest of the session with P2P permanently off. Only
+                    // the HTTP relay-session renewal below is genuinely relay-specific and stays
+                    // gated on `alloc_opt`.
+                    if fp.has_ever_connected() {
+                        unconfirmed_attempt = 0;
+                        if !fp.is_ready() {
+                            tracing::warn!(
+                                "UDP fast-path peer silent for {}ms; self-healing onto fresh UDP session",
+                                fp.peer_silence_ms()
                             );
                             need_rebind = true;
                             break;
                         }
+                    } else if bound_at.elapsed() >= unconfirmed_timeout {
+                        unconfirmed_attempt = unconfirmed_attempt.saturating_add(1);
+                        tracing::debug!(
+                            "UDP fast-path unconfirmed after {:?} (attempt #{}); refreshing session",
+                            unconfirmed_timeout,
+                            unconfirmed_attempt
+                        );
+                        need_rebind = true;
+                        break;
+                    }
 
+                    if let Some(ref alloc) = alloc_opt {
                         if last_renew_at.elapsed()
                             >= aether_net::udp_fastpath::UDP_FASTPATH_RENEW_INTERVAL
                         {
@@ -1007,6 +1101,7 @@ pub async fn serve_authenticated_peer(
     let live_loss_ctrl = live_loss_permille.clone();
     let last_idr_seq_ctrl = last_idr_sent_seq.clone();
     let last_idr_us_ctrl = last_idr_sent_us.clone();
+    let keyframe_arbiter_ctrl = keyframe_arbiter.clone();
     // Set by the encoder when the send path is genuinely congested/saturated so `ctrl_task`
     // skips feeding app-limited idle VBR rates into `AbrController`.
     let link_saturated_hint = Arc::new(AtomicBool::new(false));
@@ -1065,10 +1160,25 @@ pub async fn serve_authenticated_peer(
         let mut pipeline_restart_next_allowed_us: u64 = 0;
         let mut pipeline_restart_backoff_us: u64 = 6_000_000;
         while !stop_ctrl.load(Ordering::Relaxed) {
-            let msg = tokio::select! {
+            // Phase 3 L3 (06-phase3-design doc §3.4 point 1): `fresh_pli_seq` is the max
+            // `highest_frame_seq` among only the sub-messages that actually carried
+            // `request_keyframe`, kept separate from the batch's merged max ACK sequence. Mixing
+            // them (as the old code did by only ever reading the merged `highest_frame_seq`)
+            // let a stale PLI riding alongside a newer plain ACK look like "a PLI at the newer
+            // sequence", defeating the anti-IDR-storm cooldown below and the keyframe arbiter's
+            // proven-loss classification.
+            let (msg, fresh_pli_seq): (ControlMessage, Option<u32>) = tokio::select! {
                 maybe_res = ctrl_msg_rx.recv() => {
                     match maybe_res {
-                        Some(Ok(m)) => m,
+                        Some(Ok(m)) => {
+                            let pli = match &m {
+                                ControlMessage::ReceiverFeedback { request_keyframe: true, highest_frame_seq, .. } => {
+                                    Some(*highest_frame_seq)
+                                }
+                                _ => None,
+                            };
+                            (m, pli)
+                        }
                         Some(Err(err)) => {
                             if !stop_ctrl.load(Ordering::Relaxed) {
                                 tracing::warn!(
@@ -1096,7 +1206,13 @@ pub async fn serve_authenticated_peer(
                         fb_dgram_open = false;
                         continue;
                     };
+                    let mut pli_seq = fb.request_keyframe.then_some(fb.highest_frame_seq);
                     while let Ok(more) = fb_dgram_rx.try_recv() {
+                        if more.request_keyframe {
+                            pli_seq = Some(
+                                pli_seq.map_or(more.highest_frame_seq, |p| p.max(more.highest_frame_seq)),
+                            );
+                        }
                         if more.highest_frame_seq >= fb.highest_frame_seq {
                             fb.highest_frame_seq = more.highest_frame_seq;
                             fb.queuing_delay_us = more.queuing_delay_us;
@@ -1104,12 +1220,15 @@ pub async fn serve_authenticated_peer(
                         fb.loss_rate_permille = fb.loss_rate_permille.max(more.loss_rate_permille);
                         fb.request_keyframe |= more.request_keyframe;
                     }
-                    ControlMessage::ReceiverFeedback {
-                        highest_frame_seq: fb.highest_frame_seq,
-                        loss_rate_permille: fb.loss_rate_permille,
-                        queuing_delay_us: fb.queuing_delay_us,
-                        request_keyframe: fb.request_keyframe,
-                    }
+                    (
+                        ControlMessage::ReceiverFeedback {
+                            highest_frame_seq: fb.highest_frame_seq,
+                            loss_rate_permille: fb.loss_rate_permille,
+                            queuing_delay_us: fb.queuing_delay_us,
+                            request_keyframe: fb.request_keyframe,
+                        },
+                        pli_seq,
+                    )
                 }
             };
             match msg {
@@ -1124,6 +1243,13 @@ pub async fn serve_authenticated_peer(
                     }
                     let seq_advanced = highest_frame_seq > highest_processed_fb_seq;
                     highest_processed_fb_seq = highest_processed_fb_seq.max(highest_frame_seq);
+                    // Phase 3 T2: every feedback -- whether or not it carries a PLI -- advances
+                    // delivery knowledge for the shadow keyframe arbiter (a plain ACK proves
+                    // delivery just as well as a PLI proves loss). `fresh_pli_seq` is the clean,
+                    // per-source sequence from the `select!` above, never the batch-merged one.
+                    keyframe_arbiter_ctrl
+                        .lock()
+                        .on_feedback(highest_frame_seq, fresh_pli_seq);
                     let (measured_rtt_us, all_frames_acked, oldest_unacked_age_us) = {
                         let mut times = sent_times_ctrl.lock();
                         let mut rtt = 0u32;
@@ -1382,8 +1508,17 @@ pub async fn serve_authenticated_peer(
                         guard.last_ack_at = Instant::now();
                     }
                     if request_keyframe {
+                        // Phase 3 L3 fix: use the clean per-source PLI sequence, not the batch's
+                        // merged `highest_frame_seq` (see the `select!` above) -- otherwise a
+                        // stale PLI riding alongside a newer plain ACK in the same batch looks
+                        // like "a PLI at the newer sequence" and defeats this cooldown exactly
+                        // the way 06-phase3-design doc §0 point 2 describes. `fresh_pli_seq` is
+                        // always `Some` here by construction (`request_keyframe` is the OR of the
+                        // same per-source flags that set it); the batch value is only a
+                        // never-taken fallback for that invariant.
+                        let pli_seq = fresh_pli_seq.unwrap_or(highest_frame_seq);
                         // Anti-IDR-Storm throttle: ignore duplicate PLIs when a freshly emitted IDR
-                        // (`last_idr_seq > highest_frame_seq`) is already in flight within 2x RTT,
+                        // (`last_idr_seq > pli_seq`) is already in flight within 2x RTT,
                         // preventing cascading 300 KB 4K IDR bursts on lossy Wi-Fi / Relay links.
                         let idr_seq = last_idr_seq_ctrl.load(Ordering::Relaxed);
                         let idr_us = last_idr_us_ctrl.load(Ordering::Relaxed);
@@ -1391,12 +1526,26 @@ pub async fn serve_authenticated_peer(
                         let cooldown_us = u64::from(guard.ack_rtt_us.max(60_000))
                             .saturating_mul(2)
                             .clamp(120_000, 450_000);
-                        let idr_already_in_flight = idr_seq > highest_frame_seq
+                        let idr_already_in_flight = idr_seq > pli_seq
                             && idr_us > 0
                             && now_idr_us.saturating_sub(idr_us) < cooldown_us;
                         if !idr_already_in_flight {
                             guard.force_keyframe = true;
                         }
+                        // Phase 3 T2 shadow mode: record what the arbiter's own rules would have
+                        // decided for this same PLI. Purely observational -- `would_suppress` is
+                        // only counted, never used to withhold `force_keyframe` above.
+                        let frame_interval = Duration::from_secs_f64(
+                            1.0 / f64::from(guard.decision.max_fps.max(1)),
+                        );
+                        keyframe_arbiter_ctrl.lock().observe_request(
+                            KeyframeReason::Pli,
+                            KeyframeRequestParams {
+                                now: Instant::now(),
+                                pli_seq: Some(pli_seq),
+                                frame_interval,
+                            },
+                        );
                     }
                 }
                 ControlMessage::Ping { sent_ts_us } => {
@@ -1478,7 +1627,10 @@ pub async fn serve_authenticated_peer(
                     yuv444,
                 } => {
                     let (allow_yuv444, reject_reason) = if yuv444 {
-                        let (ok, reason) = yuv444_ctrl.lock().clone();
+                        let (ok, reason) = {
+                            let g = yuv444_ctrl.lock();
+                            (g.supported, g.reason.clone())
+                        };
                         let tier_ok = cfg_ctrl.lock().min_locked_tier <= CodecTier::HevcHardware;
                         if ok && tier_ok {
                             (true, None)
@@ -2055,7 +2207,10 @@ pub async fn serve_authenticated_peer(
                         let fp_candidate = udp_fp_nack
                             .lock()
                             .as_ref()
-                            .filter(|fp| fp.is_ready())
+                            // Phase 3 L1: `can_send_now()`, not `is_ready()` -- see the pacer
+                            // filter's comment above for why a send-decision must use the short
+                            // adaptive threshold, not the longer display/health window.
+                            .filter(|fp| fp.can_send_now())
                             .cloned();
                         let effective_relay_rtt = fp_candidate
                             .as_ref()
@@ -3962,7 +4117,7 @@ pub async fn serve_authenticated_peer(
                     let sent_fp = udp_fp_cap
                         .lock()
                         .as_ref()
-                        .is_some_and(|fp| fp.is_ready() && fp.try_send_datagram(&dgram));
+                        .is_some_and(|fp| fp.can_send_now() && fp.try_send_datagram(&dgram));
                     if !sent_fp {
                         let _ = conn_cap.send_datagram(dgram);
                     }
@@ -4083,6 +4238,10 @@ pub async fn serve_authenticated_peer(
     let sent_times_enc = frame_sent_times;
     let last_idr_seq_pacer = last_idr_sent_seq.clone();
     let last_idr_us_pacer = last_idr_sent_us.clone();
+    let keyframe_arbiter_pacer = keyframe_arbiter.clone();
+    // Phase 3 T3: `Instant` is `Copy`, so this is an independent copy, not a shared handle -- fine
+    // here since we only ever read elapsed time from it.
+    let accept_at_pacer = accept_at;
     let pacer_queued_rx = pacer_queued.clone();
     let pacer_pending_bytes_rx = pacer_pending_bytes.clone();
     let pacer_dropped_rx = pacer_dropped.clone();
@@ -4094,6 +4253,8 @@ pub async fn serve_authenticated_peer(
             let pacer_waiter = PreciseWaiter::new();
             let mut host_dump = aether_codec::dump::BitstreamDump::from_env("host");
             let mut last_drop_warn = Instant::now() - Duration::from_secs(10);
+            // Phase 3 T3: logged once, the first time this session actually sends a keyframe.
+            let mut first_idr_sent_logged = false;
 
             loop {
                 if stop_pacer.load(Ordering::Relaxed) || conn_pacer.close_reason().is_some() {
@@ -4123,7 +4284,15 @@ pub async fn serve_authenticated_peer(
                 let active_udp_fp = udp_fp_pacer
                     .lock()
                     .as_ref()
-                    .filter(|fp| fp.is_ready() && (!job.fast_direct_path || fp.is_direct_active()))
+                    // Phase 3 L1 (05-phase3-design doc §3.3 "新障碍1" / task 2-0): `can_send_now()`
+                    // mirrors the batch-send path's own short adaptive-silence threshold, unlike
+                    // `is_ready()`'s longer display/health window -- see its doc comment on
+                    // `UdpFastPath`. Using `is_ready()` here let `active_udp_fp` stay `Some` for
+                    // up to ~500ms in pure-direct mode after the direct route had already gone too
+                    // stale for `try_send_datagrams_batch` to find a target, during which
+                    // `send_frame` below would exhaust its retries and drop the whole frame
+                    // instead of falling back to QUIC.
+                    .filter(|fp| fp.can_send_now() && (!job.fast_direct_path || fp.is_direct_active()))
                     .cloned();
                 // Use UdpFastPath's own route-aware payload MTU (1400B LAN / 1340B IPv4 / 1180B
                 // IPv6-VPN) instead of borrowing QUIC's conservative 1176-1200B MTU.
@@ -4158,25 +4327,34 @@ pub async fn serve_authenticated_peer(
 
                     const CURSOR_INPUT_DGRAM_RESERVE_BYTES: usize = 128 * 1024;
                     let send_frame = |dgrams: &[bytes::Bytes]| -> bool {
+                        let mut remaining = dgrams;
                         if let Some(ref fp) = active_udp_fp {
-                            let mut sent_total = 0usize;
                             let mut retries = 0u32;
-                            while sent_total < dgrams.len() {
-                                let n = fp.try_send_datagrams_batch(&dgrams[sent_total..]);
+                            while !remaining.is_empty() {
+                                let n = fp.try_send_datagrams_batch(remaining);
                                 if n > 0 {
-                                    sent_total += n;
+                                    remaining = &remaining[n..];
                                     retries = 0;
                                 } else {
                                     retries += 1;
                                     if retries >= 3 {
-                                        return false;
+                                        // Phase 3 L1 (05-phase3-design doc §3.3 task 2-0): give up
+                                        // on the fast path for this frame's remaining shards and
+                                        // fall back to QUIC below instead of silently dropping the
+                                        // whole frame. Reaching this despite the `can_send_now()`
+                                        // filter above means the route went silent in the
+                                        // microseconds since that filter ran, or hit a transient
+                                        // OS-level send failure unrelated to route staleness.
+                                        break;
                                     }
                                     std::thread::sleep(Duration::from_micros(150));
                                 }
                             }
-                            return true;
+                            if remaining.is_empty() {
+                                return true;
+                            }
                         }
-                        for dgram in dgrams {
+                        for dgram in remaining {
                             if conn_pacer.datagram_send_buffer_space()
                                 < dgram.len().saturating_add(CURSOR_INPUT_DGRAM_RESERVE_BYTES)
                             {
@@ -4300,14 +4478,42 @@ pub async fn serve_authenticated_peer(
                 }
 
                 if !frame_dropped {
+                    let sent_now = Instant::now();
                     if job.encoded.is_keyframe {
                         last_idr_seq_pacer.store(job.seq, Ordering::Relaxed);
                         last_idr_us_pacer.store(
                             idr_clock_epoch.elapsed().as_micros() as u64,
                             Ordering::Relaxed,
                         );
+                        if !first_idr_sent_logged {
+                            first_idr_sent_logged = true;
+                            tracing::info!(
+                                target: "aether_host::handshake_timing",
+                                accept_to_first_idr_sent_ms =
+                                    accept_at_pacer.elapsed().as_millis() as u64,
+                                bytes = job.encoded.payload.len() as u32,
+                                "handshake timing: first video keyframe sent"
+                            );
+                        }
+                        // Phase 3 T2: deadline formula from 06-phase3-design doc §3.2, using
+                        // this job's own measured path RTT and send-side delivery rate (the
+                        // pacer thread has no access to `ctrl_task`'s ACK-confirmed estimate;
+                        // falling back to the live target bitrate when the send-rate estimate
+                        // has no samples yet matches the design doc's own fallback rule).
+                        let delivery_bytes_per_sec = tx_delivery_pacer
+                            .lock()
+                            .kbps(sent_now)
+                            .unwrap_or(job.target_bitrate_kbps)
+                            as u64
+                            * 125;
+                        keyframe_arbiter_pacer.lock().on_keyframe_sent(
+                            sent_now,
+                            job.seq,
+                            job.path_rtt,
+                            delivery_bytes_per_sec,
+                            job.path_rtt.saturating_mul(2),
+                        );
                     }
-                    let sent_now = Instant::now();
                     let payload_bytes = job.encoded.payload.len() as u32;
                     tx_delivery_pacer.lock().on_acked(sent_now, payload_bytes);
                     let mut times = sent_times_pacer.lock();
@@ -4341,6 +4547,10 @@ pub async fn serve_authenticated_peer(
     let rt_enc = tokio::runtime::Handle::current();
     let notice_enc = on_notice.clone();
     let hw_yuv444_enc = hw_yuv444_state.clone();
+    let keyframe_arbiter_enc = keyframe_arbiter.clone();
+    let path_switch_count_enc = path_switch_count.clone();
+    let path_switch_triggered_idr_count_enc = path_switch_triggered_idr_count.clone();
+    let last_path_switch_us_enc = last_path_switch_us.clone();
     let privacy_enc = privacy_shield.clone();
     let _ = last_user_input_ms;
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
@@ -4368,6 +4578,9 @@ pub async fn serve_authenticated_peer(
             let mut had_motion_burst = false;
             let mut last_motion_at = Instant::now();
             let mut last_ts_us: u32 = 0;
+            // Phase 3 L4: rate-limits the "IR unsupported -> full IDR" fallback below, separate
+            // from (and much longer than) the PLI path's own RTT-based anti-storm cooldown.
+            let mut last_ir_fallback_idr_at = Instant::now() - Duration::from_secs(5);
             let enc_epoch = Instant::now();
             let mut encode_latency_ewma_us: u32 = 0;
             let mut encoded_count: u32 = 0;
@@ -4447,6 +4660,20 @@ pub async fn serve_authenticated_peer(
                 // `captured_at` (after `AcquireNextFrame` returns on Windows), so it does NOT yet
                 // include the capture-side idle-poll wait; see investigation 01-capture-encode.md
                 // finding W1 for the separate `capture_wait_us` metric still to be added.
+                //
+                // Phase 3 T1/T2: session-level path-switch counters (05-phase3-design doc §2.10
+                // stage 1-0, simplified per the declaration comment above) and the shadow
+                // keyframe arbiter's counters (06-phase3-design doc §4 stage A) ride along on
+                // this same 1Hz line instead of a separate log target, since both are cheap,
+                // low-cardinality summaries meant to be eyeballed next to the existing pipeline
+                // numbers rather than queried independently.
+                let last_switch_us = last_path_switch_us_enc.load(Ordering::Relaxed);
+                let dwell_since_switch_ms = if last_switch_us == 0 {
+                    None
+                } else {
+                    Some((idr_clock_epoch.elapsed().as_micros() as u64).saturating_sub(last_switch_us) / 1000)
+                };
+                let kf_counters = keyframe_arbiter_enc.lock().counters();
                 tracing::info!(
                     target: "aether_host::telemetry",
                     encode_latency_us = enc_lat_us,
@@ -4457,6 +4684,15 @@ pub async fn serve_authenticated_peer(
                     local_drops = local_drop_count,
                     backlog_events,
                     encoder = %reported_backend,
+                    path_switch_count = path_switch_count_enc.load(Ordering::Relaxed),
+                    path_switch_triggered_idr_count =
+                        path_switch_triggered_idr_count_enc.load(Ordering::Relaxed),
+                    dwell_since_last_switch_ms = ?dwell_since_switch_ms,
+                    kf_emitted_total = kf_counters.emitted_total,
+                    kf_emitted_bytes_total = kf_counters.emitted_bytes_total,
+                    kf_requests_by_reason = ?kf_counters.requests_by_reason,
+                    kf_suppressed_by_reason = ?kf_counters.suppressed_by_reason,
+                    kf_resolutions = ?kf_counters.resolutions,
                     "host pipeline telemetry"
                 );
                 if privacy_enc.lock().take_emergency_unlocked() {
@@ -4858,7 +5094,38 @@ pub async fn serve_authenticated_peer(
                     // Raw 3478/udp fast-path just punched open: force a fresh IDR on the new path
                     // so fast UDP P-frames never race ahead of an initial slow QUIC Relay IDR.
                     shared_cfg.lock().force_keyframe = true;
+                    // Phase 3 T1/T2: this is the one point that both switches the media carrier
+                    // onto the fast path AND forces the IDR that switch requires (05-phase3-design
+                    // doc §3.2 A3e). Count both, and record the shadow arbiter's own opinion of
+                    // this same request (classified `FastPathReady`, one of the design doc's "C2
+                    // recovery" sources) without letting it affect the real `force_keyframe` above.
+                    path_switch_count_enc.fetch_add(1, Ordering::Relaxed);
+                    path_switch_triggered_idr_count_enc.fetch_add(1, Ordering::Relaxed);
+                    last_path_switch_us_enc.store(
+                        idr_clock_epoch.elapsed().as_micros() as u64,
+                        Ordering::Relaxed,
+                    );
+                    keyframe_arbiter_enc.lock().observe_request(
+                        KeyframeReason::FastPathReady,
+                        KeyframeRequestParams {
+                            now: Instant::now(),
+                            pli_seq: None,
+                            frame_interval: min_interval,
+                        },
+                    );
                 } else if !udp_fp_ready_now {
+                    if udp_fp_was_active {
+                        // Phase 3 T1: symmetric counterpart of the edge-trigger above. This (not
+                        // the negotiator's own fp lifecycle, which tears down *after* this flag
+                        // has already flipped) is the single reliable place that reflects what
+                        // the pacer actually used per frame (`fast_direct_path`/`job.fast_direct_path`
+                        // feed straight into its routing decision below).
+                        path_switch_count_enc.fetch_add(1, Ordering::Relaxed);
+                        last_path_switch_us_enc.store(
+                            idr_clock_epoch.elapsed().as_micros() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
                     udp_fp_was_active = false;
                 }
 
@@ -5258,7 +5525,29 @@ pub async fn serve_authenticated_peer(
                         encoder.request_keyframe();
                     } else if let Some(wave_frames) = pending_ir {
                         if !encoder.request_intra_refresh(wave_frames) {
-                            encoder.request_keyframe();
+                            // Phase 3 L4 (06-phase3-design doc §3.6/§7 point 2): on a backend that
+                            // cannot do a true Intra-Refresh wave (VPL/MF/OpenH264/non-Windows),
+                            // the only previous recourse was an unconditional full IDR here. Under
+                            // sustained light loss (Viewer requests IR up to every 250ms in the
+                            // 1.5%-35% loss range) that could add up to ~4 IDRs/second (§0 point
+                            // 2). A reference chain that is actually, provably broken still gets a
+                            // real IDR through the PLI path (A1) and its own RTT-based anti-storm
+                            // cooldown; this fallback only needs to bound its own worst case, not
+                            // replace that path. Rate-limiting (rather than the doc's other option
+                            // of never falling back) keeps the existing recovery guarantee for
+                            // video that is degraded but never actually triggers a PLI.
+                            keyframe_arbiter_enc.lock().observe_request(
+                                KeyframeReason::IrFallback,
+                                KeyframeRequestParams {
+                                    now: Instant::now(),
+                                    pli_seq: None,
+                                    frame_interval: min_interval,
+                                },
+                            );
+                            if last_ir_fallback_idr_at.elapsed() >= Duration::from_millis(2000) {
+                                last_ir_fallback_idr_at = Instant::now();
+                                encoder.request_keyframe();
+                            }
                         }
                     }
                     let eff_av1 = av1 && !force_openh264 && !yuv444;
@@ -5331,8 +5620,12 @@ pub async fn serve_authenticated_peer(
                             };
                             let changed = {
                                 let mut g444 = hw_yuv444_enc.lock();
-                                let diff = g444.0 != ok_444 || g444.1 != reason_444;
-                                *g444 = (ok_444, reason_444.clone());
+                                let diff = g444.supported != ok_444 || g444.reason != reason_444;
+                                g444.supported = ok_444;
+                                g444.reason = reason_444.clone();
+                                // This is the authoritative per-device check; it must always win
+                                // over the best-effort primary-adapter probe from here on.
+                                g444.device_checked = true;
                                 diff
                             };
                             if changed && (granted_caps & CAP_YUV444_NEGOTIATION) != 0 {
@@ -5417,7 +5710,12 @@ pub async fn serve_authenticated_peer(
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
                     if let Some(reject_reason) = encoder.take_yuv444_rejection() {
                         shared_cfg.lock().yuv444 = false;
-                        *hw_yuv444_enc.lock() = (false, reject_reason.clone());
+                        {
+                            let mut g444 = hw_yuv444_enc.lock();
+                            g444.supported = false;
+                            g444.reason = reject_reason.clone();
+                            g444.device_checked = true;
+                        }
                         let tx = ctrl_tx_fallback.clone();
                         let notify_cap = (granted_caps & CAP_YUV444_NEGOTIATION) != 0;
                         rt_enc.spawn(async move {
@@ -5612,6 +5910,17 @@ pub async fn serve_authenticated_peer(
                     Ordering::Relaxed,
                 );
 
+                // Phase 3 T2: observe every emitted keyframe regardless of why it happened
+                // (PLI-driven, structural, or an encoder/periodic-GOP IDR this module never saw a
+                // request for), per 06-phase3-design doc §3.1.
+                if encoded.is_keyframe {
+                    keyframe_arbiter_enc.lock().on_keyframe_emitted(
+                        Instant::now(),
+                        seq,
+                        encoded.payload.len() as u32,
+                    );
+                }
+
                 let job = EncodedSendJob {
                     seq,
                     encoded,
@@ -5674,7 +5983,8 @@ pub async fn serve_authenticated_peer(
                 let fp_opt = udp_fp_audio
                     .lock()
                     .as_ref()
-                    .filter(|fp| fp.is_ready())
+                    // Phase 3 L1: send-decision, so `can_send_now()` not `is_ready()`.
+                    .filter(|fp| fp.can_send_now())
                     .cloned();
                 for pkt in packets {
                     let sent_fp = fp_opt

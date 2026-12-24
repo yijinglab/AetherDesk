@@ -6,9 +6,9 @@
 //! hardware HEVC encoding and decoding without Microsoft Store "HEVC Video Extensions".
 
 use crate::vpl_ffi::*;
-use crate::{copy_strided_plane_into, ChromaMode, DecodedYuvPlanes, VideoCodec};
+use crate::{copy_strided_plane_into, ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{BOOL, LUID};
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::{
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     },
     Dxgi::{
-        Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
+        Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
         CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
     },
 };
@@ -151,6 +151,26 @@ fn inspect_intel_d3d11_device(device: &ID3D11Device) -> Result<(u32, u32, String
     }
 }
 
+/// Returns DXGI's user-mode driver version for the D3D11 interface on `device`.
+///
+/// `IDXGIAdapter::CheckInterfaceSupport(ID3D11Device)` returns the WDDM UMD version as a
+/// `LARGE_INTEGER`. This is not the display-driver version string shown in Device Manager, but it
+/// changes when the graphics driver is updated, which is exactly what the 4:4:4 probe cache key
+/// needs. Returns `0` when the query is unavailable.
+fn intel_driver_version_for_device(device: &ID3D11Device) -> u64 {
+    unsafe {
+        let Ok(dxgi) = device.cast::<IDXGIDevice>() else {
+            return 0;
+        };
+        let Ok(adapter) = dxgi.GetAdapter() else {
+            return 0;
+        };
+        adapter
+            .CheckInterfaceSupport(&ID3D11Device::IID)
+            .unwrap_or(0) as u64
+    }
+}
+
 /// Heap-pinned D3D11 `mfxFrameAllocator` state bound to the capture `ID3D11Device`.
 struct D3d11FrameAllocatorState {
     device: ID3D11Device,
@@ -212,9 +232,12 @@ unsafe extern "C" fn ffi_d3d11_alloc(
     if (req.Type & MFX_MEMTYPE_SYSTEM_MEMORY) != 0 {
         return MFX_ERR_UNSUPPORTED;
     }
-    if req.Info.FourCC != MFX_FOURCC_NV12 {
-        return MFX_ERR_UNSUPPORTED;
-    }
+    let format = match req.Info.FourCC {
+        MFX_FOURCC_NV12 => DXGI_FORMAT_NV12,
+        // HEVC RExt 4:4:4 encode probes pass BGRA surfaces with `MFX_FOURCC_RGB4`.
+        MFX_FOURCC_RGB4 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        _ => return MFX_ERR_UNSUPPORTED,
+    };
 
     let count = req.NumFrameSuggested.max(req.NumFrameMin).max(1) as usize;
     let bind_flags = if (req.Type & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET) != 0 {
@@ -228,7 +251,7 @@ unsafe extern "C" fn ffi_d3d11_alloc(
         Height: u32::from(req.Info.Height.max(16)),
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -606,6 +629,9 @@ pub struct VplEncoder {
     applied_fps: u32,
     last_rate_update: Instant,
     label: String,
+    device_id: u32,
+    gpu_name: String,
+    vui_logged: bool,
 }
 
 unsafe impl Send for VplEncoder {}
@@ -801,7 +827,7 @@ impl VplEncoder {
             let short_gpu = if gpu_name.is_empty() {
                 "Intel".to_string()
             } else {
-                gpu_name
+                gpu_name.clone()
             };
             let label = format!(
                 "Intel oneVPL Direct ({short_gpu}, VRAM zero-copy, {} {engine_tag} TU{target_usage} B=0 LL=on)",
@@ -855,6 +881,9 @@ impl VplEncoder {
                 applied_fps: enc_fps,
                 last_rate_update: Instant::now(),
                 label,
+                device_id,
+                gpu_name: short_gpu,
+                vui_logged: false,
             })
         }
     }
@@ -1467,6 +1496,16 @@ impl VplEncoder {
                 } else {
                     ensure_keyframe_parameter_sets_prefixed(&mut out, &self.cached_headers, self.codec);
                 }
+                if !self.vui_logged && self.codec == VideoCodec::Hevc {
+                    self.vui_logged = true;
+                    log_hevc_vui_telemetry(
+                        "Intel",
+                        "oneVPL",
+                        &self.gpu_name,
+                        self.device_id,
+                        &out[crate::CODEC_HEADER_LEN..],
+                    );
+                }
             }
             return Ok(Some((out, is_kf)));
         }
@@ -1536,6 +1575,488 @@ impl VplEncoder {
     }
 }
 
+/// Writes one S0 telemetry record for an encoded HEVC IDR's SPS VUI.
+fn log_hevc_vui_telemetry(
+    vendor: &str,
+    encoder: &str,
+    gpu: &str,
+    device_id: u32,
+    annexb: &[u8],
+) {
+    match crate::hevc_sps::parse_hevc_sps_vui(annexb) {
+        Some(vui) => tracing::info!(
+            target: "aether_host::telemetry",
+            vendor = %vendor,
+            encoder = %encoder,
+            gpu = %gpu,
+            device_id = %format!("0x{device_id:04X}"),
+            chroma_format_idc = vui.chroma_format_idc,
+            video_full_range_flag = ?vui.video_full_range_flag,
+            matrix_coeffs = ?vui.matrix_coeffs,
+            "encoded HEVC SPS VUI"
+        ),
+        None => tracing::warn!(
+            target: "aether_host::telemetry",
+            vendor = %vendor,
+            encoder = %encoder,
+            gpu = %gpu,
+            device_id = %format!("0x{device_id:04X}"),
+            "failed to parse HEVC SPS VUI from first IDR"
+        ),
+    }
+}
+
+/// Result of the one-shot Intel VPL HEVC 4:4:4 encode probe (P1).
+///
+/// The probe is deliberately telemetry-only. It does not change encoder open parameters or feed
+/// the 4:4:4 negotiation path.
+#[derive(Debug, Clone)]
+pub struct VplHevc444Probe {
+    pub device_id: u32,
+    pub driver_version: u64,
+    pub gpu_name: String,
+    pub query_sts: Option<i32>,
+    pub init_sts: Option<i32>,
+    pub encoded: bool,
+    pub supported: bool,
+    pub chroma_format_idc: Option<u8>,
+    pub video_full_range_flag: Option<bool>,
+    pub matrix_coeffs: Option<u8>,
+    pub error: Option<String>,
+}
+
+impl VplEncoder {
+    /// Probes HEVC RExt 4:4:4 encoding with RGB4 input on `device`.
+    ///
+    /// Sequence: `MFXVideoENCODE_Query` at 256x256 -> `MFXVideoENCODE_Init` -> encode one
+    /// synthetic BGRA frame -> parse the emitted SPS and require `chroma_format_idc == 3`.
+    /// Results (including failures) are cached per `(DeviceId, WDDM UMD driver version)` so a
+    /// physical GPU is probed at most once per driver install, not once per session.
+    pub fn probe_hevc_444_on_device(device: &ID3D11Device) -> VplHevc444Probe {
+        let (device_id, dxgi_idx, gpu_name) = match inspect_intel_d3d11_device(device) {
+            Ok(found) => found,
+            Err(err) => {
+                return VplHevc444Probe {
+                    device_id: 0,
+                    driver_version: 0,
+                    gpu_name: String::new(),
+                    query_sts: None,
+                    init_sts: None,
+                    encoded: false,
+                    supported: false,
+                    chroma_format_idc: None,
+                    video_full_range_flag: None,
+                    matrix_coeffs: None,
+                    error: Some(err),
+                };
+            }
+        };
+        let driver_version = intel_driver_version_for_device(device);
+        let key = (device_id, driver_version);
+
+        static CACHE: OnceLock<Mutex<HashMap<(u32, u64), VplHevc444Probe>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return cached;
+        }
+
+        let probe = unsafe {
+            Self::run_hevc_444_encode_probe(
+                device,
+                dxgi_idx,
+                device_id,
+                driver_version,
+                gpu_name,
+            )
+        };
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, probe.clone());
+
+        tracing::info!(
+            target: "aether_host::telemetry",
+            vendor = %"Intel",
+            encoder = %"oneVPL",
+            probe = %"hevc_444_encode",
+            gpu = %probe.gpu_name,
+            device_id = %format!("0x{:04X}", probe.device_id),
+            driver_version = probe.driver_version,
+            query_sts = ?probe.query_sts,
+            init_sts = ?probe.init_sts,
+            encoded = probe.encoded,
+            supported = probe.supported,
+            chroma_format_idc = ?probe.chroma_format_idc,
+            video_full_range_flag = ?probe.video_full_range_flag,
+            matrix_coeffs = ?probe.matrix_coeffs,
+            error = ?probe.error,
+            "Intel VPL HEVC 4:4:4 encode capability probe"
+        );
+        probe
+    }
+
+    /// Convenience wrapper for callers that only need a yes/no answer (mirrors
+    /// `NvencEncoder::supports_hevc_yuv444_on_device`). Telemetry is still emitted by
+    /// [`Self::probe_hevc_444_on_device`].
+    #[allow(dead_code)]
+    pub fn supports_hevc_444_on_device(device: &ID3D11Device) -> Result<(), String> {
+        let probe = Self::probe_hevc_444_on_device(device);
+        if probe.supported {
+            Ok(())
+        } else {
+            Err(probe
+                .error
+                .unwrap_or_else(|| "Intel VPL HEVC 4:4:4 encode probe failed".into()))
+        }
+    }
+
+    unsafe fn run_hevc_444_encode_probe(
+        device: &ID3D11Device,
+        dxgi_idx: u32,
+        device_id: u32,
+        driver_version: u64,
+        gpu_name: String,
+    ) -> VplHevc444Probe {
+        let mut probe = VplHevc444Probe {
+            device_id,
+            driver_version,
+            gpu_name,
+            query_sts: None,
+            init_sts: None,
+            encoded: false,
+            supported: false,
+            chroma_format_idc: None,
+            video_full_range_flag: None,
+            matrix_coeffs: None,
+            error: None,
+        };
+
+        let lib = match VplLibrary::load_for_device(Some(device_id)) {
+            Ok(lib) => lib,
+            Err(err) => {
+                probe.error = Some(err);
+                return probe;
+            }
+        };
+        let session = match lib.create_d3d11_session(dxgi_idx) {
+            Ok(session) => session,
+            Err(err) => {
+                probe.error = Some(err);
+                return probe;
+            }
+        };
+        let mut encoder_open = false;
+        let mut alloc_state = D3d11FrameAllocatorState::new(device.clone());
+        let mut ffi_allocator =
+            Box::new(D3d11FrameAllocatorState::build_ffi_allocator(&mut alloc_state));
+
+        // The closure keeps every early return ahead of the common session cleanup below.
+        (|| {
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(BOOL(1));
+            }
+            let set_hdl =
+                (lib.MFXVideoCORE_SetHandle)(session, MFX_HANDLE_D3D11_DEVICE, device.as_raw());
+            if set_hdl < MFX_ERR_NONE {
+                probe.error = Some(format!(
+                    "MFXVideoCORE_SetHandle(D3D11) failed: sts={set_hdl}"
+                ));
+                return;
+            }
+
+            let set_alloc =
+                (lib.MFXVideoCORE_SetFrameAllocator)(session, &mut *ffi_allocator);
+            if set_alloc < MFX_ERR_NONE {
+                probe.error = Some(format!(
+                    "MFXVideoCORE_SetFrameAllocator failed: sts={set_alloc}"
+                ));
+                return;
+            }
+
+            let mut vsi = mfxExtVideoSignalInfo::default();
+            let mut co2 = mfxExtCodingOption2::default();
+            co2.RepeatPPS = MFX_CODINGOPTION_ON;
+            let mut ext_ptrs: Vec<*mut mfxExtBuffer> = vec![
+                (&mut vsi as *mut mfxExtVideoSignalInfo) as *mut mfxExtBuffer,
+                (&mut co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
+            ];
+            let mut par = mfxVideoParam::default();
+            par.AsyncDepth = 1;
+            par.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+            par.ExtParam = ext_ptrs.as_mut_ptr();
+            par.NumExtParam = ext_ptrs.len() as u16;
+            let ext_param = par.ExtParam;
+            let ext_count = par.NumExtParam;
+            {
+                let info = &mut par.u.mfx;
+                info.LowPower = MFX_CODINGOPTION_ON; // VDEnc is the only Intel path with 4:4:4.
+                info.CodecId = MFX_CODEC_HEVC;
+                info.CodecProfile = MFX_PROFILE_HEVC_REXT;
+                info.TargetUsageOrDecodedOrder = MFX_TARGETUSAGE_BEST_SPEED;
+                info.GopPicSize = 1;
+                info.GopRefDist = 1;
+                info.GopOptFlag = MFX_GOP_CLOSED | MFX_GOP_STRICT;
+                info.IdrInterval = 1;
+                info.RateControlMethod = MFX_RATECONTROL_CBR;
+                info.NumRefFrame = 1;
+                fill_rate_control_kbps_fixed_mult(info, 12_000, 12_000, 1_024, 4, None);
+                info.FrameInfo.FourCC = MFX_FOURCC_RGB4;
+                info.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV444;
+                info.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+                info.FrameInfo.Width = 256;
+                info.FrameInfo.Height = 256;
+                info.FrameInfo.CropW = 256;
+                info.FrameInfo.CropH = 256;
+                info.FrameInfo.FrameRateExtN = 60;
+                info.FrameInfo.FrameRateExtD = 1;
+                info.FrameInfo.AspectRatioW = 1;
+                info.FrameInfo.AspectRatioH = 1;
+            }
+
+            let mut query_out = par;
+            let query_sts =
+                (lib.MFXVideoENCODE_Query)(session, &mut par, &mut query_out);
+            probe.query_sts = Some(query_sts);
+            if query_sts < MFX_ERR_NONE {
+                probe.error = Some(format!(
+                    "MFXVideoENCODE_Query(HEVC REXT 4:4:4 RGB4) failed: sts={query_sts}"
+                ));
+                return;
+            }
+            // Keep our VSI/RepeatPPS buffers attached even if Query normalized other fields
+            // into 4:2:0.
+            let mut init_par = query_out;
+            init_par.ExtParam = ext_param;
+            init_par.NumExtParam = ext_count;
+
+            let mut iosurf_req = mfxFrameAllocRequest::default();
+            let qios_sts =
+                (lib.MFXVideoENCODE_QueryIOSurf)(session, &mut init_par, &mut iosurf_req);
+            let bind_flags = if qios_sts >= MFX_ERR_NONE
+                && (iosurf_req.Type & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET) != 0
+            {
+                D3D11_BIND_RENDER_TARGET.0 as u32
+            } else {
+                D3D11_BIND_DECODER.0 as u32
+            };
+            // Match the driver's requested input surface size (normally 256x256) while keeping
+            // CropW/CropH at the logical 256x256 probe frame.
+            let surf_w = if qios_sts >= MFX_ERR_NONE {
+                256u32.max(u32::from(iosurf_req.Info.Width)).min(1024)
+            } else {
+                256
+            };
+            let surf_h = if qios_sts >= MFX_ERR_NONE {
+                256u32.max(u32::from(iosurf_req.Info.Height)).min(1024)
+            } else {
+                256
+            };
+            init_par.u.mfx.FrameInfo.Width = surf_w as u16;
+            init_par.u.mfx.FrameInfo.Height = surf_h as u16;
+
+            let init_sts = (lib.MFXVideoENCODE_Init)(session, &mut init_par);
+            probe.init_sts = Some(init_sts);
+            if init_sts < MFX_ERR_NONE {
+                probe.error = Some(format!(
+                    "MFXVideoENCODE_Init(HEVC REXT 4:4:4 RGB4 256x256) failed: sts={init_sts}"
+                ));
+                return;
+            }
+            encoder_open = true;
+
+            // Read back the driver-normalized frame info so the synthetic surface matches
+            // exactly what `MFXVideoENCODE_Init` accepted (same approach as `new_d3d11`).
+            let mut actual = init_par;
+            let mut actual_vsi = mfxExtVideoSignalInfo::default();
+            let mut actual_co2 = mfxExtCodingOption2::default();
+            let mut actual_exts: Vec<*mut mfxExtBuffer> = vec![
+                (&mut actual_vsi as *mut mfxExtVideoSignalInfo) as *mut mfxExtBuffer,
+                (&mut actual_co2 as *mut mfxExtCodingOption2) as *mut mfxExtBuffer,
+            ];
+            actual.ExtParam = actual_exts.as_mut_ptr();
+            actual.NumExtParam = actual_exts.len() as u16;
+            let mut surface_info = init_par.u.mfx.FrameInfo;
+            if (lib.MFXVideoENCODE_GetVideoParam)(session, &mut actual) >= MFX_ERR_NONE
+                && actual.u.mfx.FrameInfo.Width != 0
+                && actual.u.mfx.FrameInfo.Height != 0
+            {
+                surface_info = actual.u.mfx.FrameInfo;
+            }
+
+            // Synthetic BGRA gradient. Its content is irrelevant to the SPS check, but it must be
+            // a real encodable surface so the driver actually emits an HEVC bitstream.
+            let tex_w = u32::from(surface_info.Width).max(256).min(1024);
+            let tex_h = u32::from(surface_info.Height).max(256).min(1024);
+            let mut bgra = vec![0u8; tex_w as usize * tex_h as usize * 4];
+            for y in 0..tex_h as usize {
+                for x in 0..tex_w as usize {
+                    let i = (y * tex_w as usize + x) * 4;
+                    bgra[i] = x as u8;
+                    bgra[i + 1] = y as u8;
+                    bgra[i + 2] = (x ^ y) as u8;
+                    bgra[i + 3] = 0xFF;
+                }
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: tex_w,
+                Height: tex_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind_flags,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let initial = D3D11_SUBRESOURCE_DATA {
+                pSysMem: bgra.as_ptr() as *const std::ffi::c_void,
+                SysMemPitch: tex_w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if device
+                .CreateTexture2D(&desc, Some(&initial), Some(&mut tex))
+                .is_err()
+            {
+                probe.error = Some("CreateTexture2D(BGRA probe surface) failed".into());
+                return;
+            }
+            let Some(tex) = tex else {
+                probe.error = Some("CreateTexture2D(BGRA probe surface) returned no texture".into());
+                return;
+            };
+            let mid = alloc_state.register_texture(tex);
+
+            let mut bs_buf = vec![0u8; 2 * 1024 * 1024];
+            let mut bs = mfxBitstream::default();
+            bs.CodecId = MFX_CODEC_HEVC;
+            bs.Data = bs_buf.as_mut_ptr();
+            bs.MaxLength = bs_buf.len() as u32;
+
+            let mut surf = mfxFrameSurface1::default();
+            surf.Info = surface_info;
+            surf.Data.MemId = mid;
+            surf.Data.FrameOrder = 0;
+            surf.Data.TimeStamp = 0;
+
+            let mut ctrl = mfxEncodeCtrl::default();
+            ctrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_REF | MFX_FRAMETYPE_IDR;
+            let mut syncp: mfxSyncPoint = std::ptr::null_mut();
+            let mut encoded: Option<Vec<u8>> = None;
+            let mut last_sts = MFX_ERR_NONE;
+
+            for _ in 0..8 {
+                let sts = (lib.MFXVideoENCODE_EncodeFrameAsync)(
+                    session,
+                    &mut ctrl,
+                    &mut surf,
+                    &mut bs,
+                    &mut syncp,
+                );
+                if sts == MFX_WRN_DEVICE_BUSY {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if sts == MFX_ERR_MORE_DATA && syncp.is_null() {
+                    last_sts = sts;
+                    break;
+                }
+                if sts < MFX_ERR_NONE {
+                    last_sts = sts;
+                    probe.error = Some(format!(
+                        "MFXVideoENCODE_EncodeFrameAsync failed: sts={sts}"
+                    ));
+                    break;
+                }
+                if syncp.is_null() {
+                    continue;
+                }
+
+                let sync_deadline = Instant::now() + Duration::from_millis(1500);
+                let mut sync_failed = false;
+                loop {
+                    let sync_sts =
+                        (lib.MFXVideoCORE_SyncOperation)(session, syncp, 50);
+                    if sync_sts == MFX_WRN_IN_EXECUTION {
+                        if Instant::now() >= sync_deadline {
+                            probe.error = Some("MFXVideoCORE_SyncOperation timed out".into());
+                            sync_failed = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if sync_sts < MFX_ERR_NONE {
+                        last_sts = sync_sts;
+                        probe.error = Some(format!(
+                            "MFXVideoCORE_SyncOperation failed: sts={sync_sts}"
+                        ));
+                        sync_failed = true;
+                        break;
+                    }
+                    break;
+                }
+                if sync_failed {
+                    break;
+                }
+
+                let offset = bs.DataOffset as usize;
+                let len = bs.DataLength as usize;
+                if len > 0 && offset.saturating_add(len) <= bs_buf.len() {
+                    encoded = Some(bs_buf[offset..offset + len].to_vec());
+                    break;
+                }
+                last_sts = MFX_ERR_MORE_DATA;
+            }
+
+            if let Some(bitstream) = encoded {
+                probe.encoded = true;
+                match crate::hevc_sps::parse_hevc_sps_vui(&bitstream) {
+                    Some(vui) => {
+                        probe.chroma_format_idc = Some(vui.chroma_format_idc);
+                        probe.video_full_range_flag = vui.video_full_range_flag;
+                        probe.matrix_coeffs = vui.matrix_coeffs;
+                        if vui.chroma_format_idc == 3 {
+                            probe.supported = true;
+                        } else {
+                            probe.error = Some(format!(
+                                "encoded SPS chroma_format_idc={} (expected 3 for 4:4:4)",
+                                vui.chroma_format_idc
+                            ));
+                        }
+                    }
+                    None => {
+                        probe.error =
+                            Some("encoded bitstream has no parseable HEVC SPS".into());
+                    }
+                }
+            } else if probe.error.is_none() {
+                probe.error = Some(format!(
+                    "HEVC encoder produced no output (last sts={last_sts})"
+                ));
+            }
+        })();
+
+        if encoder_open {
+            let _ = (lib.MFXVideoENCODE_Close)(session);
+        }
+        let _ = (lib.MFXClose)(session);
+        // Close/Free may still touch allocator callbacks, so release allocator state only after
+        // the session is gone.
+        drop(ffi_allocator);
+        drop(alloc_state);
+        probe
+    }
+}
+
 /// Pure-Rust Intel® oneVPL / Media SDK hardware H.265 (HEVC) & H.264 decoder.
 ///
 /// Works out-of-the-box on any Intel iGPU / dGPU (`0x8086`) with standard Windows graphics drivers
@@ -1585,6 +2106,72 @@ impl VplDecoder {
     pub fn av1_available() -> bool {
         static AVAIL: OnceLock<bool> = OnceLock::new();
         *AVAIL.get_or_init(|| Self::probe_codec_hardware(VideoCodec::Av1))
+    }
+
+    /// Telemetry-only probe for HEVC RExt 4:4:4 decoding with AYUV output.
+    ///
+    /// This calls `MFXVideoDECODE_Query` with `MFX_PROFILE_HEVC_REXT`, `MFX_CHROMAFORMAT_YUV444`
+    /// and `MFX_FOURCC_AYUV`. It does not touch `init_from_header`, which intentionally keeps
+    /// forcing NV12/4:2:0 until the real 4:4:4 decode path lands (P3). The result is cached once
+    /// per process so the query is not repeated for every session.
+    #[allow(dead_code)]
+    pub fn hevc_444_available() -> bool {
+        static AVAIL_444: OnceLock<bool> = OnceLock::new();
+        *AVAIL_444.get_or_init(Self::probe_hevc_444_hardware)
+    }
+
+    fn probe_hevc_444_hardware() -> bool {
+        let Ok(dec) = Self::new(VideoCodec::Hevc) else {
+            tracing::info!(
+                target: "aether_viewer::telemetry",
+                vendor = %"Intel",
+                decoder = %"oneVPL",
+                probe = %"hevc_444_decode",
+                supported = false,
+                error = %"Intel VPL decoder unavailable",
+                "Intel VPL HEVC 4:4:4 decode capability probe"
+            );
+            return false;
+        };
+        let (device_id, _dxgi_idx, gpu_name) =
+            inspect_intel_d3d11_device(&dec._device).unwrap_or((0, 0, String::new()));
+        let driver_version = intel_driver_version_for_device(&dec._device);
+        unsafe {
+            let mut query_in = mfxVideoParam::default();
+            query_in.AsyncDepth = 1;
+            query_in.IOPattern = MFX_IOPATTERN_OUT_SYSTEM_MEMORY;
+            query_in.u.mfx.CodecId = MFX_CODEC_HEVC;
+            query_in.u.mfx.CodecProfile = MFX_PROFILE_HEVC_REXT;
+            query_in.u.mfx.FrameInfo.FourCC = MFX_FOURCC_AYUV;
+            query_in.u.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV444;
+            query_in.u.mfx.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+            query_in.u.mfx.FrameInfo.Width = 256;
+            query_in.u.mfx.FrameInfo.Height = 256;
+            query_in.u.mfx.FrameInfo.CropW = 256;
+            query_in.u.mfx.FrameInfo.CropH = 256;
+            query_in.u.mfx.FrameInfo.FrameRateExtN = 60;
+            query_in.u.mfx.FrameInfo.FrameRateExtD = 1;
+
+            let mut query_out = query_in;
+            let sts = (dec.lib.MFXVideoDECODE_Query)(dec.session, &mut query_in, &mut query_out);
+            let supported = sts >= MFX_ERR_NONE;
+            tracing::info!(
+                target: "aether_viewer::telemetry",
+                vendor = %"Intel",
+                decoder = %"oneVPL",
+                probe = %"hevc_444_decode",
+                gpu = %gpu_name,
+                device_id = %format!("0x{device_id:04X}"),
+                driver_version,
+                query_sts = sts,
+                supported,
+                requested_profile = %"HEVC_REXT",
+                requested_fourcc = %"AYUV",
+                requested_chroma_format_idc = 3,
+                "Intel VPL HEVC 4:4:4 decode capability probe"
+            );
+            supported
+        }
     }
 
     fn probe_codec_hardware(codec: VideoCodec) -> bool {
@@ -1922,6 +2509,7 @@ impl VplDecoder {
             height: h as u32,
             chroma: ChromaMode::Nv12,
             bt709,
+            chroma_siting: ChromaSiting::Unknown,
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),

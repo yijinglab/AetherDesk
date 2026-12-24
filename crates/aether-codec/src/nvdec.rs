@@ -19,7 +19,7 @@ use crate::nvdec_ffi::{
     CUVIDSOURCEDATAPACKET, CUVIDEOFORMAT, CUVID_PKT_ENDOFPICTURE, CU_MEMORYTYPE_ARRAY,
     CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST,
 };
-use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
+use crate::{ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use windows::{
@@ -281,6 +281,7 @@ unsafe fn map_and_copy_decoded_frame(
             height: state.height,
             chroma: ChromaMode::Yuv444,
             bt709: true,
+            chroma_siting: ChromaSiting::Unknown,
             y_plane: Vec::new(),
             u_plane: Vec::new(),
             v_plane: Vec::new(),
@@ -374,6 +375,7 @@ unsafe fn map_and_copy_decoded_frame(
         height: state.height,
         chroma: ChromaMode::Nv12,
         bt709: state.bt709,
+        chroma_siting: ChromaSiting::Unknown,
         y_plane: Vec::new(),
         u_plane: Vec::new(),
         v_plane: Vec::new(),
@@ -654,6 +656,7 @@ unsafe fn try_copy_nvdec_to_d3d11_vram(
         height: h,
         chroma: ChromaMode::Nv12,
         bt709: state.bt709,
+        chroma_siting: ChromaSiting::Unknown,
         y_plane: Vec::new(),
         u_plane: Vec::new(),
         v_plane: Vec::new(),

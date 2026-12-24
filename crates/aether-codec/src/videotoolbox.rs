@@ -3,7 +3,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
-use crate::{ChromaMode, DecodedYuvPlanes, VideoCodec};
+use crate::{ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
@@ -675,6 +675,7 @@ unsafe extern "C" fn vt_decode_output_cb(
                 height: 0,
                 chroma: ChromaMode::Nv12,
                 bt709: slot.bt709,
+                chroma_siting: ChromaSiting::Unknown,
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),
@@ -715,6 +716,7 @@ unsafe extern "C" fn vt_decode_output_cb(
                 height: 0,
                 chroma: ChromaMode::Nv12,
                 bt709: slot.bt709,
+                chroma_siting: ChromaSiting::Unknown,
                 y_plane: Vec::new(),
                 u_plane: Vec::new(),
                 v_plane: Vec::new(),

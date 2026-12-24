@@ -10,7 +10,7 @@ pub use overlay::{SessionTabInfo, TerminalTabInfo};
 pub use terminal_fonts::TerminalFontPrefs;
 pub use terminal_win::{TerminalLaunchSpec, TerminalOutbound};
 
-use aether_codec::{ChromaMode, DecodedYuvPlanes};
+use aether_codec::{ChromaMode, ChromaSiting, DecodedYuvPlanes};
 use aether_proto::{InputEvent, MouseButtonKind};
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
@@ -1691,7 +1691,9 @@ struct PresentUniforms {
     cas_strength: f32,
     /// 1.0 when the picture is magnified through the Catmull-Rom kernel instead of bilinear.
     catmull_upscale: f32,
-    _pad4: f32,
+    /// Horizontal chroma-sample offset in chroma texels: +0.25 when the encoder measured
+    /// left-sited chroma, 0 for center/unknown (keeps the historical sampling behavior).
+    chroma_offset_x: f32,
 }
 
 /// Where the remote picture is drawn inside the window surface, in whole physical pixels.
@@ -1758,6 +1760,7 @@ struct GpuVideoState {
     video_height: u32,
     chroma: ChromaMode,
     bt709: bool,
+    chroma_siting: ChromaSiting,
     scale_mode: DisplayScaleMode,
     /// Manual scale override selected while already in fullscreen; reset to `None` when
     /// entering or leaving fullscreen so smart fullscreen rules apply automatically.
@@ -2214,6 +2217,7 @@ impl GpuVideoState {
             vh,
             ChromaMode::Nv12,
             true,
+            ChromaSiting::Unknown,
             scale_mode,
             initial_fs,
             None,
@@ -2277,6 +2281,7 @@ impl GpuVideoState {
             video_height: vh,
             chroma: ChromaMode::Nv12,
             bt709: true,
+            chroma_siting: ChromaSiting::Unknown,
             scale_mode,
             fullscreen_scale_override: None,
             pan_x: 0.0,
@@ -2602,6 +2607,7 @@ impl GpuVideoState {
             self.video_height,
             self.chroma,
             self.bt709,
+            self.chroma_siting,
             self.scale_mode,
             self.is_fullscreen_now(),
             self.fullscreen_scale_override,
@@ -2637,6 +2643,7 @@ impl GpuVideoState {
                 self.video_height = frame.height;
                 self.chroma = frame.chroma;
                 self.bt709 = frame.bt709;
+                self.chroma_siting = frame.chroma_siting;
                 let _used_zero_copy = d.upload_frame(frame);
                 // Always sync cbuffer (no-op when unchanged) so `uv_scale` updates immediately
                 // on the exact frame VRAM zero-copy engages or resolution changes.
@@ -2668,11 +2675,13 @@ impl GpuVideoState {
                     || frame.height != self.video_height
                     || frame.chroma != self.chroma;
                 let bt709_changed = frame.bt709 != self.bt709;
+                let siting_changed = frame.chroma_siting != self.chroma_siting;
                 if dims_or_chroma_changed {
                     self.video_width = frame.width;
                     self.video_height = frame.height;
                     self.chroma = frame.chroma;
                     self.bt709 = frame.bt709;
+                    self.chroma_siting = frame.chroma_siting;
                     if let Some(w) = self.backend.as_wgpu_mut() {
                         let (ty, tuv, tv, bg, bg_nearest) = WgpuRenderCore::allocate_planes(
                             &w.device,
@@ -2690,8 +2699,9 @@ impl GpuVideoState {
                         w.bind_group_nearest = bg_nearest;
                     }
                     self.refresh_uniforms();
-                } else if bt709_changed {
+                } else if bt709_changed || siting_changed {
                     self.bt709 = frame.bt709;
+                    self.chroma_siting = frame.chroma_siting;
                     self.refresh_uniforms();
                 }
 
@@ -3371,6 +3381,20 @@ fn compute_present_rect_for_viewport(
     )
 }
 
+/// `AETHER_CHROMA_SITING=auto|center|left` debug override for field diagnosis.
+/// `auto` (or any other value) uses the encoder's measured/known siting.
+fn chroma_siting_env_override() -> Option<ChromaSiting> {
+    static OVERRIDE: OnceLock<Option<ChromaSiting>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("AETHER_CHROMA_SITING").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(ChromaSiting::Left),
+            "center" => Some(ChromaSiting::Center),
+            _ => None,
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_present_uniforms_for_viewport(
     surf_w: u32,
@@ -3380,6 +3404,7 @@ fn compute_present_uniforms_for_viewport(
     vid_h: u32,
     chroma: ChromaMode,
     bt709: bool,
+    chroma_siting: ChromaSiting,
     scale_mode: DisplayScaleMode,
     is_fullscreen: bool,
     fullscreen_scale_override: Option<DisplayScaleMode>,
@@ -3412,6 +3437,17 @@ fn compute_present_uniforms_for_viewport(
     let texels_x = (f64::from(vid_w.max(1)) / rect.w.max(1.0)) as f32;
     let texels_y = (f64::from(vid_h.max(1)) / rect.h.max(1.0)) as f32;
     let (cas_strength, catmull_upscale) = resample_params(&rect, texels_x.max(texels_y));
+    let effective_siting = match chroma_siting_env_override() {
+        Some(override_siting) => override_siting,
+        None => chroma_siting,
+    };
+    // 4:4:4 has no subsampled chroma; otherwise only a measured/forced LEFT shifts sampling.
+    // UNKNOWN and CENTER both keep the historical center-sited behavior (offset 0).
+    let chroma_offset_x = if chroma != ChromaMode::Yuv444 && effective_siting == ChromaSiting::Left {
+        0.25
+    } else {
+        0.0
+    };
     let uniforms = PresentUniforms {
         color_mode,
         _pad0: 0,
@@ -3424,7 +3460,7 @@ fn compute_present_uniforms_for_viewport(
         texels_per_px_y: texels_y,
         cas_strength,
         catmull_upscale,
-        _pad4: 0.0,
+        chroma_offset_x,
     };
     (uniforms, rect)
 }

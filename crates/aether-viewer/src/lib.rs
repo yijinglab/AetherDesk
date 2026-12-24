@@ -1057,13 +1057,44 @@ async fn dial_viewer_with_legacy_fallback(
         let initial_monitor = config.initial_monitor;
         let audio_enabled = config.audio_enabled;
         async move {
-            let node = if use_legacy {
-                AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_url).await?
-            } else {
-                AetherNode::bind_viewer(identity, signal_url, relay_url).await?
+            // Phase 3 T3: coarse handshake timing baseline, mirroring the Host-side instrument
+            // in `presenter.rs`/`main.rs` (aggregate per phase rather than a full per-sub-stage
+            // breakdown of `connect_resolved`'s internals -- see that comment for why).
+            let dial_started_at = Instant::now();
+            // Phase 3 L8 (07-phase3-design doc §2.2 V-A): resolving the dial target (signal
+            // server round trip, or LAN broadcast / local cache fallback) has no dependency on
+            // the freshly-bound endpoint, so run it concurrently with `bind_viewer` instead of
+            // after it. `shared_signal_client` returns the same cached client `bind_viewer` will
+            // also end up using internally (keyed by URL), so this does not open a second
+            // connection pool to the signal server.
+            let signal = match signal_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(url) => Some(aether_net::shared_signal_client(url)?),
+                None => None,
             };
+            let peer_store = aether_net::KnownPeerStore::default();
+            let (node_res, target_res) = tokio::join!(
+                async move {
+                    if use_legacy {
+                        AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_url)
+                            .await
+                    } else {
+                        AetherNode::bind_viewer(identity, signal_url, relay_url).await
+                    }
+                },
+                AetherNode::resolve_viewer_target(signal, &peer_store, &target),
+            );
+            let bind_resolve_ms = dial_started_at.elapsed().as_millis() as u64;
+            let node = node_res?;
+            let resolved_target = match target_res {
+                Ok(t) => t,
+                Err(err) => {
+                    node.shutdown().await;
+                    return Err(err);
+                }
+            };
+            let connect_started_at = Instant::now();
             let mut s = match node
-                .connect_viewer_with_caps(&target, &passcode, requested_caps)
+                .connect_resolved(resolved_target, &passcode, requested_caps)
                 .await
             {
                 Ok(s) => s,
@@ -1072,6 +1103,14 @@ async fn dial_viewer_with_legacy_fallback(
                     return Err(err);
                 }
             };
+            tracing::info!(
+                target: "aether_viewer::handshake_timing",
+                bind_resolve_ms,
+                connect_ms = connect_started_at.elapsed().as_millis() as u64,
+                total_ms = dial_started_at.elapsed().as_millis() as u64,
+                use_legacy,
+                "handshake timing: authenticated session established"
+            );
             let mut start_tier = neg.lock().active_tier();
             if start_tier.uses_av1() && (s.granted_caps & CAP_AV1_CODEC) == 0 {
                 // Connecting to an older Host without AV1 capability -> smoothly step down to HEVC.
@@ -1193,24 +1232,45 @@ async fn dial_reconnect_once(
     fluid_motion: bool,
     neg_net: &Arc<Mutex<CodecNegotiator>>,
 ) -> anyhow::Result<(ViewerSession, StreamPlan, u8)> {
+    // Phase 3 T3: see the matching comment in `dial_viewer_with_legacy_fallback`.
+    let dial_started_at = Instant::now();
     let relay_owned = relay_clean.map(ToOwned::to_owned);
-    let node = if dial_legacy {
-        AetherNode::bind_viewer_legacy_identity(
-            config.identity.clone(),
-            config.signal_url.clone(),
-            relay_owned,
-        )
-        .await?
-    } else {
-        AetherNode::bind_viewer(
-            config.identity.clone(),
-            config.signal_url.clone(),
-            relay_owned,
-        )
-        .await?
+    // Phase 3 L8: see the matching comment in `dial_viewer_with_legacy_fallback` -- run target
+    // resolution concurrently with (re-)binding the endpoint instead of after it.
+    let signal = match config
+        .signal_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => Some(aether_net::shared_signal_client(url)?),
+        None => None,
     };
+    let peer_store = aether_net::KnownPeerStore::default();
+    let identity = config.identity.clone();
+    let signal_url = config.signal_url.clone();
+    let (node_res, target_res) = tokio::join!(
+        async move {
+            if dial_legacy {
+                AetherNode::bind_viewer_legacy_identity(identity, signal_url, relay_owned).await
+            } else {
+                AetherNode::bind_viewer(identity, signal_url, relay_owned).await
+            }
+        },
+        AetherNode::resolve_viewer_target(signal, &peer_store, &config.target),
+    );
+    let node = node_res?;
+    let bind_resolve_ms = dial_started_at.elapsed().as_millis() as u64;
+    let resolved_target = match target_res {
+        Ok(t) => t,
+        Err(err) => {
+            node.shutdown().await;
+            return Err(err);
+        }
+    };
+    let connect_started_at = Instant::now();
     let mut s = match node
-        .connect_viewer_with_caps(&config.target, &config.passcode, requested_caps)
+        .connect_resolved(resolved_target, &config.passcode, requested_caps)
         .await
     {
         Ok(s) => s,
@@ -1219,6 +1279,14 @@ async fn dial_reconnect_once(
             return Err(err);
         }
     };
+    tracing::info!(
+        target: "aether_viewer::handshake_timing",
+        bind_resolve_ms,
+        connect_ms = connect_started_at.elapsed().as_millis() as u64,
+        total_ms = dial_started_at.elapsed().as_millis() as u64,
+        dial_legacy,
+        "handshake timing: authenticated reconnect session established"
+    );
     let mut cur_tier = neg_net.lock().active_tier();
     if cur_tier.uses_av1() && (s.granted_caps & CAP_AV1_CODEC) == 0 {
         let _ = neg_net.lock().on_host_reported_tier(
@@ -4260,6 +4328,20 @@ async fn drive_viewport_controls(
     }
 }
 
+/// Phase 3 L9 (07-phase3-design doc §2.2 V-C): holds this Viewer's own round-1 P2P candidate
+/// gather, started as soon as the fast-path socket is bound (right after `UdpFastPathOffer`)
+/// instead of waiting for the Host's round-1 `P2pUdpCandidates` to arrive first. Those two ~400ms
+/// gathers used to run back-to-back; starting ours early overlaps them.
+///
+/// `fp` is kept so a later `P2pUdpCandidates` can confirm this precollection was started for the
+/// *current* fast path (a new `UdpFastPathOffer` replaces `viewer_udp_fp` with a fresh instance,
+/// which must not be answered with a gather that ran against a socket that no longer exists).
+struct PrecollectedCandidates {
+    fp: Arc<aether_net::udp_fastpath::UdpFastPath>,
+    started_at: Instant,
+    handle: tokio::task::JoinHandle<ControlMessage>,
+}
+
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: SessionEventTarget,
@@ -6019,6 +6101,7 @@ async fn run_viewer_streams(
     let local_user_disconnected = Arc::new(AtomicBool::new(false));
     let mut host_disconnect_reason: Option<String> = None;
     let mut active_udp_fp_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut precollected_p2p_candidates: Option<PrecollectedCandidates> = None;
     let neg_ctrl_rx = setup.negotiator.clone();
     let mut ctrl_fut = Box::pin(drive_viewport_controls(
         size_rx,
@@ -6498,6 +6581,11 @@ async fn run_viewer_streams(
                             if let Some(old_fp) = viewer_udp_fp.write().take() {
                                 old_fp.mark_closed();
                             }
+                            // Phase 3 L9: a new offer replaces the fast path outright; any
+                            // precollection in flight was for the socket we just tore down.
+                            if let Some(stale) = precollected_p2p_candidates.take() {
+                                stale.handle.abort();
+                            }
                             if let Ok(fp) =
                                 aether_net::udp_fastpath::UdpFastPath::bind_optional_relay(
                                     relay_addr_opt,
@@ -6515,6 +6603,22 @@ async fn run_viewer_streams(
                                         "Viewer bound direct-only P2P UDP punch socket (v4={})",
                                         fp.v4_local_port()
                                     );
+                                }
+                                // Phase 3 L9: start our own round-1 gather now, in parallel with
+                                // whatever the Host is doing on its side, instead of waiting for
+                                // the Host's round-1 `P2pUdpCandidates` to arrive first (the
+                                // `P2pUdpCandidates` handler below awaits this instead of
+                                // re-gathering serially once that message lands).
+                                if !relay_forced_fb {
+                                    let ips_pre = local_iface_ips.clone();
+                                    let fp_pre = fp.clone();
+                                    precollected_p2p_candidates = Some(PrecollectedCandidates {
+                                        fp: fp.clone(),
+                                        started_at: Instant::now(),
+                                        handle: tokio::spawn(async move {
+                                            fp_pre.gather_p2p_candidates(&ips_pre, 1, true).await
+                                        }),
+                                    });
                                 }
                                 // Populate synchronously BEFORE reading the next BiStream #0
                                 // `P2pUdpCandidates` frame so candidate exchange never races bind!
@@ -6616,9 +6720,35 @@ async fn run_viewer_streams(
                                 if !is_ack_sync {
                                     let ips = local_iface_ips.clone();
                                     let tx_out = ctrl_out_tx.clone();
+                                    // Phase 3 L9: reuse our own round-1 gather started right
+                                    // after binding (see the `UdpFastPathOffer` handler above)
+                                    // instead of gathering again from scratch -- the two ~400ms
+                                    // gathers used to run fully serially. Only valid for round 1
+                                    // (round >= 2 always re-gathers fresh, matching the
+                                    // pre-existing repunch behavior), for this same fp (a
+                                    // replaced fast path invalidates it), and within a 5s
+                                    // freshness window (NAT mappings can shift by the time the
+                                    // Host's candidates actually arrive).
+                                    let precollected = (round == 1)
+                                        .then(|| precollected_p2p_candidates.take())
+                                        .flatten()
+                                        .filter(|p| {
+                                            Arc::ptr_eq(&p.fp, &fp)
+                                                && p.started_at.elapsed() < Duration::from_secs(5)
+                                        });
                                     tokio::spawn(async move {
-                                        let reply =
-                                            fp.gather_p2p_candidates(&ips, round, true).await;
+                                        let reply = match precollected {
+                                            Some(pre) => match pre.handle.await {
+                                                Ok(reply) => reply,
+                                                Err(_) => {
+                                                    fp.gather_p2p_candidates(&ips, round, true)
+                                                        .await
+                                                }
+                                            },
+                                            None => {
+                                                fp.gather_p2p_candidates(&ips, round, true).await
+                                            }
+                                        };
                                         let _ = tx_out.send(reply);
                                         tokio::time::sleep(Duration::from_millis(10)).await;
                                         fp.spawn_synchronized_punch(peer_msg);

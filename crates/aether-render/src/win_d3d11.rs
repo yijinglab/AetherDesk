@@ -81,7 +81,7 @@ pub(crate) struct D3d11PresentCb {
     pub texels_per_px_y: f32,
     pub cas_strength: f32,
     pub catmull_upscale: f32,
-    pub _pad4: f32,
+    pub chroma_offset_x: f32,
     pub uv_scale_x: f32,
     pub uv_scale_y: f32,
     pub video_w: f32,
@@ -112,7 +112,7 @@ impl D3d11PresentCb {
             texels_per_px_y: u.texels_per_px_y,
             cas_strength: u.cas_strength,
             catmull_upscale: u.catmull_upscale,
-            _pad4: u._pad4,
+            chroma_offset_x: u.chroma_offset_x,
             uv_scale_x: uv_crop.0,
             uv_scale_y: uv_crop.1,
             video_w: video_w.max(1) as f32,
@@ -243,7 +243,7 @@ cbuffer PresentCb : register(b0) {
     float texels_per_px_y;
     float cas_strength;
     float catmull_upscale;
-    float _pad4;
+    float chroma_offset_x;
 
     float uv_scale_x;
     float uv_scale_y;
@@ -324,8 +324,11 @@ float nominal_luma(float v) {
     return saturate((v - (16.0 / 255.0)) * (255.0 / 219.0));
 }
 
-float2 sample_uv_raw(float2 p, bool is_nv12, float2 uv_min, float2 uv_max) {
-    float2 cp = clamp_uv(p, uv_min, uv_max);
+float2 sample_uv_raw(float2 p, bool is_nv12, float2 uv_min, float2 uv_max, float2 uv_tex_size) {
+    // chroma_offset_x is in chroma texels; 0 for CENTER/UNKNOWN (old peers) so behavior is
+    // identical to the previous shader. Clamp keeps the shifted taps inside the valid crop.
+    float2 shifted = p + float2(chroma_offset_x / uv_tex_size.x, 0.0);
+    float2 cp = clamp_uv(shifted, uv_min, uv_max);
     float4 uv_s = tex_u.SampleLevel(samp, cp, 0.0);
     if (is_nv12) {
         return uv_s.rg;
@@ -334,18 +337,18 @@ float2 sample_uv_raw(float2 p, bool is_nv12, float2 uv_min, float2 uv_max) {
     return float2(uv_s.r, v_p);
 }
 
-float2 sample_uv_area(float2 uv, float2 foot_uv, float ratio, bool is_nv12, float2 uv_min, float2 uv_max) {
+float2 sample_uv_area(float2 uv, float2 foot_uv, float ratio, bool is_nv12, float2 uv_min, float2 uv_max, float2 uv_tex_size) {
     if (ratio > 1.5) {
         float sub = min(saturate((ratio - 1.0) / ratio), 0.5);
         float dx = 0.25 * sub * foot_uv.x;
         float dy = 0.25 * sub * foot_uv.y;
-        float2 a = sample_uv_raw(uv + float2(-dx, -dy), is_nv12, uv_min, uv_max);
-        float2 b = sample_uv_raw(uv + float2( dx, -dy), is_nv12, uv_min, uv_max);
-        float2 c = sample_uv_raw(uv + float2(-dx,  dy), is_nv12, uv_min, uv_max);
-        float2 d = sample_uv_raw(uv + float2( dx,  dy), is_nv12, uv_min, uv_max);
+        float2 a = sample_uv_raw(uv + float2(-dx, -dy), is_nv12, uv_min, uv_max, uv_tex_size);
+        float2 b = sample_uv_raw(uv + float2( dx, -dy), is_nv12, uv_min, uv_max, uv_tex_size);
+        float2 c = sample_uv_raw(uv + float2(-dx,  dy), is_nv12, uv_min, uv_max, uv_tex_size);
+        float2 d = sample_uv_raw(uv + float2( dx,  dy), is_nv12, uv_min, uv_max, uv_tex_size);
         return (a + b + c + d) * 0.25;
     }
-    return sample_uv_raw(uv, is_nv12, uv_min, uv_max);
+    return sample_uv_raw(uv, is_nv12, uv_min, uv_max, uv_tex_size);
 }
 
 float4 ps_main(VsOut inp) : SV_Target {
@@ -376,7 +379,7 @@ float4 ps_main(VsOut inp) : SV_Target {
     } else {
         y_base = sample_y_area(s_uv, foot_uv, ratio, y_min, y_max);
     }
-    float2 chroma = sample_uv_area(s_uv, foot_uv, ratio, color_mode >= 3u, c_min, c_max);
+    float2 chroma = sample_uv_area(s_uv, foot_uv, ratio, color_mode >= 3u, c_min, c_max, uv_tex_size);
     float u_raw = chroma.x;
     float v_raw = chroma.y;
 
@@ -1799,10 +1802,11 @@ mod tests {
             texels_per_px_y: 1.0,
             cas_strength: 0.4,
             catmull_upscale: 0.0,
-            _pad4: 0.0,
+            chroma_offset_x: 0.25,
         };
         let cb = D3d11PresentCb::from_present(&u, (1.0, 1080.0 / 1088.0), 1920, 1080);
         assert_eq!(cb.color_mode, 4);
+        assert_eq!(cb.chroma_offset_x, 0.25);
         assert_eq!(cb.uv_scale_x, 1.0);
         assert!((cb.uv_scale_y - 1080.0 / 1088.0).abs() < 1e-6);
         assert_eq!(cb.video_w, 1920.0);

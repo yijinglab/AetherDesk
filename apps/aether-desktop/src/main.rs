@@ -33,6 +33,89 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Host 本机显示拓扑度量（主屏尺寸 + 显示器数量）的进程级缓存。
+///
+/// 这两个值只取决于 Host 自己，与入站对端无关。过去每个入站连接都会在 QUIC 握手前
+/// 同步查一次（Windows 上是 `GetSystemMetrics` + DXGI 枚举；Linux 上可能还要起一次
+/// `niri msg` 子进程），等于让每个未认证连接都能触发一次系统级查询。改为进程级缓存后：
+/// - 缓存新鲜时直接读，入站连接不再触发任何阻塞查询；
+/// - 刷新由 Host 自己的维护任务按 TTL 执行，多个并发刷新也只有一个真正执行系统查询；
+/// - 刷新超时/失败时优先沿用旧值，再退回历史兜底值，保证首次连接行为不比改动前差。
+struct ScreenMetricsCacheEntry {
+    dims: (u32, u32),
+    monitor_count: u8,
+    sampled_at: Instant,
+}
+
+/// 显示拓扑变化频率很低（插拔显示器、改分辨率、VDD 虚拟屏创建/销毁），20s 的陈旧窗口
+/// 足够短；而即便用了旧值，也只影响 Viewer 初始窗口估算，会话开始后 Host 会马上通过
+/// `DisplayTopologyChanged` 下发真实拓扑。查询本身在 Windows 上是亚毫秒级系统调用，
+/// Linux 上可能是一次合成器 IPC/子进程，20s 的刷新周期把这类开销压到可忽略。
+const SCREEN_METRICS_TTL: Duration = Duration::from_secs(20);
+const SCREEN_METRICS_FALLBACK: ((u32, u32), u8) = ((1920, 1080), 1);
+
+static SCREEN_METRICS_CACHE: Mutex<Option<ScreenMetricsCacheEntry>> = Mutex::new(None);
+static SCREEN_METRICS_REFRESH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_screen_metrics_cache(allow_stale: bool) -> Option<((u32, u32), u8)> {
+    let guard = SCREEN_METRICS_CACHE.lock();
+    let entry = guard.as_ref()?;
+    if allow_stale || entry.sampled_at.elapsed() < SCREEN_METRICS_TTL {
+        Some((entry.dims, entry.monitor_count))
+    } else {
+        None
+    }
+}
+
+fn refresh_screen_metrics_cache_blocking() -> ((u32, u32), u8) {
+    // 串行化刷新：同时进来的一批连接里只有一个真正执行系统查询，其余拿到锁后直接读缓存。
+    let _serialize = SCREEN_METRICS_REFRESH
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(metrics) = read_screen_metrics_cache(false) {
+        return metrics;
+    }
+    let dims = DesktopCapturer::primary_screen_dimensions();
+    let monitor_count = DesktopCapturer::monitor_count();
+    *SCREEN_METRICS_CACHE.lock() = Some(ScreenMetricsCacheEntry {
+        dims,
+        monitor_count,
+        sampled_at: Instant::now(),
+    });
+    (dims, monitor_count)
+}
+
+/// Host 自己按 TTL 维护缓存，入站连接在稳态下只读缓存，不再触发任何阻塞查询。
+/// 进程内只会启动一个维护任务（headless service 与 GUI host 不会同时运行）。
+fn ensure_screen_metrics_cache_maintainer() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                let _ = tokio::task::spawn_blocking(refresh_screen_metrics_cache_blocking).await;
+                tokio::time::sleep(SCREEN_METRICS_TTL).await;
+            }
+        });
+    });
+}
+
+async fn screen_metrics_for_incoming_session() -> ((u32, u32), u8) {
+    if let Some(metrics) = read_screen_metrics_cache(false) {
+        return metrics;
+    }
+    // 只在维护任务尚未完成首轮刷新（或刷新失败/panic）时兜底同步查一次；等待上限与原先
+    // 每个连接上的 400ms 超时一致，超时/panic 时优先用旧值，保证不会比改动前更差。
+    match tokio::time::timeout(
+        Duration::from_millis(400),
+        tokio::task::spawn_blocking(refresh_screen_metrics_cache_blocking),
+    )
+    .await
+    {
+        Ok(Ok(metrics)) => metrics,
+        _ => read_screen_metrics_cache(true).unwrap_or(SCREEN_METRICS_FALLBACK),
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_timer {
     #[link(name = "winmm")]
@@ -1546,7 +1629,15 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                 self.0.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        ensure_screen_metrics_cache_maintainer();
         while let Some(incoming) = node.accept_incoming_conn().await {
+            // Phase 3 T3 (07-phase3-design doc §3 stage P0): coarse handshake timing baseline.
+            // Deliberately a single aggregate "accept -> auth_result" number rather than a
+            // per-sub-stage (quic/hello/verify/approval) breakdown, which would need threading a
+            // timing accumulator through `authenticate_incoming_host_session`'s several auth
+            // branches for a stage-A telemetry pass; this is cheap to add now and already tells
+            // whether that finer breakdown is worth doing later.
+            let accept_at = Instant::now();
             let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
                 tracing::warn!("service host busy with concurrent handshakes; dropping excess connection");
                 continue;
@@ -1566,19 +1657,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
             let hs_counter_task = handshakes_in_flight.clone();
             tokio::spawn(async move {
                 let _hs_guard = hs_guard;
-                let ((dw, dh), mon_cnt) = tokio::time::timeout(
-                    Duration::from_millis(400),
-                    tokio::task::spawn_blocking(|| {
-                        (
-                            DesktopCapturer::primary_screen_dimensions(),
-                            DesktopCapturer::monitor_count(),
-                        )
-                    }),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(((1920, 1080), 1));
+                let ((dw, dh), mon_cnt) = screen_metrics_for_incoming_session().await;
                 let auth_res = node_auth
                     .authenticate_incoming_host_session(
                         incoming,
@@ -1591,12 +1670,19 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                         mon_cnt,
                     )
                     .await;
+                tracing::info!(
+                    target: "aether_host::handshake_timing",
+                    accept_to_auth_result_ms = accept_at.elapsed().as_millis() as u64,
+                    accepted = auth_res.is_ok(),
+                    "handshake timing"
+                );
                 drop(permit);
                 match auth_res {
                     Ok(host_session) => {
                         let _handoff = handoff_guard_lock.lock().await;
                         let prev_sess = { active_sess_task.lock().clone() };
                         if let Some(prev) = prev_sess {
+                            let handoff_wait_at = Instant::now();
                             prev.stop_flag.store(true, Ordering::Relaxed);
                             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
                             while !prev.finished.load(Ordering::Acquire) {
@@ -1607,6 +1693,12 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                     break;
                                 }
                             }
+                            tracing::info!(
+                                target: "aether_host::handshake_timing",
+                                handoff_wait_ms = handoff_wait_at.elapsed().as_millis() as u64,
+                                prev_finished = prev.finished.load(Ordering::Acquire),
+                                "handshake timing: waited for previous session handoff"
+                            );
                         }
                         let my_id = seq_task.fetch_add(1, Ordering::AcqRel) + 1;
                         let peer_short = format!("{:.10}", host_session.viewer_id.to_string());
@@ -1655,6 +1747,7 @@ fn run_headless_service_host() -> anyhow::Result<()> {
                                 stop_flag,
                                 updating_restart,
                                 tx,
+                                accept_at,
                             )
                             .await
                             .unwrap_or(false);
@@ -3231,7 +3324,10 @@ fn main() -> anyhow::Result<()> {
                         self.0.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
+                ensure_screen_metrics_cache_maintainer();
                 while let Some(incoming) = node.accept_incoming_conn().await {
+                    // Phase 3 T3: see the matching comment in the headless service accept loop.
+                    let accept_at = Instant::now();
                     let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
                         tracing::warn!("host busy with concurrent handshakes; dropping excess connection");
                         continue;
@@ -3251,19 +3347,7 @@ fn main() -> anyhow::Result<()> {
                     let hs_counter_task = handshakes_in_flight.clone();
                     tokio::spawn(async move {
                         let _hs_guard = hs_guard;
-                        let ((dw, dh), mon_cnt) = tokio::time::timeout(
-                            Duration::from_millis(400),
-                            tokio::task::spawn_blocking(|| {
-                                (
-                                    DesktopCapturer::primary_screen_dimensions(),
-                                    DesktopCapturer::monitor_count(),
-                                )
-                            }),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or(((1920, 1080), 1));
+                        let ((dw, dh), mon_cnt) = screen_metrics_for_incoming_session().await;
                         let auth_res = node_auth
                             .authenticate_incoming_host_session(
                                 incoming,
@@ -3276,12 +3360,19 @@ fn main() -> anyhow::Result<()> {
                                 mon_cnt,
                             )
                             .await;
+                        tracing::info!(
+                            target: "aether_host::handshake_timing",
+                            accept_to_auth_result_ms = accept_at.elapsed().as_millis() as u64,
+                            accepted = auth_res.is_ok(),
+                            "handshake timing"
+                        );
                         drop(permit);
                         match auth_res {
                             Ok(host_session) => {
                                 let _handoff = handoff_guard_lock.lock().await;
                                 let prev_sess = { sess_holder_task.lock().clone() };
                                 if let Some(prev) = prev_sess {
+                                    let handoff_wait_at = Instant::now();
                                     prev.stop_flag.store(true, Ordering::Relaxed);
                                     let deadline =
                                         tokio::time::Instant::now() + Duration::from_secs(4);
@@ -3297,6 +3388,12 @@ fn main() -> anyhow::Result<()> {
                                             break;
                                         }
                                     }
+                                    tracing::info!(
+                                        target: "aether_host::handshake_timing",
+                                        handoff_wait_ms = handoff_wait_at.elapsed().as_millis() as u64,
+                                        prev_finished = prev.finished.load(Ordering::Acquire),
+                                        "handshake timing: waited for previous session handoff"
+                                    );
                                 }
 
                                 let my_id = sess_seq_task.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3353,6 +3450,7 @@ fn main() -> anyhow::Result<()> {
                                         stop_flag,
                                         updating_restart,
                                         on_notice,
+                                        accept_at,
                                     )
                                     .await
                                     .unwrap_or(false);

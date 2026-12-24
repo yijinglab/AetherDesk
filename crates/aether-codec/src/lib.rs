@@ -19,6 +19,7 @@ pub mod colorimetry;
 pub mod dump;
 pub mod gpu_surface;
 pub mod h264_sps;
+pub mod hevc_sps;
 pub mod negotiation;
 pub mod nv12_layout;
 pub mod rate_plan;
@@ -499,6 +500,11 @@ const CODEC_TAG_TILE_YUV444: u8 = 0x44;
 const CODEC_FLAG_KEYFRAME: u8 = 0x01;
 /// Set when 4:2:0 H.264 luma/chroma use BT.709 studio coefficients (`D3D11VideoProcessor`).
 const CODEC_FLAG_BT709: u8 = 0x02;
+/// Set when the encoder knows how chroma samples are sited relative to the luma grid.
+/// `0x04` alone means center-aligned; `0x04 | 0x08` means left-aligned (MPEG-2/H.264 type 0).
+/// Neither bit set (old peers / unprobed sources) keeps the renderer's current center sampling.
+const CODEC_FLAG_SITING_KNOWN: u8 = 0x04;
+const CODEC_FLAG_SITING_LEFT: u8 = 0x08;
 pub(crate) const CODEC_HEADER_LEN: usize = 10;
 const TILE_DIM: usize = 32;
 
@@ -668,6 +674,37 @@ pub enum ChromaMode {
     Yuv444,
 }
 
+/// Horizontal chroma sample position relative to the luma grid, as measured (or known) on the
+/// encoding side. 4:2:0 only; `Unknown` (old peers, unprobed sources) renders exactly as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromaSiting {
+    #[default]
+    Unknown,
+    /// Chroma sample k is centered between luma samples 2k and 2k+1 (2x2 box average).
+    Center,
+    /// Chroma sample k is co-sited with luma sample 2k (MPEG-2/H.264 type 0, `DXGI ..._LEFT_P709`).
+    Left,
+}
+
+impl ChromaSiting {
+    pub fn from_flags(flags: u8) -> Self {
+        if flags & CODEC_FLAG_SITING_KNOWN == 0 {
+            Self::Unknown
+        } else if flags & CODEC_FLAG_SITING_LEFT != 0 {
+            Self::Left
+        } else {
+            Self::Center
+        }
+    }
+
+    fn to_flags(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Center => CODEC_FLAG_SITING_KNOWN,
+            Self::Left => CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT,
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct EncodedVideoFrame {
     pub is_keyframe: bool,
@@ -684,6 +721,9 @@ pub struct DecodedYuvPlanes {
     pub chroma: ChromaMode,
     /// `true` for BT.709 coefficients (`D3D11VideoProcessor` / `Yuv444`), `false` for BT.601 (`OpenH264` CPU path).
     pub bt709: bool,
+    /// Horizontal chroma sample siting for 4:2:0 streams. `Unknown` keeps the renderer's
+    /// historical center-sited sampling (offset 0), so unprobed/old sources never get worse.
+    pub chroma_siting: ChromaSiting,
     pub y_plane: Vec<u8>,
     /// Planar `U` (`I420`/`Yuv444`) or tightly packed `[U, V]` pairs (`Nv12`, `width * height / 2` bytes).
     pub u_plane: Vec<u8>,
@@ -1016,6 +1056,10 @@ pub struct ScreenEncoder {
     hw_mft_recoveries: u8,
     #[cfg(target_os = "windows")]
     hw_bt709: bool,
+    /// Chroma siting to stamp on hardware-encoded 4:2:0 packets. Set from the VideoProcessor
+    /// self-test (A1) when the frame went through `gpu_csc`; deliberately left `Unknown` for
+    /// NVENC raw BGRA, CPU-converted NV12, macOS, and Linux paths.
+    hw_chroma_siting: ChromaSiting,
     /// Adapter `ID3D11Device` raw key where Direct NVENC failed; falls back to MFT on that adapter.
     #[cfg(target_os = "windows")]
     nvenc_failed_device_key: Option<usize>,
@@ -1127,6 +1171,7 @@ impl ScreenEncoder {
             hw_mft_recoveries: 0,
             #[cfg(target_os = "windows")]
             hw_bt709: false,
+            hw_chroma_siting: ChromaSiting::Unknown,
             #[cfg(target_os = "windows")]
             nvenc_failed_device_key: None,
             #[cfg(target_os = "windows")]
@@ -1251,6 +1296,7 @@ impl ScreenEncoder {
                 bt709,
                 self.active_codec,
                 self.hw_yuv444_active,
+                self.hw_chroma_siting,
             ))
         } else if self.discard_until_idr {
             if !self.idr_submitted_since_drop {
@@ -1266,6 +1312,7 @@ impl ScreenEncoder {
                 bt709,
                 self.active_codec,
                 self.hw_yuv444_active,
+                self.hw_chroma_siting,
             ))
         }
     }
@@ -1296,6 +1343,7 @@ impl ScreenEncoder {
                 bt709,
                 self.active_codec,
                 self.hw_yuv444_active,
+                self.hw_chroma_siting,
             ))
         } else if self.discard_until_idr {
             if !self.idr_submitted_since_drop {
@@ -1311,6 +1359,7 @@ impl ScreenEncoder {
                 bt709,
                 self.active_codec,
                 self.hw_yuv444_active,
+                self.hw_chroma_siting,
             ))
         }
     }
@@ -2621,6 +2670,9 @@ impl ScreenEncoder {
                 && input.height == enc_h
                 && !self.nvenc_direct_bgra_failed
             {
+                // Raw BGRA is converted inside NVENC; we have not measured that converter's
+                // chroma siting, so leave the flags unknown (renderer keeps current behavior).
+                self.hw_chroma_siting = ChromaSiting::Unknown;
                 // Flush Capture's deferred `CopyResource(&ring_tex, &desktop_tex)` to WDDM before
                 // NVENC's separate hardware video engine maps `input.texture` (prevents scanline
                 // tearing / uncopied bottom rows).
@@ -2680,6 +2732,12 @@ impl ScreenEncoder {
                     }
                 }
             }
+            // The NV12 for this frame comes from the VideoProcessor CSC; use its one-time
+            // measured chroma siting (Unknown if the probe could not classify the driver).
+            self.hw_chroma_siting = self
+                .gpu_csc
+                .as_ref()
+                .map_or(ChromaSiting::Unknown, |csc| csc.chroma_siting());
             let t_csc = std::time::Instant::now();
             let csc_res = match self.gpu_csc.as_mut() {
                 Some(csc) => csc.convert(&input.texture, input.sdr_white_scale).and_then(|tex| {
@@ -2875,6 +2933,11 @@ impl ScreenEncoder {
                 .encode_yuv444_tiles(width as usize, even_w, even_h, bgra)
                 .map(Some);
         }
+
+        // This path feeds hardware encoders from CPU-converted NV12 (`bgra_to_nv12_area_scaled`,
+        // a 2x2 box average) or from non-Windows encoders. Neither is covered by the Windows
+        // VideoProcessor self-test, so leave the siting flags unknown = renderer status quo.
+        self.hw_chroma_siting = ChromaSiting::Unknown;
 
         #[allow(unused_mut)]
         let mut force_idr = std::mem::take(&mut self.force_next_idr);
@@ -3275,7 +3338,13 @@ impl ScreenEncoder {
 
         let mut out = Vec::with_capacity(CODEC_HEADER_LEN + 32 * 1024);
         out.push(CODEC_TAG_H264_I420);
-        out.push(if is_keyframe { CODEC_FLAG_KEYFRAME } else { 0 });
+        // `bgra_to_*_420` averages each 2x2 RGB block before converting, which is exactly
+        // center-sited chroma. This is a known siting even without a GPU probe.
+        let mut flags = CODEC_FLAG_SITING_KNOWN;
+        if is_keyframe {
+            flags |= CODEC_FLAG_KEYFRAME;
+        }
+        out.push(flags);
         out.extend_from_slice(&enc_w.to_be_bytes());
         out.extend_from_slice(&enc_h.to_be_bytes());
         bitstream.write_vec(&mut out);
@@ -3943,6 +4012,7 @@ fn wrap_h264_packet(
     bt709: bool,
     codec: VideoCodec,
     is_yuv444: bool,
+    chroma_siting: ChromaSiting,
 ) -> EncodedVideoFrame {
     let mut flags = 0u8;
     if is_keyframe {
@@ -3950,6 +4020,10 @@ fn wrap_h264_packet(
     }
     if bt709 {
         flags |= CODEC_FLAG_BT709;
+    }
+    // 4:4:4 has no subsampled chroma siting; leave both bits clear so renderers keep 0 offset.
+    if !is_yuv444 {
+        flags |= chroma_siting.to_flags();
     }
     let mut out = Vec::with_capacity(CODEC_HEADER_LEN + bitstream.len());
     out.push(match codec {
@@ -3985,9 +4059,19 @@ fn wrap_h264_packet_prefixed(
     bt709: bool,
     codec: VideoCodec,
     is_yuv444: bool,
+    chroma_siting: ChromaSiting,
 ) -> EncodedVideoFrame {
     if prefixed.len() < CODEC_HEADER_LEN {
-        return wrap_h264_packet(width, height, &prefixed, is_keyframe, bt709, codec, is_yuv444);
+        return wrap_h264_packet(
+            width,
+            height,
+            &prefixed,
+            is_keyframe,
+            bt709,
+            codec,
+            is_yuv444,
+            chroma_siting,
+        );
     }
     let mut flags = 0u8;
     if is_keyframe {
@@ -3995,6 +4079,9 @@ fn wrap_h264_packet_prefixed(
     }
     if bt709 {
         flags |= CODEC_FLAG_BT709;
+    }
+    if !is_yuv444 {
+        flags |= chroma_siting.to_flags();
     }
     prefixed[0] = match codec {
         VideoCodec::H264 => CODEC_TAG_H264_I420,
@@ -4305,6 +4392,26 @@ impl ScreenDecoder {
 
     pub fn decode_packet_with_recycle(
         &mut self,
+        packet: &[u8],
+        recycle: Option<DecodedYuvPlanes>,
+    ) -> Result<Option<DecodedYuvPlanes>, CodecError> {
+        // Parse siting flags once here so every decoder backend (OpenH264, NVDEC, AMF, VPL, MF,
+        // VideoToolbox, GStreamer) gets the same value without threading it through each
+        // `decode_into` signature. Old packets (bits clear) yield `Unknown` = offset 0.
+        let siting = ChromaSiting::from_flags(packet.get(1).copied().unwrap_or(0));
+        let mut out = self.decode_packet_with_recycle_inner(packet, recycle)?;
+        if let Some(planes) = out.as_mut() {
+            planes.chroma_siting = if planes.chroma == ChromaMode::Yuv444 {
+                ChromaSiting::Unknown
+            } else {
+                siting
+            };
+        }
+        Ok(out)
+    }
+
+    fn decode_packet_with_recycle_inner(
+        &mut self,
         mut packet: &[u8],
         recycle: Option<DecodedYuvPlanes>,
     ) -> Result<Option<DecodedYuvPlanes>, CodecError> {
@@ -4486,6 +4593,7 @@ impl ScreenDecoder {
                                     height: 0,
                                     chroma: ChromaMode::I420,
                                     bt709,
+                                    chroma_siting: ChromaSiting::Unknown,
                                     y_plane: Vec::new(),
                                     u_plane: Vec::new(),
                                     v_plane: Vec::new(),
@@ -4785,6 +4893,7 @@ impl ScreenDecoder {
                     height: 0,
                     chroma: ChromaMode::Yuv444,
                     bt709: true,
+                    chroma_siting: ChromaSiting::Unknown,
                     y_plane: Vec::new(),
                     u_plane: Vec::new(),
                     v_plane: Vec::new(),
@@ -5373,6 +5482,91 @@ mod tests {
     }
 
     #[test]
+    fn test_chroma_siting_flag_bits_do_not_overlap_existing_flags() {
+        assert_eq!(CODEC_FLAG_KEYFRAME & (CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT), 0);
+        assert_eq!(CODEC_FLAG_BT709 & (CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT), 0);
+        assert_eq!(CODEC_FLAG_SITING_KNOWN, 0x04);
+        assert_eq!(CODEC_FLAG_SITING_LEFT, 0x08);
+
+        assert_eq!(ChromaSiting::from_flags(0), ChromaSiting::Unknown);
+        assert_eq!(
+            ChromaSiting::from_flags(CODEC_FLAG_SITING_KNOWN),
+            ChromaSiting::Center
+        );
+        assert_eq!(
+            ChromaSiting::from_flags(CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT),
+            ChromaSiting::Left
+        );
+        // LEFT without KNOWN is not a valid encoding; treat as unknown (status quo), not LEFT.
+        assert_eq!(
+            ChromaSiting::from_flags(CODEC_FLAG_SITING_LEFT),
+            ChromaSiting::Unknown
+        );
+        assert_eq!(ChromaSiting::Center.to_flags(), CODEC_FLAG_SITING_KNOWN);
+        assert_eq!(
+            ChromaSiting::Left.to_flags(),
+            CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT
+        );
+    }
+
+    #[test]
+    fn test_chroma_siting_propagates_to_decoded_planes() {
+        let (w, h) = (320u32, 180u32);
+        let bgra = vec![180u8; (w * h * 4) as usize];
+        let mut enc = ScreenEncoder::new(w, h, false);
+        enc.set_force_openh264(true);
+        let base = enc
+            .encode_bgra(w, h, &bgra)
+            .unwrap()
+            .expect("encoded")
+            .payload
+            .to_vec();
+        // CPU OpenH264 is a 2x2 average -> known center.
+        assert_eq!(base[1] & (CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT), CODEC_FLAG_SITING_KNOWN);
+
+        let decoded = ScreenDecoder::new()
+            .decode_packet(&base)
+            .unwrap()
+            .expect("decoded");
+        assert_eq!(decoded.chroma_siting, ChromaSiting::Center);
+
+        // Old peer / unprobed source: both bits clear -> Unknown (renderer offset 0).
+        let mut old = base.clone();
+        old[1] &= !(CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT);
+        let decoded_old = ScreenDecoder::new()
+            .decode_packet(&old)
+            .unwrap()
+            .expect("decoded");
+        assert_eq!(decoded_old.chroma_siting, ChromaSiting::Unknown);
+
+        // VideoProcessor measured LEFT -> flags carry it through to the decoder output.
+        let mut left = base;
+        left[1] |= CODEC_FLAG_SITING_LEFT;
+        let decoded_left = ScreenDecoder::new()
+            .decode_packet(&left)
+            .unwrap()
+            .expect("decoded");
+        assert_eq!(decoded_left.chroma_siting, ChromaSiting::Left);
+    }
+
+    #[test]
+    fn test_yuv444_packets_never_carry_siting_flags() {
+        let raw_nal = [0u8, 0, 0, 1, 0x26, 0x01];
+        let frame = wrap_h264_packet(
+            64,
+            64,
+            &raw_nal,
+            true,
+            true,
+            VideoCodec::Hevc,
+            true,
+            ChromaSiting::Left,
+        );
+        assert_eq!(frame.payload[0], CODEC_TAG_HEVC_YUV444);
+        assert_eq!(frame.payload[1] & (CODEC_FLAG_SITING_KNOWN | CODEC_FLAG_SITING_LEFT), 0);
+    }
+
+    #[test]
     fn test_fit_within_keeps_aspect_and_never_upscales() {
         assert_eq!(fit_within(3840, 2160, 1920, 1080), (1920, 1080));
         assert_eq!(fit_within(1366, 768, 1920, 1080), (1366, 768));
@@ -5607,7 +5801,7 @@ mod tests {
     #[test]
     fn test_wrap_h264_packet_prefixed_is_zero_copy_and_wire_identical() {
         let raw_nal = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21];
-        let legacy = wrap_h264_packet(1920, 1080, &raw_nal, true, true, VideoCodec::Hevc, false);
+        let legacy = wrap_h264_packet(1920, 1080, &raw_nal, true, true, VideoCodec::Hevc, false, ChromaSiting::Unknown);
 
         let mut prefixed = Vec::with_capacity(CODEC_HEADER_LEN + raw_nal.len());
         prefixed.resize(CODEC_HEADER_LEN, 0);
@@ -5615,7 +5809,7 @@ mod tests {
         let orig_ptr = prefixed.as_ptr();
 
         let fast =
-            wrap_h264_packet_prefixed(1920, 1080, prefixed, true, true, VideoCodec::Hevc, false);
+            wrap_h264_packet_prefixed(1920, 1080, prefixed, true, true, VideoCodec::Hevc, false, ChromaSiting::Unknown);
         assert_eq!(fast.payload.as_ref(), legacy.payload.as_ref());
         assert_eq!(
             fast.payload.as_ptr(),

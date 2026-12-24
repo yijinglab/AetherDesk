@@ -28,7 +28,8 @@ struct PresentUniforms {
     cas_strength: f32,
     // > 0.5: magnified through a Catmull-Rom bicubic kernel instead of plain bilinear.
     catmull_upscale: f32,
-    _pad4: f32,
+    // Horizontal chroma-sample offset in chroma texels (+0.25 for LEFT-sited 4:2:0, else 0).
+    chroma_offset_x: f32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -107,11 +108,13 @@ fn nominal_luma(v: f32) -> f32 {
 }
 
 fn sample_uv_raw(p: vec2<f32>, is_nv12: bool) -> vec2<f32> {
-    let uv_s = textureSampleLevel(tex_u, linear_sampler, p, 0.0);
+    // `chroma_offset_x` is in chroma texels; 0 for CENTER/UNKNOWN so old peers are unchanged.
+    let shifted = p + vec2<f32>(params.chroma_offset_x / f32(textureDimensions(tex_u).x), 0.0);
+    let uv_s = textureSampleLevel(tex_u, linear_sampler, shifted, 0.0);
     if (is_nv12) {
         return uv_s.rg;
     }
-    let v_p = textureSampleLevel(tex_v, linear_sampler, p, 0.0).r;
+    let v_p = textureSampleLevel(tex_v, linear_sampler, shifted, 0.0).r;
     return vec2<f32>(uv_s.r, v_p);
 }
 

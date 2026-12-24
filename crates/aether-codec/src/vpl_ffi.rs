@@ -74,18 +74,28 @@ pub const MFX_IOPATTERN_OUT_VIDEO_MEMORY: u16 = 0x0010;
 pub const MFX_IOPATTERN_OUT_SYSTEM_MEMORY: u16 = 0x0020;
 
 // FourCC & Codec IDs
+// `MFX_FOURCC_*` values are `MFX_MAKEFOURCC(a,b,c,d) = a | b<<8 | c<<16 | d<<24` from Intel
+// oneVPL `mfxcommon.h` (MediaSDK `mfxdefs.h`).
 pub const MFX_CODEC_AVC: u32 = 0x2043_5641; // "AVC "
 pub const MFX_CODEC_HEVC: u32 = 0x4356_4548; // "HEVC"
 pub const MFX_CODEC_AV1: u32 = 0x3130_5641; // "AV01"
 pub const MFX_FOURCC_NV12: u32 = 0x3231_564E; // "NV12"
 pub const MFX_FOURCC_I420: u32 = 0x5655_5949; // "IYUV"
+/// Packed B,G,R,A 8-bit input (`MFX_MAKEFOURCC('R','G','B','4')`).
+pub const MFX_FOURCC_RGB4: u32 = 0x3442_4752; // "RGB4"
+/// Packed V,U,Y,A 8-bit 4:4:4 surface (`MFX_MAKEFOURCC('A','Y','U','V')`).
+pub const MFX_FOURCC_AYUV: u32 = 0x5655_5941; // "AYUV"
 
 // Profiles, Chroma, PicStruct, RateControl, CodingOption
 pub const MFX_CHROMAFORMAT_YUV420: u16 = 1;
+/// `MFX_CHROMAFORMAT_YUV444` (Intel oneVPL `mfxcommon.h`, MediaSDK `mfxdefs.h`).
+pub const MFX_CHROMAFORMAT_YUV444: u16 = 3;
 pub const MFX_PICSTRUCT_PROGRESSIVE: u16 = 1;
 pub const MFX_PROFILE_AVC_MAIN: u16 = 77;
 pub const MFX_PROFILE_AVC_HIGH: u16 = 100;
 pub const MFX_PROFILE_HEVC_MAIN: u16 = 1;
+/// HEVC Range Extensions profile; required for 4:4:4 (`mfxcommon.h` / `mfxdefs.h`).
+pub const MFX_PROFILE_HEVC_REXT: u16 = 4;
 pub const MFX_PROFILE_AV1_MAIN: u16 = 1;
 
 pub const MFX_TARGETUSAGE_BALANCED: u16 = 4;

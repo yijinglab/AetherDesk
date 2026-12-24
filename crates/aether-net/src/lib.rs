@@ -29,7 +29,7 @@ use aether_proto::{
     ProtoError, ReceiverFeedbackDatagram, SEQUENCED_INPUT_STREAM_MAGIC, TerminalStreamMsg,
     VideoNackDatagram,
 };
-use aether_signal::SignalClient;
+pub use aether_signal::SignalClient;
 use anyhow::Context;
 use bytes::Bytes;
 use iroh::{
@@ -67,7 +67,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -836,6 +836,32 @@ pub fn is_relay_forced_env() -> bool {
             .as_str(),
         "1" | "on" | "true" | "yes"
     )
+}
+
+/// Returns the process-wide [`SignalClient`] for `signal_server_url`, creating it on first use.
+///
+/// `SignalClient::new` builds a fresh `reqwest::Client` (and therefore a fresh DNS/TCP/TLS
+/// connection pool) per call. Sharing one instance per signal server keeps the pool hot across
+/// dials and reconnects.
+///
+/// Instances are keyed by the normalized base URL rather than held in a single `OnceLock`
+/// because `SignalClient` captures `default_base_url`. A single global instance would keep
+/// resolving against the first configured server after the user switches signal servers via
+/// [`AetherNode::set_signal_server_url`]. The key is normalized (surrounding whitespace and
+/// trailing slashes removed) so it matches `SignalClient::new`'s own trailing-slash trimming and
+/// equivalent URL spellings share one entry.
+pub fn shared_signal_client(signal_server_url: &str) -> anyhow::Result<SignalClient> {
+    static CLIENTS: OnceLock<parking_lot::Mutex<HashMap<String, SignalClient>>> = OnceLock::new();
+
+    let key = signal_server_url.trim().trim_end_matches('/').to_string();
+    let clients = CLIENTS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut clients = clients.lock();
+    if let Some(client) = clients.get(&key) {
+        return Ok(client.clone());
+    }
+    let client = SignalClient::new(key.clone())?;
+    clients.insert(key, client.clone());
+    Ok(client)
 }
 
 /// Pre-authentication brute-force rate limiter & automatic temporary passcode rotation trigger.
@@ -1715,6 +1741,20 @@ pub async fn probe_fastest_regional_relay() -> Option<(RelayConfig, Duration)> {
     best
 }
 
+/// A fully-resolved Viewer dial target produced by
+/// [`AetherNode::resolve_viewer_target`] before any endpoint connection work begins.
+#[derive(Clone)]
+pub struct ResolvedViewerTarget {
+    /// Host QUIC endpoint identity plus any home relay URL / direct socket addresses to dial.
+    pub endpoint_addr: EndpointAddr,
+    /// Short code used during the authenticated handshake.
+    pub short_code: String,
+    /// Freshly discovered peer record worth persisting after a successful handshake.
+    pub cache_candidate: Option<KnownPeerRecord>,
+    /// True for bare `IP[:port]` targets, which dial directly without relay/LAN probing.
+    pub is_direct_ip: bool,
+}
+
 impl AetherNode {
     pub async fn bind(
         identity: Arc<DeviceIdentity>,
@@ -1850,7 +1890,7 @@ impl AetherNode {
         let endpoint = builder.bind().await.context("failed to bind iroh QUIC endpoint")?;
 
         let initial_signal = match signal_server_url {
-            Some(url) if !url.trim().is_empty() => Some(SignalClient::new(url)?),
+            Some(url) if !url.trim().is_empty() => Some(shared_signal_client(&url)?),
             _ => None,
         };
 
@@ -1948,7 +1988,7 @@ impl AetherNode {
 
     pub fn set_signal_server_url(&self, signal_server_url: Option<String>) -> anyhow::Result<()> {
         let next = match signal_server_url {
-            Some(url) if !url.trim().is_empty() => Some(SignalClient::new(url)?),
+            Some(url) if !url.trim().is_empty() => Some(shared_signal_client(&url)?),
             _ => None,
         };
         *self.signal_client.write() = next;
@@ -2421,12 +2461,36 @@ impl AetherNode {
 
     /// Connects to a remote Host while requesting an explicit session capability bitmask (e.g.
     /// omitting `CAP_AUDIO_STREAM` when audio streaming is disabled).
+    ///
+    /// This is the sequential convenience wrapper around [`Self::resolve_viewer_target`] and
+    /// [`Self::connect_resolved`]. Callers that also create the endpoint should run those two
+    /// phases concurrently instead.
     pub async fn connect_viewer_with_caps(
         &self,
         target_query: &str,
         passcode: &str,
         requested_caps: u32,
     ) -> anyhow::Result<ViewerSession> {
+        let signal = { self.signal_client.read().clone() };
+        let target = Self::resolve_viewer_target(signal, &self.peer_store, target_query).await?;
+        self.connect_resolved(target, passcode, requested_caps).await
+    }
+
+    /// Resolves a Viewer dial query into a [`ResolvedViewerTarget`] without touching an iroh
+    /// endpoint.
+    ///
+    /// Covers `aether://` direct tickets, bare `IP[:port]` targets, and short codes (signal
+    /// server, then LAN broadcast/cache fallback). It has no dependency on an [`AetherNode`], so
+    /// callers can run it concurrently with [`Self::bind_viewer`].
+    ///
+    /// `signal` should come from [`shared_signal_client`]. `peer_store` should use the same
+    /// backing file as the node's store; `KnownPeerStore::default()` matches the store created by
+    /// [`Self::bind_viewer`].
+    pub async fn resolve_viewer_target(
+        signal: Option<SignalClient>,
+        peer_store: &KnownPeerStore,
+        target_query: &str,
+    ) -> anyhow::Result<ResolvedViewerTarget> {
         let trimmed = target_query.trim();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2438,7 +2502,7 @@ impl AetherNode {
             // If a Signal Server is configured, merge the Host's latest lease (fresh ephemeral UDP
             // ports + home relay URL) while strictly pinning `ep_addr.id` so reconnecting after a
             // Host self-update/restart succeeds even when dialed via a saved `aether://` ticket.
-            let maybe_sig = { self.signal_client.read().clone() };
+            let maybe_sig = signal;
             if let (Some(sig_client), Ok(norm)) = (maybe_sig, normalize_short_code(&code)) {
                 if let Ok(Ok(lease)) =
                     tokio::time::timeout(Duration::from_millis(1200), sig_client.resolve(&norm))
@@ -2488,8 +2552,7 @@ impl AetherNode {
                     rec.direct_addrs
                 );
                 rec
-            } else if let Some(mut cached) = self
-                .peer_store
+            } else if let Some(mut cached) = peer_store
                 .list()
                 .into_iter()
                 .find(|r| r.direct_addrs.iter().any(|s| s.ip() == target_ip))
@@ -2521,9 +2584,16 @@ impl AetherNode {
             let code = lan_rec.short_code.clone();
             (ep_addr, code, Some(lan_rec), true)
         } else {
-            let maybe_sig = { self.signal_client.read().clone() };
+            let maybe_sig = signal;
             let (resolved_record, from_live_discovery) = match maybe_sig {
-                Some(sig_client) => match sig_client.resolve(trimmed).await {
+                Some(sig_client) => match tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    sig_client.resolve(trimmed),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("signal resolve timed out after 1200ms"))
+                .and_then(|res| res)
+                {
                     Ok(lease) => {
                         let rec = KnownPeerRecord {
                             short_code: lease.short_code,
@@ -2546,7 +2616,7 @@ impl AetherNode {
                                 lan_rec.short_code
                             );
                             (lan_rec, true)
-                        } else if let Some(cached) = self.peer_store.lookup(trimmed) {
+                        } else if let Some(cached) = peer_store.lookup(trimmed) {
                             tracing::warn!(
                                 "signal server unreachable ({sig_err:#}); falling back to cached peer {}",
                                 cached.short_code
@@ -2569,7 +2639,7 @@ impl AetherNode {
                         );
                         (lan_rec, true)
                     } else {
-                        let cached = self.peer_store.lookup(trimmed).context(
+                        let cached = peer_store.lookup(trimmed).context(
                             "no signal server configured and short code not found via LAN discovery or local cache",
                         )?;
                         (cached, false)
@@ -2599,6 +2669,28 @@ impl AetherNode {
             (ep_addr, code, cache_cand, false)
         };
 
+        Ok(ResolvedViewerTarget {
+            endpoint_addr,
+            short_code,
+            cache_candidate,
+            is_direct_ip,
+        })
+    }
+
+    /// Continues a Viewer dial from a [`ResolvedViewerTarget`]: inserts the Host's home relay,
+    /// probes direct LAN/IPv6 paths, establishes QUIC, and runs the authenticated handshake.
+    pub async fn connect_resolved(
+        &self,
+        target: ResolvedViewerTarget,
+        passcode: &str,
+        requested_caps: u32,
+    ) -> anyhow::Result<ViewerSession> {
+        let ResolvedViewerTarget {
+            endpoint_addr,
+            short_code,
+            cache_candidate,
+            is_direct_ip,
+        } = target;
         let host_pubkey: [u8; 32] = *endpoint_addr.id.as_bytes();
         let host_relay_url: Option<RelayUrl> = endpoint_addr.relay_urls().next().cloned();
         let host_candidates = public_candidate_summary(endpoint_addr.ip_addrs().copied());

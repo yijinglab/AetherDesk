@@ -6,6 +6,8 @@
 //! `MFCreateDXGISurfaceBuffer` and fed to a hardware H.264 encoder MFT on the same adapter.
 
 use std::{collections::HashMap, ffi::c_void, mem::ManuallyDrop, sync::OnceLock};
+
+use crate::ChromaSiting;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
     Win32::{
@@ -362,6 +364,9 @@ pub(crate) struct D3d11VideoConverter {
     vendor_id: u32,
     preserve_exact_even_dims: bool,
     output_bgra: bool,
+    /// Result of the one-time chroma-siting self-test (`Unknown` when `output_bgra` is set or
+    /// the probe could not classify the driver). Never changes after construction.
+    chroma_siting: ChromaSiting,
     active_src_format: Option<DXGI_FORMAT>,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     pool_cursor: usize,
@@ -414,13 +419,26 @@ impl D3d11VideoConverter {
             }
             let _lock = D3d11LockGuard::acquire(multithread.as_ref());
 
-            let vendor_id = device
+            let adapter = device
                 .cast::<IDXGIDevice>()
                 .ok()
-                .and_then(|d| d.GetAdapter().ok())
-                .and_then(|a| a.GetDesc().ok())
-                .map(|desc| desc.VendorId)
+                .and_then(|d| d.GetAdapter().ok());
+            let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc().ok());
+            let driver_version = adapter
+                .as_ref()
+                .map(|a| {
+                    a.CheckInterfaceSupport(&ID3D11Device::IID)
+                        .unwrap_or(0) as u64
+                })
                 .unwrap_or(0);
+            let vendor_id = adapter_desc.as_ref().map(|desc| desc.VendorId).unwrap_or(0);
+            let adapter_luid = adapter_desc
+                .as_ref()
+                .map(|desc| desc.AdapterLuid)
+                .unwrap_or(LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                });
             let (dst_w, dst_h) = Self::align_dst_dims(
                 vendor_id,
                 preserve_exact_even_dims,
@@ -541,6 +559,23 @@ impl D3d11VideoConverter {
                 )?;
                 *slot = Some((tex, out_view));
             }
+
+            // A1: one-time driver chroma-siting self-test. Only meaningful for NV12 output
+            // (output_bgra has no subsampled chroma). Failure is not fatal: Unknown keeps the
+            // renderer's historical center sampling, i.e. "can't measure = status quo".
+            let chroma_siting = if output_bgra {
+                ChromaSiting::Unknown
+            } else {
+                Self::probe_chroma_siting_cached(
+                    device,
+                    context,
+                    &video_device,
+                    &video_context,
+                    vendor_id,
+                    adapter_luid,
+                    driver_version,
+                )
+            };
             drop(_lock);
 
             Ok(Self {
@@ -558,6 +593,7 @@ impl D3d11VideoConverter {
                 vendor_id,
                 preserve_exact_even_dims,
                 output_bgra,
+                chroma_siting,
                 active_src_format: None,
                 nv12_pool,
                 pool_cursor: 0,
@@ -576,6 +612,12 @@ impl D3d11VideoConverter {
 
     pub fn dst_dims(&self) -> (u32, u32) {
         self.dst_dims
+    }
+
+    /// Measured horizontal chroma siting of this VideoProcessor path (`Unknown` for BGRA output
+    /// or when the one-time self-test could not classify the driver).
+    pub fn chroma_siting(&self) -> ChromaSiting {
+        self.chroma_siting
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -852,66 +894,616 @@ impl D3d11VideoConverter {
     /// and hybrid-GPU laptops where the encoder runs on a different adapter.
     pub fn read_nv12_to_cpu(&mut self, nv12_tex: &ID3D11Texture2D, dst: &mut Vec<u8>) -> Result<(), String> {
         let (w, h) = (self.dst_dims.0 as usize, self.dst_dims.1 as usize);
-        let y_bytes = w * h;
-        let uv_bytes = w * (h / 2);
-        dst.resize(y_bytes + uv_bytes, 0);
-
         unsafe {
             let _lock = D3d11LockGuard::acquire(self.multithread.as_ref());
-            if self.nv12_staging.is_none() {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: self.dst_dims.0,
-                    Height: self.dst_dims.1,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex: Option<ID3D11Texture2D> = None;
-                self.device
-                    .CreateTexture2D(&desc, None, Some(&mut tex))
-                    .map_err(|e| format!("CreateTexture2D(NV12 staging): {e}"))?;
-                self.nv12_staging = tex;
-            }
-            let staging = self
-                .nv12_staging
-                .as_ref()
-                .ok_or("NV12 staging surface missing")?;
-            let dst_res: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
-            let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
-            self.context.CopyResource(&dst_res, &src_res);
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map(NV12 staging): {e}"))?;
-            let pitch = mapped.RowPitch as usize;
-            let base = mapped.pData as *const u8;
-            let uv_base = base.add(pitch * h);
-
-            if pitch == w {
-                dst[..y_bytes].copy_from_slice(std::slice::from_raw_parts(base, y_bytes));
-                dst[y_bytes..].copy_from_slice(std::slice::from_raw_parts(uv_base, uv_bytes));
-            } else {
-                for row in 0..h {
-                    let src_row = std::slice::from_raw_parts(base.add(row * pitch), w);
-                    dst[row * w..(row + 1) * w].copy_from_slice(src_row);
-                }
-                for row in 0..(h / 2) {
-                    let src_row = std::slice::from_raw_parts(uv_base.add(row * pitch), w);
-                    dst[y_bytes + row * w..y_bytes + (row + 1) * w].copy_from_slice(src_row);
-                }
-            }
-
-            self.context.Unmap(&dst_res, 0);
+            read_nv12_to_cpu_with_staging(
+                &self.device,
+                &self.context,
+                nv12_tex,
+                w,
+                h,
+                &mut self.nv12_staging,
+                dst,
+            )
         }
-        Ok(())
+    }
+
+    /// Looks up (or measures once) the driver's horizontal chroma siting. The cache key is
+    /// (adapter LUID, WDDM UMD driver version, output color space), so a driver update or a
+    /// different adapter never reuses a stale measurement. The cache is process-local.
+    fn probe_chroma_siting_cached(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        video_device: &ID3D11VideoDevice,
+        video_context: &ID3D11VideoContext,
+        vendor_id: u32,
+        adapter_luid: LUID,
+        driver_version: u64,
+    ) -> ChromaSiting {
+        let key = SitingCacheKey {
+            luid_low: adapter_luid.LowPart,
+            luid_high: adapter_luid.HighPart,
+            driver_version,
+            output_color_space: DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709.0,
+        };
+        let cache = SITING_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(map) = cache.lock() {
+            if let Some(siting) = map.get(&key) {
+                return *siting;
+            }
+        }
+        let Some(measurement) = (unsafe {
+            Self::probe_chroma_siting(device, context, video_device, video_context, vendor_id)
+        }) else {
+            return ChromaSiting::Unknown;
+        };
+        if let Ok(mut map) = cache.lock() {
+            map.insert(key, measurement.siting);
+        }
+        tracing::info!(
+            "chroma siting self-test: luid={:08x}:{:08x} driver={:#x} p0_x={:.3} residual={:.2} -> {:?}",
+            adapter_luid.LowPart,
+            adapter_luid.HighPart as u32,
+            driver_version,
+            measurement.p0_x,
+            measurement.residual,
+            measurement.siting
+        );
+        measurement.siting
+    }
+
+    /// Builds a 256x64 VideoProcessor with the same color-space settings as the main converter,
+    /// converts a synthetic chroma-gradient BGRA image to NV12, and fits the chroma sample
+    /// positions. Returns `None` when any D3D11 step fails; callers then keep `Unknown`.
+    unsafe fn probe_chroma_siting(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        video_device: &ID3D11VideoDevice,
+        video_context: &ID3D11VideoContext,
+        vendor_id: u32,
+    ) -> Option<SitingMeasurement> {
+        let (w, h) = (SITING_PROBE_W, SITING_PROBE_H);
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: w,
+            InputHeight: h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: w,
+            OutputHeight: h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let enumerator = video_device
+            .CreateVideoProcessorEnumerator(&content_desc)
+            .ok()?;
+        let processor = video_device.CreateVideoProcessor(&enumerator, 0).ok()?;
+
+        // Keep these settings in sync with `D3d11VideoConverter::new`.
+        video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+        video_context.VideoProcessorSetStreamFrameFormat(
+            &processor,
+            0,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        );
+        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: 2 << 4,
+        };
+        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            _bitfield: (1 << 2) | (1 << 4),
+        };
+        video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+        video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+        if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+            vc1.VideoProcessorSetStreamColorSpace1(
+                &processor,
+                0,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            );
+            vc1.VideoProcessorSetOutputColorSpace1(
+                &processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+        }
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: w as i32,
+            bottom: h as i32,
+        };
+        video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&rect));
+        video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
+        video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
+
+        let pixels = synth_siting_test_bgra();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr() as *const c_void,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&desc, Some(&init), Some(&mut src_tex))
+            .ok()?;
+        let src_tex = src_tex?;
+        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+        video_device
+            .CreateVideoProcessorInputView(&src_tex, &enumerator, &in_desc, Some(&mut in_view))
+            .ok()?;
+        let in_view = in_view?;
+
+        let (out_tex, out_view) = Self::create_nv12_surface_and_view(
+            device,
+            video_device,
+            &enumerator,
+            w,
+            h,
+            vendor_id,
+            false,
+        )
+        .ok()?;
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: BOOL(1),
+            pInputSurface: ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        }];
+        let blt = video_context.VideoProcessorBlt(&processor, &out_view, 0, &streams);
+        let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
+        blt.ok()?;
+
+        let mut staging = None;
+        let mut nv12 = Vec::new();
+        read_nv12_to_cpu_with_staging(
+            device,
+            context,
+            &out_tex,
+            w as usize,
+            h as usize,
+            &mut staging,
+            &mut nv12,
+        )
+        .ok()?;
+        let uv = nv12.get(w as usize * h as usize..)?.to_vec();
+        measure_chroma_siting_from_uv(&uv, w as usize, h as usize)
+    }
+}
+
+/// Shared NV12 readback used by both the encoder's CPU-input path and the chroma-siting probe.
+/// `staging` is a caller-owned cache so the hot path can reuse its staging texture.
+unsafe fn read_nv12_to_cpu_with_staging(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    nv12_tex: &ID3D11Texture2D,
+    w: usize,
+    h: usize,
+    staging: &mut Option<ID3D11Texture2D>,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    let y_bytes = w * h;
+    let uv_bytes = w * (h / 2);
+    dst.resize(y_bytes + uv_bytes, 0);
+
+    if staging.is_none() {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w as u32,
+            Height: h as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .map_err(|e| format!("CreateTexture2D(NV12 staging): {e}"))?;
+        *staging = tex;
+    }
+    let staging_tex = staging
+        .as_ref()
+        .ok_or("NV12 staging surface missing")?;
+    let dst_res: ID3D11Resource = staging_tex.cast().map_err(|e| e.to_string())?;
+    let src_res: ID3D11Resource = nv12_tex.cast().map_err(|e| e.to_string())?;
+    context.CopyResource(&dst_res, &src_res);
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    context
+        .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        .map_err(|e| format!("Map(NV12 staging): {e}"))?;
+    let pitch = mapped.RowPitch as usize;
+    let base = mapped.pData as *const u8;
+    let uv_base = base.add(pitch * h);
+
+    if pitch == w {
+        dst[..y_bytes].copy_from_slice(std::slice::from_raw_parts(base, y_bytes));
+        dst[y_bytes..].copy_from_slice(std::slice::from_raw_parts(uv_base, uv_bytes));
+    } else {
+        for row in 0..h {
+            let src_row = std::slice::from_raw_parts(base.add(row * pitch), w);
+            dst[row * w..(row + 1) * w].copy_from_slice(src_row);
+        }
+        for row in 0..(h / 2) {
+            let src_row = std::slice::from_raw_parts(uv_base.add(row * pitch), w);
+            dst[y_bytes + row * w..y_bytes + (row + 1) * w].copy_from_slice(src_row);
+        }
+    }
+    context.Unmap(&dst_res, 0);
+    Ok(())
+}
+
+const SITING_PROBE_W: u32 = 256;
+const SITING_PROBE_H: u32 = 64;
+/// Full-range Cb/Cr excursion used by the synthetic triangle wave. With Y=0.5 this keeps every
+/// RGB code inside the 8-bit gamut (B stays within roughly 4..251), so the probe never measures
+/// clipping instead of driver siting.
+const SITING_CHROMA_SWING: f64 = 0.26;
+const SITING_LUMA: f64 = 0.5;
+/// Triangle half-period in luma samples (8 chroma samples). Short ramps keep the code-value slope
+/// steep enough that a 0.15-luma-pixel phase change is visible after 8-bit quantization.
+const SITING_RAMP_LUMA: usize = 16;
+const SITING_RAMP_CHROMA: usize = SITING_RAMP_LUMA / 2;
+/// Chroma samples skipped at each triangle peak/valley, where the driver's filter rounds the
+/// waveform and the linear model no longer holds.
+const SITING_RAMP_MARGIN: usize = 2;
+/// Maximum allowed RMS fit residual in 8-bit chroma code values. A larger residual means the
+/// driver response is not a symmetric linear filter, so the intercept is not trustworthy.
+const SITING_MAX_RESIDUAL: f64 = 2.0;
+/// Distance (in luma samples) from the ideal LEFT (0.0) / CENTER (0.5) positions.
+const SITING_TOLERANCE: f64 = 0.15;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SitingCacheKey {
+    luid_low: u32,
+    luid_high: i32,
+    /// WDDM user-mode driver interface version (`IDXGIAdapter::CheckInterfaceSupport`).
+    driver_version: u64,
+    output_color_space: i32,
+}
+
+static SITING_CACHE: OnceLock<std::sync::Mutex<HashMap<SitingCacheKey, ChromaSiting>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone, Copy)]
+struct SitingMeasurement {
+    siting: ChromaSiting,
+    p0_x: f64,
+    residual: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LinFit {
+    intercept: f64,
+    slope: f64,
+    rms: f64,
+}
+
+fn linear_fit(n: usize, sx: f64, sy: f64, sxx: f64, sxy: f64, syy: f64) -> Option<LinFit> {
+    if n < 2 {
+        return None;
+    }
+    let nf = n as f64;
+    let denom = nf * sxx - sx * sx;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let slope = (nf * sxy - sx * sy) / denom;
+    let intercept = (sy - slope * sx) / nf;
+    let sse = (syy - intercept * sy - slope * sxy).max(0.0);
+    Some(LinFit {
+        intercept,
+        slope,
+        rms: (sse / nf).sqrt(),
+    })
+}
+
+#[derive(Default)]
+struct FitAccumulator {
+    n: usize,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    syy: f64,
+}
+
+impl FitAccumulator {
+    fn add(&mut self, x: f64, y: f64) {
+        self.n += 1;
+        self.sx += x;
+        self.sy += y;
+        self.sxx += x * x;
+        self.sxy += x * y;
+        self.syy += y * y;
+    }
+
+    fn fit(&self) -> Option<LinFit> {
+        linear_fit(self.n, self.sx, self.sy, self.sxx, self.sxy, self.syy)
+    }
+}
+
+/// Fits the positive-slope and negative-slope ramps of one triangle-wave axis.
+///
+/// `top_half` selects the two Cb bands (top) or the two Cr bands (bottom). The second band of
+/// each pair is inverted, so both polarities appear in every axis fit. `channel` is 0 for U/Cb
+/// and 1 for V/Cr in the interleaved NV12 UV plane.
+fn fit_triangle_axis(
+    uv: &[u8],
+    width: usize,
+    height: usize,
+    channel: usize,
+    top_half: bool,
+) -> Option<(LinFit, LinFit)> {
+    let (rows_a, rows_b) = if top_half {
+        (2..height / 8 - 2, height / 8 + 2..height / 4 - 2)
+    } else {
+        (
+            height / 4 + 2..3 * height / 8 - 2,
+            3 * height / 8 + 2..height / 2 - 2,
+        )
+    };
+    let mut pos = FitAccumulator::default();
+    let mut neg = FitAccumulator::default();
+    for (rows, inverted) in [(rows_a, false), (rows_b, true)] {
+        for row in rows {
+            let base = row.checked_mul(width)?;
+            for k in 0..width / 2 {
+                let local = k % SITING_RAMP_CHROMA;
+                if local < SITING_RAMP_MARGIN
+                    || local >= SITING_RAMP_CHROMA - SITING_RAMP_MARGIN
+                {
+                    continue;
+                }
+                let ramp = k / SITING_RAMP_CHROMA;
+                let mut positive = ramp % 2 == 0;
+                if inverted {
+                    positive = !positive;
+                }
+                let idx = base.checked_add(k.checked_mul(2)?)?.checked_add(channel)?;
+                let value = f64::from(*uv.get(idx)?);
+                if positive {
+                    pos.add(local as f64, value);
+                } else {
+                    neg.add(local as f64, value);
+                }
+            }
+        }
+    }
+    Some((pos.fit()?, neg.fit()?))
+}
+
+/// Recovers the sub-luma-sample phase from opposite-slope triangle ramps. The ramps start at
+/// -A (positive slope) and +A (negative slope), so the intercept difference contains a known
+/// ramp-start term; the measured slopes supply the code-per-luma-sample scale and cancel driver
+/// gain.
+fn triangle_phase(pos: &LinFit, neg: &LinFit) -> Option<f64> {
+    if pos.slope <= 0.05 || neg.slope >= -0.05 {
+        return None;
+    }
+    let denom = pos.slope + neg.slope.abs();
+    if denom <= 0.1 {
+        return None;
+    }
+    Some(
+        2.0 * (pos.intercept - neg.intercept) / denom + SITING_RAMP_LUMA as f64 / 2.0,
+    )
+}
+
+/// Continuous triangle wave in [-1, 1] with half-period `SITING_RAMP_LUMA`.
+fn triangle_unit(pos: f64) -> f64 {
+    let half = SITING_RAMP_LUMA as f64;
+    let phase = pos.rem_euclid(2.0 * half);
+    if phase < half {
+        -1.0 + 2.0 * phase / half
+    } else {
+        1.0 - 2.0 * (phase - half) / half
+    }
+}
+
+/// Converts full-range BT.709 YCbCr (Y 0..1, Cb/Cr -0.5..0.5) to a BGRA pixel.
+/// `dither` is a ±0.5 LSB pattern that keeps 8-bit RGB quantization from creating flat code
+/// plateaus, so a sub-LSB chroma phase remains measurable.
+fn ycbcr_to_bgra(y: f64, cb: f64, cr: f64, dither: f64) -> [u8; 4] {
+    let r = y + 1.5748 * cr;
+    let g = y - 0.187324 * cb - 0.468124 * cr;
+    let b = y + 1.8556 * cb;
+    let q = |v: f64| {
+        (v.clamp(0.0, 1.0) * 255.0 + 0.5 + dither)
+            .floor()
+            .clamp(0.0, 255.0) as u8
+    };
+    [q(b), q(g), q(r), 255]
+}
+
+/// Synthetic probe image: Cb triangle waves in the top two bands, Cr triangle waves in the
+/// bottom two (second band of each pair inverted), luma constant. Opposite slopes cancel any
+/// driver chroma DC offset; the short 16-luma-sample ramps keep a 0.15-pixel phase change above
+/// the 8-bit quantization floor. Dither removes flat rounding plateaus.
+fn synth_siting_test_bgra() -> Vec<u8> {
+    let (w, h) = (SITING_PROBE_W as usize, SITING_PROBE_H as usize);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let tri = SITING_CHROMA_SWING * triangle_unit(x as f64);
+            let (cb, cr) = if y < h / 4 {
+                (tri, 0.0)
+            } else if y < h / 2 {
+                (-tri, 0.0)
+            } else if y < 3 * h / 4 {
+                (0.0, tri)
+            } else {
+                (0.0, -tri)
+            };
+            let dither = if ((x * 13 + y * 7) & 1) == 0 {
+                -0.5
+            } else {
+                0.5
+            };
+            let px = ycbcr_to_bgra(SITING_LUMA, cb, cr, dither);
+            let idx = (y * w + x) * 4;
+            out[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    out
+}
+
+/// Fits the four synthetic triangle-wave bands and classifies the driver's horizontal chroma
+/// siting. Returns `None` for malformed buffers; otherwise `siting` may be `Unknown` when the
+/// measured phase is outside the LEFT/CENTER tolerances or the fit residual is too large.
+fn measure_chroma_siting_from_uv(uv: &[u8], w: usize, h: usize) -> Option<SitingMeasurement> {
+    if w < 64 || h < 64 || w % 8 != 0 || h % 8 != 0 || uv.len() < w * (h / 2) {
+        return None;
+    }
+    let (cb_pos, cb_neg) = fit_triangle_axis(uv, w, h, 0, true)?;
+    let (cr_pos, cr_neg) = fit_triangle_axis(uv, w, h, 1, false)?;
+    let p0_cb = triangle_phase(&cb_pos, &cb_neg);
+    let p0_cr = triangle_phase(&cr_pos, &cr_neg);
+    let residual = cb_pos
+        .rms
+        .max(cb_neg.rms)
+        .max(cr_pos.rms)
+        .max(cr_neg.rms);
+    // Cb and Cr ramps measure the same horizontal phase through different RGB channels; average
+    // them to reduce channel-specific 8-bit rounding bias.
+    let p0_x = match (p0_cb, p0_cr) {
+        (Some(a), Some(b)) => 0.5 * (a + b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => f64::NAN,
+    };
+    let siting = if !p0_x.is_finite()
+        || !residual.is_finite()
+        || residual > SITING_MAX_RESIDUAL
+    {
+        ChromaSiting::Unknown
+    } else if (p0_x - 0.0).abs() < SITING_TOLERANCE {
+        ChromaSiting::Left
+    } else if (p0_x - 0.5).abs() < SITING_TOLERANCE {
+        ChromaSiting::Center
+    } else {
+        ChromaSiting::Unknown
+    };
+    Some(SitingMeasurement {
+        siting,
+        p0_x,
+        residual,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Synthesizes the UV plane the VideoProcessor would produce for a known sample phase.
+    fn synth_uv(p0_x: f64, alpha: f64, gain: f64) -> Vec<u8> {
+        let (w, h) = (SITING_PROBE_W as usize, SITING_PROBE_H as usize);
+        let mut uv = vec![128u8; w * (h / 2)];
+        for j in 0..h / 2 {
+            for k in 0..w / 2 {
+                let tri = SITING_CHROMA_SWING * triangle_unit(2.0 * k as f64 + p0_x);
+                let (cb, cr) = if j < h / 8 {
+                    (tri, 0.0)
+                } else if j < h / 4 {
+                    (-tri, 0.0)
+                } else if j < 3 * h / 8 {
+                    (0.0, tri)
+                } else {
+                    (0.0, -tri)
+                };
+                let u = (alpha + gain * 224.0 * cb).round().clamp(0.0, 255.0) as u8;
+                let v = (alpha + gain * 224.0 * cr).round().clamp(0.0, 255.0) as u8;
+                uv[j * w + 2 * k] = u;
+                uv[j * w + 2 * k + 1] = v;
+            }
+        }
+        uv
+    }
+
+    fn classify(p0_x: f64, alpha: f64, gain: f64) -> ChromaSiting {
+        let uv = synth_uv(p0_x, alpha, gain);
+        let m = measure_chroma_siting_from_uv(&uv, SITING_PROBE_W as usize, SITING_PROBE_H as usize)
+            .expect("synthetic UV is well-formed");
+        m.siting
+    }
+
+    #[test]
+    fn siting_fit_classifies_left_and_center() {
+        assert_eq!(classify(0.0, 128.0, 1.0), ChromaSiting::Left);
+        assert_eq!(classify(0.5, 128.0, 1.0), ChromaSiting::Center);
+    }
+
+    #[test]
+    fn siting_fit_rejects_unknown_phases_and_bad_data() {
+        assert_eq!(classify(0.3, 128.0, 1.0), ChromaSiting::Unknown);
+        assert_eq!(classify(1.5, 128.0, 1.0), ChromaSiting::Unknown);
+        assert_eq!(classify(0.0, 128.0, 0.0), ChromaSiting::Unknown);
+        assert!(measure_chroma_siting_from_uv(&[128u8; 16], 256, 64).is_none());
+        assert!(measure_chroma_siting_from_uv(&vec![128u8; 256 * 32], 256, 64).is_some());
+    }
+
+    #[test]
+    fn siting_fit_cancels_driver_dc_offset_and_gain() {
+        // Opposite-slope triangle ramps cancel the unknown neutral chroma code (DC offset) and
+        // gain, so a driver that outputs 130 instead of 128 (or 10% more chroma) still
+        // classifies correctly.
+        for &(alpha, gain) in &[(127.0, 1.0), (130.0, 1.0), (128.0, 0.9), (130.0, 1.1)] {
+            assert_eq!(
+                classify(0.0, alpha, gain),
+                ChromaSiting::Left,
+                "alpha={alpha} gain={gain}"
+            );
+            assert_eq!(
+                classify(0.5, alpha, gain),
+                ChromaSiting::Center,
+                "alpha={alpha} gain={gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn siting_probe_pattern_stays_in_rgb_gamut() {
+        // The 0.26 Cb/Cr swing at Y=0.5 must never clip: clipped channels would measure the
+        // clip point instead of the driver's chroma phase.
+        let bgra = synth_siting_test_bgra();
+        for px in bgra.chunks_exact(4) {
+            for &c in &px[..3] {
+                assert!(c > 0 && c < 255, "channel clipped: {c}");
+            }
+        }
     }
 }

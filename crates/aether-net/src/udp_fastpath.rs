@@ -614,6 +614,16 @@ fn normalize_sock_addr(addr: SocketAddr) -> SocketAddr {
 
 const MAX_RELAY_HTTP_BODY_BYTES: usize = 64 * 1024;
 
+/// Total wall-clock budget for one `select_fastest_relay_node` call.
+///
+/// Each candidate performs up to 3 sequential `/ping` probes with an 800 ms per-request timeout,
+/// so a single unreachable candidate used to hold the whole selection for ~2.4 s. The join loop
+/// now stops at this budget and returns the best median measured so far. 600 ms still lets a
+/// healthy candidate complete all 3 probes (up to ~200 ms per probe) while keeping relay setup
+/// responsive; candidates that need longer are indistinguishable from unreachable for the
+/// purpose of picking the fastest node.
+const RELAY_SELECT_TOTAL_BUDGET: Duration = Duration::from_millis(600);
+
 /// Process-wide shared relay control-plane client. `reqwest::Client` owns the connection pool, so
 /// reusing one instance avoids a fresh TCP + TLS handshake on every `/ping`, `/udp/session` call.
 /// Per-request timeouts are still passed via `RequestBuilder::timeout` because call sites use
@@ -684,6 +694,9 @@ async fn http_request_simple(
 
 /// Probes candidate relay URLs concurrently (3 pings each) and returns the URL with the lowest
 /// median RTT and an active `udp_relay_port`.
+///
+/// The whole selection is bounded by [`RELAY_SELECT_TOTAL_BUDGET`]: once it elapses, the best
+/// median already collected is returned without waiting for slower/unreachable candidates.
 pub async fn select_fastest_relay_node(candidates: &[String]) -> Option<String> {
     if candidates.is_empty() {
         return None;
@@ -713,9 +726,19 @@ pub async fn select_fastest_relay_node(candidates: &[String]) -> Option<String> 
         });
     }
     let mut best: Option<(Duration, String)> = None;
-    while let Some(Ok(Some((rtt, url)))) = set.join_next().await {
-        if best.as_ref().is_none_or(|(b, _)| rtt < *b) {
-            best = Some((rtt, url));
+    let deadline = tokio::time::Instant::now() + RELAY_SELECT_TOTAL_BUDGET;
+    loop {
+        match tokio::time::timeout_at(deadline, set.join_next()).await {
+            Ok(Some(Ok(Some((rtt, url))))) => {
+                if best.as_ref().is_none_or(|(b, _)| rtt < *b) {
+                    best = Some((rtt, url));
+                }
+            }
+            // A candidate whose pings all failed (or whose task failed) must not hide results
+            // from the remaining candidates.
+            Ok(Some(_)) => continue,
+            // All candidates finished, or the total budget elapsed: return the best seen so far.
+            Ok(None) | Err(_) => break,
         }
     }
     best.map(|(_, u)| u)
@@ -1370,9 +1393,29 @@ impl UdpFastPath {
     }
 
     /// Returns `true` once EITHER Direct P2P UDP or the XDP UDP relay is bidirectionally ready.
+    ///
+    /// This is a display/health query: it uses the longer public liveness window
+    /// (`direct_route_liveness_ms`, at least 800 ms) so a healthy static-screen route does not flap.
+    /// Send-path decisions must use [`Self::can_send_now`] instead, because the data plane stops
+    /// selecting a silent direct route on the shorter adaptive threshold.
     #[inline]
     pub fn is_ready(&self) -> bool {
         self.is_direct_active() || self.is_relay_ready()
+    }
+
+    /// Returns `true` when a media send attempted right now would find a usable Direct P2P or
+    /// relay target.
+    ///
+    /// This is deliberately identical to the target resolution used by the actual send functions
+    /// ([`Self::try_send_datagram`] / [`Self::try_send_datagrams_batch`] via
+    /// [`Self::resolve_active_send_target`]): the direct route is usable only inside the adaptive
+    /// `direct_silence_threshold_ms` window (300–1600 ms), not the longer public liveness window
+    /// used by [`Self::is_ready`]. In direct-only mode this closes the gap where `is_ready()` still
+    /// reports true after the send path has already stopped selecting the dead direct route, so
+    /// callers can fall back to QUIC instead of dropping frames.
+    #[inline]
+    pub fn can_send_now(&self) -> bool {
+        self.resolve_active_send_target().is_some()
     }
 
     /// Returns a snapshot of the currently preferred live route (`DirectP2p` preferred over `Relay`).
@@ -3165,6 +3208,45 @@ mod tests {
             UdpFastPath::direct_silence_threshold_from_stats(u32::MAX, 4_000),
             DIRECT_ROUTE_SILENCE_MS
         );
+    }
+
+    #[tokio::test]
+    async fn can_send_now_tracks_send_path_threshold_not_public_liveness() {
+        let mut fp = UdpFastPath::bind_optional_relay(None, 1, 2, [0x11; 16], [0x22; 32])
+            .await
+            .unwrap();
+        // Start the epoch 10 s in the past so a 500 ms-old direct route is representable.
+        Arc::get_mut(&mut fp).unwrap().epoch = Instant::now() - Duration::from_secs(10);
+        let now_ms = fp.epoch.elapsed().as_millis() as u64;
+        let route = Arc::new(DirectRoute {
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 9)),
+            socket: Arc::clone(&fp.v4_socket),
+            mode_label: "P2P",
+            rtt_us: AtomicU32::new(1_000),
+            last_rx_ms: AtomicU64::new(now_ms.saturating_sub(500)),
+            rx_gap_ewma_ms: AtomicU32::new(16),
+            rx_gap_samples: AtomicU32::new(DIRECT_ROUTE_MIN_GAP_SAMPLES),
+            last_probe_tx_ms: AtomicU64::new(0),
+            probe_miss_streak: AtomicU32::new(0),
+            slower_than_relay_streak: AtomicU32::new(0),
+        });
+        *fp.active_direct.write() = Some(route);
+
+        // 500 ms of silence: past the 300 ms adaptive send threshold, inside the 800 ms public
+        // liveness window. Pure direct mode has no relay fallback.
+        assert!(!fp.can_send_now());
+        assert!(fp.is_ready());
+        assert!(!fp.try_send_datagram(b"x"));
+        assert_eq!(fp.try_send_datagrams_batch(&[Bytes::from_static(b"x")]), 0);
+
+        // A fresh direct packet restores send availability immediately.
+        fp.active_direct
+            .read()
+            .as_ref()
+            .unwrap()
+            .last_rx_ms
+            .store(now_ms, Ordering::Relaxed);
+        assert!(fp.can_send_now());
     }
 
     #[test]
