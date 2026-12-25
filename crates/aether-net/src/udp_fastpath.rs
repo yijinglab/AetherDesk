@@ -2832,8 +2832,27 @@ impl UdpFastPath {
                 }
             }
         }
+        // Captured before the hint candidates (if any) are folded in, so the `peer_cands` log
+        // field below keeps meaning exactly what it always has: how many candidates the peer
+        // itself reported, not how many addresses this punch round ends up trying in total.
+        let real_peer_cand_count = parsed.len();
         if let Some(hint_ip) = extra_candidate_ip_hint {
+            // Run the synthesized candidates through the exact same filter as `raw_cands` above
+            // (port 0 / unspecified / multicast / known-relay / unwanted-loopback), not just
+            // dedup: `hint_ip` is expected to always be a real connected peer's address today,
+            // but a future `PathKind` added to `has_no_nat_ambiguity` should not be able to
+            // sneak a loopback or relay address into the punch list just by skipping this check.
             for addr in Self::synthesize_hint_candidates(hint_ip, &parsed) {
+                if addr.port() == 0
+                    || addr.ip().is_unspecified()
+                    || addr.ip().is_multicast()
+                    || Some(addr) == self.relay_addr
+                {
+                    continue;
+                }
+                if addr.ip().is_loopback() && !allow_loopback {
+                    continue;
+                }
                 if seen.insert(addr) {
                     parsed.push(addr);
                 }
@@ -2846,10 +2865,11 @@ impl UdpFastPath {
         let peer_nat = NatMappingKind::from_u8(peer_nat_u8);
         let (my_nat, _my_delta) = *self.local_nat_profile.read();
         tracing::info!(
-            "Starting synchronized P2P UDP punch round={round} (my_nat={}, peer_nat={}, peer_delta={peer_delta}, peer_cands={})",
+            "Starting synchronized P2P UDP punch round={round} (my_nat={}, peer_nat={}, peer_delta={peer_delta}, peer_cands={}, hint_cands={})",
             my_nat.label(),
             peer_nat.label(),
-            parsed.len()
+            real_peer_cand_count,
+            parsed.len() - real_peer_cand_count
         );
 
         let weak_fp = Arc::downgrade(self);
