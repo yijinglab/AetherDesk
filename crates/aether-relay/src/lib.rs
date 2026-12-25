@@ -855,13 +855,14 @@ async fn handle_connection(
                 }
                 let udp_port = shared.udp_relay_port.unwrap_or(0);
                 let body = format!(
-                    r#"{{"session_a_to_b":"{}","session_b_to_a":"{}","secret_hex":"{}","ttl_secs":{},"udp_port":{},"header_len":{}}}"#,
+                    r#"{{"session_a_to_b":"{}","session_b_to_a":"{}","secret_hex":"{}","ttl_secs":{},"udp_port":{},"header_len":{},"rate_mbps":{}}}"#,
                     pair.session_a_to_b,
                     pair.session_b_to_a,
                     secret_hex,
                     pair.ttl_secs,
                     udp_port,
                     udp_relay::UDP_RELAY_HEADER_LEN,
+                    table.default_rate_mbps(),
                 );
                 let len_str = body.len().to_string();
                 ws::write_http_response(

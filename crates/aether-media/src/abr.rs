@@ -13,7 +13,8 @@ pub enum NetworkTier {
     Tier2Ipv6Direct,
     /// Tier 3: Public IPv4 STUN/QAD hole-punched P2P (<30 ms, up to 1000 Mbps).
     Tier3Ipv4P2p,
-    /// Tier 4: Self-hosted eBPF/XDP UDP fast-path relay (`3478/udp`, up to 45 Mbps).
+    /// Tier 4: Self-hosted eBPF/XDP UDP fast-path relay (`3478/udp`, up to 80 Mbps, or the
+    /// per-session cap the relay advertises).
     Tier4XdpRelay,
     /// Tier 5: Public fallback relay (`iroh` n0 WebSocket/QUIC, capped at 15 Mbps).
     Tier5PublicRelay,
@@ -51,7 +52,9 @@ impl NetworkTier {
             Self::Tier1Lan => 100_000,
             Self::Tier2Ipv6Direct => 100_000,
             Self::Tier3Ipv4P2p => 80_000,
-            Self::Tier4XdpRelay => 45_000,
+            // Relays default to a 120 Mbps per-session cap; the delivery-rate feedback pulls the
+            // bitrate down when the relay's link is narrower.
+            Self::Tier4XdpRelay => 80_000,
             Self::Tier5PublicRelay => 15_000,
         }
     }
@@ -221,6 +224,8 @@ pub struct AbrController {
     /// Preserves the live converged auto-bitrate across mid-session `ConfigureStream` +
     /// `NegotiateStream` pairs (e.g., FPS cap or degrade-policy changes) once RTT is measured.
     prev_auto_bitrate_kbps: Option<u32>,
+    /// Per-session bandwidth cap the UDP relay advertised, if any.
+    relay_rate_mbps: Option<u32>,
 }
 
 impl AbrController {
@@ -258,6 +263,7 @@ impl AbrController {
             congested_qp_released: false,
             fluid_motion: false,
             prev_auto_bitrate_kbps: None,
+            relay_rate_mbps: None,
         }
     }
 
@@ -389,6 +395,21 @@ impl AbrController {
         }
     }
 
+    /// Records the per-session cap the UDP relay advertised (`None` for older relays).
+    pub fn set_relay_rate_mbps(&mut self, rate_mbps: Option<u32>) {
+        self.relay_rate_mbps = rate_mbps;
+    }
+
+    /// A tier's ceiling. The UDP relay's follows the cap it advertised, leaving room for FEC.
+    fn tier_ceiling_kbps(&self, tier: NetworkTier) -> u32 {
+        match (tier, self.relay_rate_mbps) {
+            (NetworkTier::Tier4XdpRelay, Some(mbps)) => {
+                (mbps.saturating_mul(850)).clamp(10_000, 100_000)
+            }
+            _ => tier.ceiling_kbps(),
+        }
+    }
+
     /// Updates the active 5-tier network path classification so ABR clamps its ceiling to the
     /// safe physical capacity of the current tier (e.g. 12 Mbps on L5 public relay, 40 Mbps on
     /// L4 XDP relay, 100 Mbps on L1 LAN).
@@ -408,7 +429,7 @@ impl AbrController {
         self.smoothed_qdelay_us = 0;
         self.last_backoff_at = None;
         if self.auto_bitrate {
-            let cap = self.max_bitrate_kbps.min(new_tier.ceiling_kbps());
+            let cap = self.max_bitrate_kbps.min(self.tier_ceiling_kbps(new_tier));
             let default_start = if new_tier == NetworkTier::Tier5PublicRelay {
                 15_000u32
             } else {
@@ -439,11 +460,11 @@ impl AbrController {
             let safe_start = if new_tier == NetworkTier::Tier5PublicRelay {
                 10_000
             } else {
-                new_tier.ceiling_kbps()
+                self.tier_ceiling_kbps(new_tier)
             };
             let cap = self
                 .max_bitrate_kbps
-                .min(new_tier.ceiling_kbps())
+                .min(self.tier_ceiling_kbps(new_tier))
                 .min(safe_start)
                 .max(self.min_bitrate_kbps);
             if self.current_bitrate_kbps > cap {
@@ -650,7 +671,7 @@ impl AbrController {
         // tier ceiling (never throttling purely on propagation RTT distance).
         let effective_max_bitrate = if self.auto_bitrate {
             let path_cap: u32 = if let Some(tier) = self.active_tier {
-                tier.ceiling_kbps()
+                self.tier_ceiling_kbps(tier)
             } else if !is_direct {
                 RELAY_MAX_KBPS
             } else if is_clean_lan {
@@ -1434,6 +1455,28 @@ mod tests {
     }
 
     #[test]
+    fn test_relay_ceiling_follows_the_advertised_session_cap() {
+        let ramped = |rate: Option<u32>| {
+            let mut abr = AbrController::new(15_000, 60);
+            abr.set_auto_negotiation(true, true, 15, 60, 2_000, 1_000_000);
+            abr.set_network_tier(NetworkTier::Tier4XdpRelay);
+            abr.set_relay_rate_mbps(rate);
+            let mut t = Instant::now();
+            let mut kbps = 0;
+            for _ in 0..40 {
+                t += Duration::from_secs(1);
+                abr.note_sent_rate_at(t, kbps);
+                kbps = abr.on_path_sample_at(t, 0, 1_000, 30_000, false).target_bitrate_kbps;
+            }
+            kbps
+        };
+        assert_eq!(ramped(None), 80_000);
+        assert_eq!(ramped(Some(60)), 51_000);
+        assert_eq!(ramped(Some(200)), 100_000);
+        assert_eq!(ramped(Some(30)), 25_500);
+    }
+
+    #[test]
     fn test_five_tier_classification_and_ceilings() {
         assert_eq!(NetworkTier::classify(true, "LAN", false), NetworkTier::Tier1Lan);
         assert_eq!(NetworkTier::classify(true, "VPN-Direct", false), NetworkTier::Tier1Lan);
@@ -1457,7 +1500,7 @@ mod tests {
         assert_eq!(NetworkTier::Tier1Lan.ceiling_kbps(), 100_000);
         assert_eq!(NetworkTier::Tier2Ipv6Direct.ceiling_kbps(), 100_000);
         assert_eq!(NetworkTier::Tier3Ipv4P2p.ceiling_kbps(), 80_000);
-        assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 45_000);
+        assert_eq!(NetworkTier::Tier4XdpRelay.ceiling_kbps(), 80_000);
         assert_eq!(NetworkTier::Tier5PublicRelay.ceiling_kbps(), 15_000);
 
         // Tier 5 public relay must clamp auto bitrate to 15 Mbps even on clean links

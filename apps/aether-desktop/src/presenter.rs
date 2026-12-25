@@ -367,6 +367,8 @@ pub async fn serve_authenticated_peer(
         Arc::new(Mutex::new(None));
     let xdp_severe_loss_trip = Arc::new(AtomicBool::new(false));
     let live_loss_permille = Arc::new(AtomicU32::new(0));
+    // Per-session cap advertised by the UDP relay (0 = unknown).
+    let relay_rate_mbps = Arc::new(AtomicU32::new(0));
     // Phase 3 T1 (05-phase3-design doc §2.10 stage 1-0): session-level path-decision counters.
     // Simplified from the design doc's full per-carrier dwell-time breakdown to "switches since
     // session start" + "time of the last switch" (from which dwell-since-last-switch is derived
@@ -478,6 +480,7 @@ pub async fn serve_authenticated_peer(
         let fp_slot = udp_fastpath.clone();
         let xdp_loss_trip_fp = xdp_severe_loss_trip.clone();
         let live_loss_fp = live_loss_permille.clone();
+        let relay_rate_fp = relay_rate_mbps.clone();
         let path_arbiter_fp = path_arbiter.clone();
         let alloc_slot = allocated_udp_session.clone();
         let fp_input_tx = input_frame_tx.clone();
@@ -599,7 +602,10 @@ pub async fn serve_authenticated_peer(
                     )
                     .await
                     {
-                        Ok(a) => Some(a),
+                        Ok(a) => {
+                            relay_rate_fp.store(a.rate_mbps.unwrap_or(0), Ordering::Relaxed);
+                            Some(a)
+                        }
                         Err(err) => {
                             tracing::debug!(
                                 "UDP fast-path relay unavailable on {chosen_relay}: {err:#}"
@@ -1207,6 +1213,7 @@ pub async fn serve_authenticated_peer(
     let udp_fp_ctrl = udp_fastpath.clone();
     let xdp_loss_trip_ctrl = xdp_severe_loss_trip.clone();
     let live_loss_ctrl = live_loss_permille.clone();
+    let relay_rate_ctrl = relay_rate_mbps.clone();
     let last_idr_seq_ctrl = last_idr_sent_seq.clone();
     let last_idr_us_ctrl = last_idr_sent_us.clone();
     let keyframe_arbiter_ctrl = keyframe_arbiter.clone();
@@ -1628,6 +1635,8 @@ pub async fn serve_authenticated_peer(
                         xdp_severe_loss_samples = 0;
                     }
                     let tier_changed = active_tier != prev_tier;
+                    let relay_rate = relay_rate_ctrl.load(Ordering::Relaxed);
+                    abr.set_relay_rate_mbps((relay_rate > 0).then_some(relay_rate));
                     if active_tier.rank() > prev_tier.rank() {
                         tracing::info!(
                             "network path upgraded {} -> {}; resetting ABR startup floor",
@@ -4721,8 +4730,13 @@ pub async fn serve_authenticated_peer(
                         ((u64::from(job.target_bitrate_kbps) * 125 / 1_000) / 1_150)
                             .clamp(2, 12) as usize
                     };
+                    // A frame this large is a full-screen refresh: spread it at the target bitrate, or
+                    // it outruns the relay's or ISP's queue and loses shards.
+                    let big_frame = !job.encoded.is_keyframe && total_dgram_bytes > 512 * 1024;
                     let pace_params =
-                        if job.encoded.is_keyframe && !job.low_rtt_direct && datagrams.len() > 8 {
+                        if big_frame && !job.low_rtt_direct {
+                            Some((wan_chunk.min(12), Duration::from_millis(120)))
+                        } else if job.encoded.is_keyframe && !job.low_rtt_direct && datagrams.len() > 8 {
                             if high_loss_mode {
                                 Some((wan_chunk, Duration::from_millis(75)))
                             } else if active_udp_fp.is_some() {
@@ -4795,7 +4809,7 @@ pub async fn serve_authenticated_peer(
                             (total_dgram_bytes as f64 * 8.0) / (eff_rate_bps as f64),
                         )
                         .max(raw_udp_floor);
-                        let pace_window = if job.encoded.is_keyframe {
+                        let pace_window = if job.encoded.is_keyframe || big_frame {
                             raw_window.min(max_pace)
                         } else {
                             raw_window.min(job.min_interval).min(max_pace)
@@ -4964,6 +4978,7 @@ pub async fn serve_authenticated_peer(
             // the shared-state lock may already be held).
             let hud_target_kbps = AtomicU32::new(0);
             let hud_queue_ms = AtomicU32::new(0);
+            let hud_qp_released = AtomicBool::new(false);
             let last_frame_sent_ms = std::sync::atomic::AtomicU64::new(0);
             let telemetry_inflight = Arc::new(AtomicBool::new(false));
 
@@ -5025,6 +5040,8 @@ pub async fn serve_authenticated_peer(
                     host_pipeline_us = if idle_stalled { 0 } else { host_pipeline_ewma_us },
                     target_kbps = hud_target_kbps.load(Ordering::Relaxed),
                     queue_ms = hud_queue_ms.load(Ordering::Relaxed),
+                    loss_permille = live_loss_enc.load(Ordering::Relaxed),
+                    qp_released = hud_qp_released.load(Ordering::Relaxed),
                     local_drops = local_drop_count,
                     backlog_events,
                     encoder = %reported_backend,
@@ -5751,6 +5768,8 @@ pub async fn serve_authenticated_peer(
                     } else {
                         shared_cfg.lock().force_keyframe = false;
                         encoder.set_micro_dirty(false);
+                        // Static screen: never re-encode it with a congestion-released QP cap.
+                        encoder.set_qp_cap_released(false);
                         encoder.request_keyframe();
                         stage_timer.enter("re-encode", Instant::now());
                         match encoder.reencode_last_frame()? {
@@ -5798,6 +5817,7 @@ pub async fn serve_authenticated_peer(
                     // screen immediately without waiting for remote desktop motion!
                     pending_static_idr_companion = false;
                     encoder.set_micro_dirty(false);
+                    encoder.set_qp_cap_released(false);
                     stage_timer.enter("re-encode", Instant::now());
                     if let Ok(Some(companion)) = encoder.reencode_last_frame() {
                         frame_is_synthetic = true;
@@ -5819,6 +5839,9 @@ pub async fn serve_authenticated_peer(
                     had_motion_burst = false;
                     motion_burst_frames = 0;
                     encoder.set_micro_dirty(false);
+                    // The screen is still: restore sharpness even if congestion released the QP cap
+                    // while it moved, or the text stays as blurry as the motion left it.
+                    encoder.set_qp_cap_released(false);
                     encoder.set_sharpness_boost(true);
                     stage_timer.enter("re-encode", Instant::now());
                     let flush_res = encoder.reencode_last_frame();
@@ -5982,10 +6005,22 @@ pub async fn serve_authenticated_peer(
                     applied_force_openh264 = force_openh264;
                     // 5-tier IDR burst cap: 6x on L1 LAN, 4x on L2 IPv6, 3x on L3 P2P, 2x on L4 XDP, 1x on L5 n0.
                     encoder.set_idr_boost(state_snap.active_tier.idr_boost());
-                    // Keep the sharpness floor (max QP) unless ABR or local backlog signals severe congestion.
-                    let qp_cap_released = state_snap.decision.release_qp_cap
-                        || qp_cap_released_until.is_some_and(|until| Instant::now() < until);
+                    let is_micro_dirty = !force_kf
+                        && !frame_is_synthetic
+                        && desktop.dirty_area_permille > 0
+                        && desktop.dirty_area_permille <= 12;
+                    // Keep the sharpness floor (max QP) unless ABR or local backlog signals severe
+                    // congestion. Small updates (typing, cursor) stay sharp: they cost little.
+                    let qp_cap_released = !is_micro_dirty
+                        && (state_snap.decision.release_qp_cap
+                            || qp_cap_released_until.is_some_and(|until| Instant::now() < until));
                     encoder.set_qp_cap_released(qp_cap_released);
+                    hud_qp_released.store(qp_cap_released, Ordering::Relaxed);
+                    if qp_cap_released && !frame_is_synthetic {
+                        // This frame may look blurry; sharpen it once the screen settles.
+                        had_motion_burst = true;
+                        last_motion_at = Instant::now();
+                    }
                     let capped_bitrate_kbps = if state_snap.auto_bitrate
                         && !yuv444
                         && encoder.is_single_pipe_intel_igpu()
@@ -5994,10 +6029,6 @@ pub async fn serve_authenticated_peer(
                     } else {
                         bitrate_kbps
                     };
-                    let is_micro_dirty = !force_kf
-                        && !frame_is_synthetic
-                        && desktop.dirty_area_permille > 0
-                        && desktop.dirty_area_permille <= 12;
                     encoder.set_micro_dirty(is_micro_dirty);
                     encoder.set_fps(effective_fps);
                     encoder.update_abr(capped_bitrate_kbps, yuv444);

@@ -364,7 +364,11 @@ impl AmfEncoder {
     }
 
     fn effective_rc_fps(&self, requested_fps: u32) -> u32 {
-        if self.width >= 3840 {
+        if self.is_polaris && self.width >= 3840 {
+            // Polaris encodes 4K at ~30 fps (measured on an RX 480); budgeting bits per frame for
+            // 60 fps would leave half the target bitrate unused.
+            requested_fps.clamp(15, 30)
+        } else if self.width >= 3840 {
             requested_fps.clamp(15, 60)
         } else {
             requested_fps.clamp(15, 120)

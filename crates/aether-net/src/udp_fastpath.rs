@@ -144,6 +144,8 @@ pub struct AllocatedUdpSession {
     pub session_b_to_a: u64,
     pub relay_secret: [u8; 16],
     pub ttl_secs: u64,
+    /// Per-session bandwidth cap the relay advertises (older relays omit it).
+    pub rate_mbps: Option<u32>,
 }
 
 /// Active transport route currently carrying `UdpFastPath` traffic.
@@ -886,6 +888,10 @@ pub async fn allocate_udp_relay_session(
         bail!("relay reported udp_port=0 (UDP relay disabled)");
     }
     let ttl_secs = v["ttl_secs"].as_u64().unwrap_or(60);
+    let rate_mbps = v["rate_mbps"]
+        .as_u64()
+        .and_then(|r| u32::try_from(r).ok())
+        .filter(|&r| r > 0);
 
     let parsed = Url::parse(relay_http_url)?;
     let host = parsed.host_str().context("relay URL missing host")?;
@@ -905,6 +911,7 @@ pub async fn allocate_udp_relay_session(
         session_b_to_a,
         relay_secret,
         ttl_secs,
+        rate_mbps,
     })
 }
 

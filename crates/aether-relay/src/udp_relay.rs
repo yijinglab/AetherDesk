@@ -517,6 +517,11 @@ impl UdpRelayTable {
         &self.stats
     }
 
+    /// Per-session bandwidth cap applied to newly allocated sessions.
+    pub fn default_rate_mbps(&self) -> u64 {
+        self.default_rate_mbps
+    }
+
     /// Capacity-checked allocation of a new paired bidirectional session with random 64-bit tokens
     /// & 128-bit secret. Returns `None` if `MAX_UDP_SESSION_PAIRS` is reached even after reaping.
     pub fn try_allocate_session_pair(
