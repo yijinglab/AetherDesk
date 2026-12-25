@@ -470,6 +470,10 @@ pub(crate) const CAPTURE_STALE_US: u64 = 3_000_000;
 /// is still caught by the Viewer's first request, while a slow encoder re-init is not.
 pub(crate) const ENCODER_HUNG_US: u64 = 5_000_000;
 
+/// How long a relay-less (pure-direct) fast path may stay unready before it is rebuilt on a new
+/// socket. Shorter dropouts recover in place by re-punching.
+pub(crate) const DIRECT_ONLY_REBIND_AFTER: Duration = Duration::from_secs(10);
+
 /// What the Host does with a Viewer's `RequestVideoPipelineRestart`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PipelineRestartAction {

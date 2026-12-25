@@ -2771,14 +2771,10 @@ impl AetherNode {
         } else {
             let maybe_sig = signal;
             let (resolved_record, from_live_discovery) = match maybe_sig {
-                Some(sig_client) => match tokio::time::timeout(
-                    Duration::from_millis(1200),
-                    sig_client.resolve(trimmed),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("signal resolve timed out after 1200ms"))
-                .and_then(|res| res)
-                {
+                // Bounded by the signal client's own 4 s timeout. A tighter cap here failed
+                // first-time connections outright whenever the server took longer to answer,
+                // since there is no cached record to fall back to yet.
+                Some(sig_client) => match sig_client.resolve(trimmed).await {
                     Ok(lease) => {
                         let rec = KnownPeerRecord {
                             short_code: lease.short_code,

@@ -399,11 +399,15 @@ pub async fn serve_authenticated_peer(
         },
         device_checked: false,
     }));
+    // Held by `ctrl_task` so a 4:4:4 request that beats the probe waits for its answer. The
+    // Viewer's first `ConfigureStream` arrives right after auth, and rejecting it on the
+    // "unsupported" placeholder above switched the user's saved 4:4:4 preference off.
+    let mut yuv444_probe: Option<tokio::task::JoinHandle<()>> = None;
     if (granted_caps & CAP_YUV444_NEGOTIATION) != 0 {
         let tx_444 = ctrl_tx.clone();
         if viewer_hw_yuv444 {
             let state_444 = hw_yuv444_state.clone();
-            tokio::spawn(async move {
+            yuv444_probe = Some(tokio::spawn(async move {
                 let probed = tokio::task::spawn_blocking(ScreenEncoder::probe_primary_hw_yuv444)
                     .await
                     .unwrap_or_else(|_| Err("4:4:4 探测任务异常退出".to_string()));
@@ -439,7 +443,7 @@ pub async fn serve_authenticated_peer(
                     )
                     .await;
                 }
-            });
+            }));
         } else {
             // Known instantly (the Viewer never declared decode support): no probe needed, report
             // it right away like before.
@@ -821,6 +825,7 @@ pub async fn serve_authenticated_peer(
 
                 let mut need_rebind = false;
                 let mut severe_loss_cooldown = false;
+                let mut not_ready_since: Option<Instant> = None;
                 while !stop_fp_task.load(Ordering::Relaxed) && conn_fp.close_reason().is_none() {
                     punch_tick.tick().await;
                     let cur_path_stats = aether_net::active_path_stats(&conn_fp);
@@ -908,12 +913,24 @@ pub async fn serve_authenticated_peer(
                     // just sat there for the rest of the session with P2P permanently off. Only
                     // the HTTP relay-session renewal below is genuinely relay-specific and stays
                     // gated on `alloc_opt`.
+                    //
+                    // A confirmed relay-less route that drops out briefly is *not* rebuilt right
+                    // away: `send_punch` removes the silent route and requests a re-punch on the
+                    // same socket, which keeps the NAT mapping. Only a lasting loss rebuilds.
                     if fp.has_ever_connected() {
                         unconfirmed_attempt = 0;
-                        if !fp.is_ready() {
+                        if fp.is_ready() {
+                            not_ready_since = None;
+                        } else if alloc_opt.is_some()
+                            || not_ready_since.get_or_insert_with(Instant::now).elapsed()
+                                >= DIRECT_ONLY_REBIND_AFTER
+                        {
                             tracing::warn!(
                                 "UDP fast-path peer silent for {}ms; self-healing onto fresh UDP session",
-                                fp.peer_silence_ms()
+                                not_ready_since.map_or_else(
+                                    || fp.peer_silence_ms(),
+                                    |t| t.elapsed().as_millis() as u64,
+                                )
                             );
                             need_rebind = true;
                             break;
@@ -1882,6 +1899,11 @@ pub async fn serve_authenticated_peer(
                     target_bitrate_kbps,
                     yuv444,
                 } => {
+                    if yuv444 {
+                        if let Some(probe) = yuv444_probe.take() {
+                            let _ = tokio::time::timeout(Duration::from_secs(3), probe).await;
+                        }
+                    }
                     let (allow_yuv444, reject_reason) = if yuv444 {
                         let (ok, reason) = {
                             let g = yuv444_ctrl.lock();

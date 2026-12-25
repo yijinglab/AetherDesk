@@ -2665,31 +2665,14 @@ impl UdpFastPath {
             }
         };
 
-        // Phase 3 H-D: run the gateway mapping probe as its own task instead of joining it with
-        // `stun_fut` unconditionally. A cone/EndpointIndependent NAT (the common case) has
-        // nothing to gain from the mapping -- `should_trust_gateway_mapping_as_eim` below only
-        // matters for upgrading a *Symmetric* classification, and a cone NAT's STUN-reflexive
-        // candidate is already enough to punch with. So once STUN itself has converged, a cone
-        // NAT round does not block on the mapping probe's remaining time at all.
-        //
-        // The mapping task is intentionally not aborted when its result goes unused here: a
-        // dropped `JoinHandle` detaches rather than cancels, so it still opens the router port
-        // mapping in the background exactly as before. Nothing needs to explicitly carry its
-        // result into the next round either -- a round-2 call (triggered only after a punch
-        // timeout, far longer than this probe's ~380ms budget) starts its own fresh mapping
-        // probe the same way this function always has.
-        let gateway_map_handle = tokio::spawn(gateway_map_fut);
-        stun_fut.await;
+        // The mapped WAN candidate is gathered for every NAT kind, cone NATs included: a port-
+        // restricted cone behind a gateway mapping is reachable from a symmetric peer, which
+        // its STUN-reflexive address alone is not. Both probes run concurrently.
+        let (mapped_wan, ()) = tokio::join!(gateway_map_fut, stun_fut);
 
         let obs_snapshot = self.stun_obs.lock().clone();
         let (mut nat_kind, mut port_delta, stun_addrs) =
             classify_nat_observations(&local_ips, &obs_snapshot);
-
-        let mapped_wan = if matches!(nat_kind, NatMappingKind::EndpointIndependent) {
-            None
-        } else {
-            gateway_map_handle.await.unwrap_or(None)
-        };
 
         // Build deduplicated candidate list (max 48):
         // 1. Local LAN / VPN IPv4 + Global/ULA IPv6 on exact bound ports
