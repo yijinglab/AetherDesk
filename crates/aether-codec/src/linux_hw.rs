@@ -779,7 +779,11 @@ impl GstHwDecoder {
         // 2. Otherwise prefer direct system-memory NV12 with ZERO CPU `videoconvert`, falling back
         //    cleanly only if a driver refuses direct NV12 caps negotiation.
         let mut candidates: Vec<(String, bool, bool)> = Vec::with_capacity(4);
+        // Off unless `AETHER_GPU_DECODE_RING=1`: the exported fd keeps the memory alive but the
+        // decoder gets the surface back as soon as the sample is released, so it can overwrite it
+        // while the renderer is still sampling.
         if crate::gpu_surface::gpu_zero_copy_allowed()
+            && crate::gpu_surface::gpu_decoder_zero_copy_ring_allowed()
             && crate::gpu_surface::linux_dmabuf_render_supported()
             && api.has_dmabuf_support()
         {

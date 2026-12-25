@@ -34,8 +34,8 @@ pub fn gpu_zero_copy_allowed() -> bool {
 }
 
 /// Returns whether the newer decoder-side GPU-to-GPU "copy ring" fast path (added for AMD AMF,
-/// NVIDIA NVDEC, and generic Media Foundation DXVA decode in the Wave-2 true-zero-copy rewrite)
-/// is enabled. Unlike [`gpu_zero_copy_allowed`] — which also gates the long-proven
+/// NVIDIA NVDEC, and generic Media Foundation DXVA decode in the Wave-2 true-zero-copy rewrite,
+/// plus Linux DMA-BUF export) is enabled. Unlike [`gpu_zero_copy_allowed`] — which also gates the long-proven
 /// staging-texture-direct-bind / `IOSurface` zero-copy shipped since early releases — this extra
 /// ring is OFF by default because it is new and has not been field-validated: every hardware
 /// decoder falls back automatically to the exact pre-existing staging CPU-readback path (used by

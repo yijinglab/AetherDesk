@@ -59,7 +59,7 @@
 - **常用调试环境变量**：
   - 编解码与零拷贝：`AETHER_HW_ENCODER=0`、`AETHER_HW_DECODER=0`、`AETHER_GPU_ZERO_COPY=0`、`AETHER_GPU_CSC=0`、`AETHER_NVENC=0`、`AETHER_AMF=0`、`AETHER_VPL=0`、`AETHER_CHROMA_FILTER=0`（Windows 主控端关闭色度滤波，仅在显卡驱动对色度做单点采样时才会启用该滤波）
   - 网络与渲染：`AETHER_FORCE_RELAY=1`、`AETHER_VSYNC=1`、`AETHER_VDD_FORCE=1`
-  - Windows 查看端渲染/解码后端（默认均为历史已验证稳定的路径，新路径需显式开启）：`AETHER_RENDER_BACKEND=d3d11`（默认 `wgpu`，可切换到新原生 D3D11 呈现器）、`AETHER_GPU_DECODE_RING=1`（默认关闭，开启 AMD AMF / NVIDIA NVDEC / Media Foundation DXVA 的 GPU-to-GPU 零拷贝解码环）
+  - 查看端渲染/解码后端（默认均为历史已验证稳定的路径，新路径需显式开启）：`AETHER_RENDER_BACKEND=d3d11`（默认 `wgpu`，可切换到新原生 D3D11 呈现器）、`AETHER_GPU_DECODE_RING=1`（默认关闭，开启 AMD AMF / NVIDIA NVDEC / Media Foundation DXVA 的 GPU-to-GPU 零拷贝解码环，以及 Linux 的 DMA-BUF 零拷贝解码）
 
 ## 快速获取构建产物与 CLI 用法
 
