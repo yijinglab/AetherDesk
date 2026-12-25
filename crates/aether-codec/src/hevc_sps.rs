@@ -24,6 +24,18 @@ pub struct HevcSpsVui {
 /// Both 3-byte and 4-byte start codes are accepted. Returns `None` when no SPS is present or the
 /// SPS cannot be parsed.
 pub fn parse_hevc_sps_vui(annexb: &[u8]) -> Option<HevcSpsVui> {
+    parse_sps_rbsp(find_sps_payload(annexb)?)
+}
+
+/// `CtbSizeY` (16, 32 or 64) from the first HEVC SPS NAL unit in an Annex-B byte stream.
+pub fn parse_hevc_sps_ctb_size(annexb: &[u8]) -> Option<u32> {
+    let mut r = RbspReader::from_ebsp(find_sps_payload(annexb)?);
+    let log2 = read_sps_head(&mut r)?.ctb_log2_size;
+    (4..=6).contains(&log2).then(|| 1 << log2)
+}
+
+/// Payload (after the two-byte NAL header) of the first SPS NAL unit.
+fn find_sps_payload(annexb: &[u8]) -> Option<&[u8]> {
     let mut i = 0usize;
     while i + 4 <= annexb.len() {
         let code_len = if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
@@ -55,23 +67,28 @@ pub fn parse_hevc_sps_vui(annexb: &[u8]) -> Option<HevcSpsVui> {
         }
         // HEVC NAL header is two bytes: forbidden_zero_bit(1), nal_unit_type(6), ...
         if nal_start + 2 <= nal_end && ((annexb[nal_start] >> 1) & 0x3F) == 33 {
-            return parse_sps_rbsp(&annexb[nal_start + 2..nal_end]);
+            return Some(&annexb[nal_start + 2..nal_end]);
         }
         i = nal_end;
     }
     None
 }
 
-fn parse_sps_rbsp(sps_payload: &[u8]) -> Option<HevcSpsVui> {
-    let mut r = RbspReader::from_ebsp(sps_payload);
+/// The SPS fields up to and including the coding and transform block sizes.
+struct SpsHead {
+    chroma_format_idc: u32,
+    log2_max_pic_order_cnt_lsb_minus4: u32,
+    ctb_log2_size: u32,
+}
 
+fn read_sps_head(r: &mut RbspReader) -> Option<SpsHead> {
     r.skip_bits(4)?; // sps_video_parameter_set_id
     let max_sub_layers_minus1 = r.read_bits(3)?;
     if max_sub_layers_minus1 > 6 {
         return None;
     }
     r.skip_bits(1)?; // sps_temporal_id_nesting_flag
-    skip_profile_tier_level(&mut r, true, max_sub_layers_minus1)?;
+    skip_profile_tier_level(r, true, max_sub_layers_minus1)?;
 
     r.read_ue()?; // sps_seq_parameter_set_id
     let chroma_format_idc = r.read_ue()?;
@@ -106,15 +123,31 @@ fn parse_sps_rbsp(sps_payload: &[u8]) -> Option<HevcSpsVui> {
         r.read_ue()?; // sps_max_num_reorder_pics
         r.read_ue()?; // sps_max_latency_increase_plus1
     }
-    for _ in 0..6 {
-        // log2_min_luma_coding_block_size_minus3,
-        // log2_diff_max_min_luma_coding_block_size,
+    let log2_min_cb_size_minus3 = r.read_ue()?;
+    let log2_diff_max_min_cb_size = r.read_ue()?;
+    for _ in 0..4 {
         // log2_min_luma_transform_block_size_minus3,
         // log2_diff_max_min_luma_transform_block_size,
         // max_transform_hierarchy_depth_inter,
         // max_transform_hierarchy_depth_intra
         r.read_ue()?;
     }
+    Some(SpsHead {
+        chroma_format_idc,
+        log2_max_pic_order_cnt_lsb_minus4,
+        ctb_log2_size: log2_min_cb_size_minus3
+            .saturating_add(log2_diff_max_min_cb_size)
+            .saturating_add(3),
+    })
+}
+
+fn parse_sps_rbsp(sps_payload: &[u8]) -> Option<HevcSpsVui> {
+    let mut r = RbspReader::from_ebsp(sps_payload);
+    let SpsHead {
+        chroma_format_idc,
+        log2_max_pic_order_cnt_lsb_minus4,
+        ..
+    } = read_sps_head(&mut r)?;
     if r.read_bit()? == 1 {
         // scaling_list_enabled_flag
         if r.read_bit()? == 1 {
@@ -568,7 +601,9 @@ mod tests {
             w.ue(0); // sps_max_num_reorder_pics
             w.ue(0); // sps_max_latency_increase_plus1
         }
-        for _ in 0..6 {
+        w.ue(0); // log2_min_luma_coding_block_size_minus3 -> 8px
+        w.ue(2); // log2_diff_max_min_luma_coding_block_size -> 32px CTB
+        for _ in 0..4 {
             w.ue(0);
         }
 
@@ -657,6 +692,15 @@ mod tests {
         assert_eq!(info.chroma_format_idc, 3);
         assert_eq!(info.video_full_range_flag, Some(true));
         assert_eq!(info.matrix_coeffs, Some(9));
+    }
+
+    #[test]
+    fn reads_the_coding_tree_block_size() {
+        for complex in [false, true] {
+            let sps = build_sps(false, 1, 1, complex);
+            assert_eq!(parse_hevc_sps_ctb_size(&annexb_sps(&sps)), Some(32));
+        }
+        assert_eq!(parse_hevc_sps_ctb_size(&[]), None);
     }
 
     #[test]

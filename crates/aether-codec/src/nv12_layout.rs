@@ -75,6 +75,24 @@ pub const fn align_amf_decode_pool_dims(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Height to initialise AMD's AMF decoder with, given the stream's coding block size (HEVC CTB
+/// or AV1 superblock).
+///
+/// AMF sizes its NV12 surfaces from the `Init` height, padded only to 16 rows, while the video
+/// engine writes whole blocks. A 3840x2160 picture in 32x32 CTUs writes 2176 luma rows into a
+/// 2160-row surface; the last 16 land on the chroma plane and show as a green band across the top
+/// 32 pixels. Heights that the 16-row padding already covers are returned unchanged.
+#[inline]
+pub const fn amf_decode_surface_height(height: u32, block: u32) -> u32 {
+    let row_padded = height.saturating_add(15) / 16 * 16;
+    let block_padded = height.saturating_add(block - 1) / block * block;
+    if block_padded > row_padded {
+        block_padded
+    } else {
+        height
+    }
+}
+
 /// Infers the true vertical Luma row pitch (`VPitch`, i.e. row index where the interleaved `UV`
 /// plane starts) of a mapped 1:1 `D3D11_USAGE_STAGING` `DXGI_FORMAT_NV12` subresource ONLY when
 /// `D3D11_MAPPED_SUBRESOURCE.DepthPitch` explicitly proves WDDM mapped `implied_rows * 3 / 2 * pitch`
@@ -403,6 +421,33 @@ mod tests {
         assert_eq!(align_coded_decode_dims(false, 1536, 880), (1536, 880));
         assert_eq!(align_coded_decode_dims(false, 1920, 1080), (1920, 1088));
         assert_eq!(align_coded_decode_dims(false, 3840, 2160), (3840, 2160));
+    }
+
+    #[test]
+    fn test_amf_decode_surface_height_covers_coding_blocks_the_16_row_padding_misses() {
+        // (stream height, coding block size, Init height)
+        for (h, block, exp) in [
+            // 4K in NVENC's 32x32 CTUs or in 64x64 blocks: 2176 rows are written.
+            (2160, 32, 2176),
+            (2160, 64, 2176),
+            (720, 32, 736),
+            (1200, 64, 1216),
+            (1440, 64, 1472),
+            // Already covered by the 16-row padding: left exactly as announced.
+            (1080, 32, 1080),
+            (1080, 64, 1080),
+            (1440, 32, 1440),
+            (1600, 64, 1600),
+            // H.264 macroblocks never need more than the 16-row padding.
+            (2160, 16, 2160),
+            (1080, 16, 1080),
+        ] {
+            assert_eq!(
+                amf_decode_surface_height(h, block),
+                exp,
+                "height {h} with {block}px blocks"
+            );
+        }
     }
 
     #[test]

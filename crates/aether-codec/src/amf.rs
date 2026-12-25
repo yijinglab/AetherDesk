@@ -10,9 +10,11 @@ use crate::amf_ffi::{
     AMF_VARIANT_INT64, AMF_VARIANT_SIZE,
 };
 use crate::nv12_layout::{
-    align_coded_decode_dims, count_leading_zero_uv_rows, infer_nv12_surface_rows,
-    is_nv12_zero_poisoned, plan_nv12_copy, repair_shifted_uv_plane_in_place,
+    align_coded_decode_dims, amf_decode_surface_height, count_leading_zero_uv_rows,
+    infer_nv12_surface_rows, is_nv12_zero_poisoned, plan_nv12_copy,
+    repair_shifted_uv_plane_in_place,
 };
+use crate::hevc_sps::parse_hevc_sps_ctb_size;
 use crate::rate_plan::single_frame_vbv_bits;
 use crate::{copy_strided_plane_into, ChromaMode, ChromaSiting, DecodedYuvPlanes, VideoCodec};
 use std::collections::VecDeque;
@@ -1403,6 +1405,8 @@ pub struct AmfDecoder {
     codec: VideoCodec,
     initialized_dims: (u32, u32),
     stream_dims: (u32, u32),
+    /// Cleared when AMF objects to an `Init` taller than the stream; see [`Self::surface_height`].
+    pad_surfaces: bool,
     cached_extradata: Vec<u8>,
     pts_counter: i64,
     frames_decoded: u64,
@@ -1563,6 +1567,7 @@ impl AmfDecoder {
                 codec,
                 initialized_dims: (0, 0),
                 stream_dims: (0, 0),
+                pad_surfaces: true,
                 cached_extradata: Vec::new(),
                 pts_counter: 0,
                 frames_decoded: 0,
@@ -1654,26 +1659,45 @@ impl AmfDecoder {
         let _ = ((*(*ebuf).pVtbl).Release)(ebuf);
     }
 
+    /// Height to `Init`/`ReInit` the decoder with for a `height`-row stream, so that its surfaces
+    /// hold every coding block the hardware writes. The HEVC block size comes from the stream:
+    /// NVENC codes 32x32 CTUs, AMF and oneVPL 64x64.
+    fn surface_height(&self, height: u32) -> u32 {
+        if !self.pad_surfaces {
+            return height;
+        }
+        let block = match self.codec {
+            VideoCodec::Hevc => parse_hevc_sps_ctb_size(&self.cached_extradata).unwrap_or(64),
+            VideoCodec::Av1 => 64,
+            VideoCodec::H264 => 16,
+        };
+        amf_decode_surface_height(height, block)
+    }
+
     unsafe fn init_component_with_dims(
         context: *mut AMFContext,
         dec: *mut AMFComponent,
         codec: VideoCodec,
         width: u32,
         height: u32,
+        surface_height: u32,
         extradata: &[u8],
     ) -> Result<(u32, u32), String> {
         Self::attach_extradata(context, dec, extradata);
-        // Pass exact unpadded stream dimensions first (matching FFmpeg `amfdec.c:199` and AMD
-        // `BitStreamParserH265.cpp`: e.g. `1920x1080` / `3840x2160` rather than CTU-padded
-        // `1920x1088` / `3840x2176`), so AMF's `CurrentSize` matches the SPS conformance window
-        // without firing `AMF_RESOLUTION_CHANGED (26)` loops on every IDR! Fall back to 32/16
-        // alignment only if a driver rejects unaligned `Init`.
+        // Try the stream's own dimensions (matching FFmpeg `amfdec.c:199`: `1920x1080` rather than
+        // `1920x1088`, so AMF's `CurrentSize` matches the SPS conformance window), except where
+        // they would leave the decoder's surfaces too short for the coded blocks. Fall back to
+        // 32/16 alignment if a driver rejects both.
         let (aligned_w, aligned_h) = Self::align_coded_dims(codec, width, height);
-        let candidates = [(width, height), (aligned_w, aligned_h)];
+        let candidates = [
+            (width, surface_height),
+            (width, height),
+            (aligned_w, aligned_h),
+        ];
         let mut first_rc = AMF_OK;
         for (idx, (cw, ch)) in candidates.into_iter().enumerate() {
-            if idx == 1 && (cw, ch) == candidates[0] {
-                break;
+            if candidates[..idx].contains(&(cw, ch)) {
+                continue;
             }
             let rc = ((*(*dec).pVtbl).Init)(dec, AMF_SURFACE_NV12, cw as i32, ch as i32);
             if rc == AMF_OK {
@@ -1722,6 +1746,7 @@ impl AmfDecoder {
             self.codec,
             width,
             height,
+            self.surface_height(height),
             &self.cached_extradata,
         ) {
             Ok(dims) => dims,
@@ -1810,7 +1835,19 @@ impl AmfDecoder {
                 }
             }
         }
-        let (cw, ch) = self.query_reported_current_dims(req_w, req_h);
+        // AMF raises this when it will not keep a decoder initialised taller than the stream. Stop
+        // padding for this instance, otherwise the retry below would be rejected the same way.
+        if self.initialized_dims.1 > self.stream_dims.1 {
+            tracing::warn!(
+                "AMF {} decoder rejected a {}-row surface for a {}-row stream",
+                self.codec.label(),
+                self.initialized_dims.1,
+                self.stream_dims.1
+            );
+            self.pad_surfaces = false;
+        }
+        let (cw, reported_h) = self.query_reported_current_dims(req_w, req_h);
+        let ch = self.surface_height(reported_h);
         let can_reinit_in_place = !self.decoder.is_null()
             && self.initialized_dims != (0, 0)
             && cw <= self.initialized_dims.0
@@ -1832,7 +1869,7 @@ impl AmfDecoder {
                 return Ok(());
             }
         }
-        self.recreate_and_init(cw, ch)?;
+        self.recreate_and_init(cw, reported_h)?;
         self.stream_dims = (req_w, req_h);
         Ok(())
     }
@@ -1852,6 +1889,7 @@ impl AmfDecoder {
                     self.codec,
                     width,
                     height,
+                    self.surface_height(height),
                     &self.cached_extradata,
                 ) {
                     Ok(actual_dims) => {
