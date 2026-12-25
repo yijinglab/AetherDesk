@@ -2673,7 +2673,7 @@ mod tests {
 
     #[test]
     fn test_mirror_download_candidates_defaults_to_github_first() {
-        let canonical = canonical_asset_url("v0.2.169", GITHUB_RELEASE_ASSET_NAME);
+        let canonical = canonical_asset_url("v0.2.170", GITHUB_RELEASE_ASSET_NAME);
         let candidates = mirror_download_candidates(&canonical);
         assert_eq!(candidates[0].0, "GitHub 官方源");
         assert_eq!(candidates[0].1, canonical);
