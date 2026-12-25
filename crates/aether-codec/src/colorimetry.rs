@@ -378,9 +378,114 @@ fn parse_h264_sps_rbsp_vui(sps_payload: &[u8]) -> Option<CicpColorimetry> {
     })
 }
 
+/// Size of the stripe image used to detect a GPU colour conversion that point-samples chroma.
+pub const CHROMA_ALIAS_PROBE_W: usize = 256;
+pub const CHROMA_ALIAS_PROBE_H: usize = 64;
+
+const ALIAS_EVEN_BGRA: [u8; 4] = [200, 120, 110, 255];
+const ALIAS_ODD_BGRA: [u8; 4] = [50, 140, 120, 255];
+
+/// Four 64-column bands: flat "even" colour, flat "odd" colour, 1 px vertical stripes of both,
+/// 1 px horizontal stripes of both.
+pub fn synth_chroma_alias_bgra() -> Vec<u8> {
+    let mut out = Vec::with_capacity(CHROMA_ALIAS_PROBE_W * CHROMA_ALIAS_PROBE_H * 4);
+    for y in 0..CHROMA_ALIAS_PROBE_H {
+        for x in 0..CHROMA_ALIAS_PROBE_W {
+            let even = match x / 64 {
+                0 => true,
+                1 => false,
+                2 => x % 2 == 0,
+                _ => y % 2 == 0,
+            };
+            out.extend_from_slice(if even {
+                &ALIAS_EVEN_BGRA
+            } else {
+                &ALIAS_ODD_BGRA
+            });
+        }
+    }
+    out
+}
+
+/// Share of the even column (first value) and even row (second value) in the chroma of 1 px
+/// stripes, measured on the NV12 UV plane converted from [`synth_chroma_alias_bgra`]. A filtering
+/// converter gives about 0.5; one that picks a single pixel gives about 1.0 or 0.0.
+pub fn chroma_alias_weights(uv: &[u8]) -> Option<(f32, f32)> {
+    let w = CHROMA_ALIAS_PROBE_W;
+    if uv.len() < w * CHROMA_ALIAS_PROBE_H / 2 {
+        return None;
+    }
+    // Mean Cb of a block well inside one band (chroma sample coordinates).
+    let mean_cb = |band: usize| {
+        let mut sum = 0u32;
+        let mut n = 0u32;
+        for row in 8..24 {
+            for col in band * 32 + 8..band * 32 + 24 {
+                sum += u32::from(uv[row * w + 2 * col]);
+                n += 1;
+            }
+        }
+        sum as f32 / n as f32
+    };
+    let (even, odd) = (mean_cb(0), mean_cb(1));
+    if (even - odd).abs() < 16.0 {
+        return None;
+    }
+    let weight = |v: f32| (v - odd) / (even - odd);
+    Some((weight(mean_cb(2)), weight(mean_cb(3))))
+}
+
+/// True when either axis takes a single source pixel instead of filtering.
+pub fn chroma_is_aliased((x, y): (f32, f32)) -> bool {
+    !(0.15..=0.85).contains(&x) || !(0.15..=0.85).contains(&y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// UV plane a converter would produce from the alias probe when the even column/row of each
+    /// 2x2 block has weight `h`/`v`.
+    fn alias_probe_uv(h: f32, v: f32) -> Vec<u8> {
+        let bgra = synth_chroma_alias_bgra();
+        let (w, height) = (CHROMA_ALIAS_PROBE_W, CHROMA_ALIAS_PROBE_H);
+        let cb = |x: usize, y: usize| {
+            let p = &bgra[(y * w + x) * 4..];
+            let (b, g, r) = (f32::from(p[0]), f32::from(p[1]), f32::from(p[2]));
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            128.0 + 224.0 / 255.0 * (b - luma) / 1.8556
+        };
+        let mut uv = vec![128u8; w * height / 2];
+        for j in 0..height / 2 {
+            for k in 0..w / 2 {
+                let row = |y: usize| h * cb(2 * k, y) + (1.0 - h) * cb(2 * k + 1, y);
+                uv[j * w + 2 * k] = (v * row(2 * j) + (1.0 - v) * row(2 * j + 1)).round() as u8;
+            }
+        }
+        uv
+    }
+
+    #[test]
+    fn chroma_alias_probe_tells_point_sampling_from_filtering() {
+        for (h, v, aliased) in [
+            (0.5, 0.5, false),  // 2x2 box
+            (0.75, 0.5, false), // weighted filter
+            (1.0, 0.5, true),   // point-sampled column (measured on an RX 480 VideoProcessor)
+            (0.0, 0.5, true),
+            (0.5, 1.0, true),
+        ] {
+            let weights = chroma_alias_weights(&alias_probe_uv(h, v)).expect("measurable");
+            assert!(
+                (weights.0 - h).abs() < 0.03 && (weights.1 - v).abs() < 0.03,
+                "h={h} v={v} measured {weights:?}"
+            );
+            assert_eq!(chroma_is_aliased(weights), aliased, "h={h} v={v}");
+        }
+        assert_eq!(
+            chroma_alias_weights(&vec![128u8; CHROMA_ALIAS_PROBE_W * CHROMA_ALIAS_PROBE_H / 2]),
+            None
+        );
+    }
 
     #[test]
     fn sdr_white_level_conversion_matches_windows_80nit_units() {

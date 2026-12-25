@@ -57,7 +57,7 @@
   - **文件夹递归传输与断点续传**：远程文件抽屉默认显示「此电脑（所有盘符 / 挂载点）」，支持拖拽上传、整目录递归上传与下载，以及基于 `.aetherpart` + **BLAKE3 偏移校验**的断线自动续传（单文件上限 8 GiB）。
   - **分阶段性能 HUD 与一键诊断导出**：状态详情卡片实时展示传输路径（`LAN` / `P2P` / `P2P-v6` / `Relay` / `TcpTunnel` + 对端地址）、分阶段延迟、FPS、码率、丢包率与编解码器；控制菜单支持一键「导出诊断日志 (.zip)」（自动脱敏凭据与密钥，包含网关 UPnP/PCP/NAT-PMP 租约摘要）。
 - **常用调试环境变量**：
-  - 编解码与零拷贝：`AETHER_HW_ENCODER=0`、`AETHER_HW_DECODER=0`、`AETHER_GPU_ZERO_COPY=0`、`AETHER_GPU_CSC=0`、`AETHER_NVENC=0`、`AETHER_AMF=0`、`AETHER_VPL=0`
+  - 编解码与零拷贝：`AETHER_HW_ENCODER=0`、`AETHER_HW_DECODER=0`、`AETHER_GPU_ZERO_COPY=0`、`AETHER_GPU_CSC=0`、`AETHER_NVENC=0`、`AETHER_AMF=0`、`AETHER_VPL=0`、`AETHER_CHROMA_FILTER=0`（Windows 主控端关闭色度滤波，仅在显卡驱动对色度做单点采样时才会启用该滤波）
   - 网络与渲染：`AETHER_FORCE_RELAY=1`、`AETHER_VSYNC=1`、`AETHER_VDD_FORCE=1`
   - Windows 查看端渲染/解码后端（默认均为历史已验证稳定的路径，新路径需显式开启）：`AETHER_RENDER_BACKEND=d3d11`（默认 `wgpu`，可切换到新原生 D3D11 呈现器）、`AETHER_GPU_DECODE_RING=1`（默认关闭，开启 AMD AMF / NVIDIA NVDEC / Media Foundation DXVA 的 GPU-to-GPU 零拷贝解码环）
 

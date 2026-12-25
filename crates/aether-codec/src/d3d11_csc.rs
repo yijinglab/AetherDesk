@@ -4,10 +4,12 @@
 //! `BGRA` surface never crosses the PCIe bus to CPU memory. Outputs into a 4-surface `NV12`
 //! VRAM ring pool (`BT.709` studio range `16..235`) that can be wrapped directly by
 //! `MFCreateDXGISurfaceBuffer` and fed to a hardware H.264 encoder MFT on the same adapter.
+//! Drivers whose VideoProcessor point-samples chroma get a shader pass that rewrites the UV
+//! plane with a filtered one.
 
 use std::{collections::HashMap, ffi::c_void, mem::ManuallyDrop, sync::OnceLock};
 
-use crate::ChromaSiting;
+use crate::{colorimetry, ChromaSiting};
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
     Win32::{
@@ -16,16 +18,20 @@ use windows::{
             Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             Direct3D11::{
                 ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource,
+                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
                 ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
                 ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
                 ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DECODER, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BUFFER_DESC,
-                D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_SUBRESOURCE_DATA,
-                D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_MAP_WRITE_DISCARD, D3D11_RENDER_TARGET_VIEW_DESC,
+                D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D,
+                D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_RTV,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
                 D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -40,7 +46,8 @@ use windows::{
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
                     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_RATIONAL,
+                    DXGI_SAMPLE_DESC,
                 },
                 IDXGIDevice,
             },
@@ -109,9 +116,13 @@ fn load_d3d_compile() -> Option<D3DCompileFn> {
     })
 }
 
-unsafe fn compile_hlsl_bytecode(entry: &[u8], target: &[u8]) -> Result<Vec<u8>, String> {
+unsafe fn compile_hlsl_bytecode(
+    source: &str,
+    entry: &[u8],
+    target: &[u8],
+) -> Result<Vec<u8>, String> {
     let compile_fn = load_d3d_compile().ok_or_else(|| "d3dcompiler_47.dll unavailable".to_string())?;
-    let src = crate::colorimetry::HDR_TO_SDR_HLSL.as_bytes();
+    let src = source.as_bytes();
     let mut code_blob: *mut c_void = std::ptr::null_mut();
     let mut err_blob: *mut c_void = std::ptr::null_mut();
     const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
@@ -174,8 +185,9 @@ struct HdrTonemapPass {
 
 impl HdrTonemapPass {
     unsafe fn new(device: &ID3D11Device) -> Result<Self, String> {
-        let vs_bc = compile_hlsl_bytecode(b"vs_main\0", b"vs_5_0\0")?;
-        let ps_bc = compile_hlsl_bytecode(b"ps_main\0", b"ps_5_0\0")?;
+        let hlsl = colorimetry::HDR_TO_SDR_HLSL;
+        let vs_bc = compile_hlsl_bytecode(hlsl, b"vs_main\0", b"vs_5_0\0")?;
+        let ps_bc = compile_hlsl_bytecode(hlsl, b"ps_main\0", b"ps_5_0\0")?;
         let mut vs: Option<ID3D11VertexShader> = None;
         device
             .CreateVertexShader(&vs_bc, None, Some(&mut vs))
@@ -326,6 +338,170 @@ impl HdrTonemapPass {
     }
 }
 
+/// Left-sited 4:2:0 chroma (`[1 2 1]/4` across, `[1 1]/2` down) in the BT.709 studio range of the
+/// VideoProcessor's luma, rendered into the NV12 UV plane.
+const CHROMA_LEFT_HLSL: &str = r#"
+Texture2D<float4> src : register(t0);
+SamplerState linear_clamp : register(s0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs_main(uint vid : SV_VertexID) {
+    float2 p = float2((vid << 1u) & 2u, vid & 2u);
+    VsOut o;
+    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    o.uv = p;
+    return o;
+}
+
+float2 ps_main(VsOut i) : SV_Target {
+    // One chroma texel spans two output pixels, so these two bilinear taps, half a chroma texel
+    // apart and the first on the texel's left edge, cover luma columns 2k-1, 2k and 2k+1.
+    float half_texel = 0.5 * ddx(i.uv.x);
+    float3 c = 0.5 * (src.SampleLevel(linear_clamp, i.uv - float2(half_texel, 0.0), 0.0).rgb
+                    + src.SampleLevel(linear_clamp, i.uv, 0.0).rgb);
+    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
+    return (128.0 + 224.0 * float2((c.b - y) / 1.8556, (c.r - y) / 1.5748)) / 255.0;
+}
+"#;
+
+/// Overwrites the VideoProcessor's chroma for drivers whose RGB->NV12 conversion takes a single
+/// pixel per 2x2 block, which shows as coloured blotches and ragged edges on small text.
+struct ChromaFilterPass {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    srvs: HashMap<usize, (ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    uv_rtvs: HashMap<usize, (ID3D11Texture2D, ID3D11RenderTargetView)>,
+}
+
+impl ChromaFilterPass {
+    /// `nv12` is one of the output surfaces; creating its UV view here proves the driver can
+    /// render into the chroma plane before the pass is relied on.
+    unsafe fn new(device: &ID3D11Device, nv12: &ID3D11Texture2D) -> Result<Self, String> {
+        let vs_bc = compile_hlsl_bytecode(CHROMA_LEFT_HLSL, b"vs_main\0", b"vs_5_0\0")?;
+        let ps_bc = compile_hlsl_bytecode(CHROMA_LEFT_HLSL, b"ps_main\0", b"ps_5_0\0")?;
+        let mut vs: Option<ID3D11VertexShader> = None;
+        device
+            .CreateVertexShader(&vs_bc, None, Some(&mut vs))
+            .map_err(|e| format!("CreateVertexShader(chroma): {e}"))?;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(&ps_bc, None, Some(&mut ps))
+            .map_err(|e| format!("CreatePixelShader(chroma): {e}"))?;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MipLODBias: 0.0,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        device
+            .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+            .map_err(|e| format!("CreateSamplerState(chroma): {e}"))?;
+        let mut pass = Self {
+            vs: vs.ok_or("CreateVertexShader returned None")?,
+            ps: ps.ok_or("CreatePixelShader returned None")?,
+            sampler: sampler.ok_or("CreateSamplerState returned None")?,
+            srvs: HashMap::new(),
+            uv_rtvs: HashMap::new(),
+        };
+        pass.uv_rtv(device, nv12)?;
+        Ok(pass)
+    }
+
+    unsafe fn uv_rtv(
+        &mut self,
+        device: &ID3D11Device,
+        nv12: &ID3D11Texture2D,
+    ) -> Result<ID3D11RenderTargetView, String> {
+        let key = nv12.as_raw() as usize;
+        if let Some((_, rtv)) = self.uv_rtvs.get(&key) {
+            return Ok(rtv.clone());
+        }
+        let res: ID3D11Resource = nv12.cast().map_err(|e| format!("cast NV12: {e}"))?;
+        // An R8G8 view of an NV12 texture addresses its chroma plane.
+        let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8_UNORM,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+            },
+        };
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        device
+            .CreateRenderTargetView(&res, Some(&desc), Some(&mut rtv))
+            .map_err(|e| format!("CreateRenderTargetView(NV12 UV): {e}"))?;
+        let rtv = rtv.ok_or("CreateRenderTargetView(NV12 UV) returned None")?;
+        self.uv_rtvs.insert(key, (nv12.clone(), rtv.clone()));
+        Ok(rtv)
+    }
+
+    unsafe fn run(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        nv12: &ID3D11Texture2D,
+        (dst_w, dst_h): (u32, u32),
+    ) -> Result<(), String> {
+        let key = src.as_raw() as usize;
+        let srv = if let Some((_, cached)) = self.srvs.get(&key) {
+            cached.clone()
+        } else {
+            if self.srvs.len() >= 16 {
+                self.srvs.clear();
+            }
+            let res: ID3D11Resource = src.cast().map_err(|e| format!("cast source: {e}"))?;
+            let mut created: Option<ID3D11ShaderResourceView> = None;
+            device
+                .CreateShaderResourceView(&res, None, Some(&mut created))
+                .map_err(|e| format!("CreateShaderResourceView(chroma): {e}"))?;
+            let srv = created.ok_or("CreateShaderResourceView(chroma) returned None")?;
+            self.srvs.insert(key, (src.clone(), srv.clone()));
+            srv
+        };
+        let rtv = self.uv_rtv(device, nv12)?;
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: (dst_w / 2) as f32,
+            Height: (dst_h / 2) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let rtv_slice = [Some(rtv)];
+        let srv_slice = [Some(srv)];
+        let sampler_slice = [Some(self.sampler.clone())];
+        let no_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        let no_rtv: [Option<ID3D11RenderTargetView>; 1] = [None];
+        context.OMSetBlendState(None, None, 0xFFFF_FFFF);
+        context.RSSetState(None);
+        context.OMSetRenderTargets(Some(&rtv_slice), None);
+        context.RSSetViewports(Some(&[vp]));
+        context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context.IASetInputLayout(None);
+        context.VSSetShader(&self.vs, None);
+        context.PSSetShader(&self.ps, None);
+        context.PSSetSamplers(0, Some(&sampler_slice));
+        context.PSSetShaderResources(0, Some(&srv_slice));
+        context.Draw(3, 0);
+        context.PSSetShaderResources(0, Some(&no_srv));
+        context.OMSetRenderTargets(Some(&no_rtv), None);
+        Ok(())
+    }
+}
+
 struct D3d11LockGuard<'a>(Option<&'a ID3D11Multithread>);
 
 impl<'a> D3d11LockGuard<'a> {
@@ -364,9 +540,13 @@ pub(crate) struct D3d11VideoConverter {
     vendor_id: u32,
     preserve_exact_even_dims: bool,
     output_bgra: bool,
-    /// Result of the one-time chroma-siting self-test (`Unknown` when `output_bgra` is set or
-    /// the probe could not classify the driver). Never changes after construction.
+    /// Siting of the chroma this converter outputs: `Left` while the chroma filter pass runs,
+    /// otherwise `vp_chroma_siting`.
     chroma_siting: ChromaSiting,
+    /// One-time VideoProcessor self-test result (`Unknown` when `output_bgra` is set or the
+    /// probe could not classify the driver).
+    vp_chroma_siting: ChromaSiting,
+    chroma_pass: Option<ChromaFilterPass>,
     active_src_format: Option<DXGI_FORMAT>,
     nv12_pool: Vec<Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
     pool_cursor: usize,
@@ -560,13 +740,13 @@ impl D3d11VideoConverter {
                 *slot = Some((tex, out_view));
             }
 
-            // A1: one-time driver chroma-siting self-test. Only meaningful for NV12 output
-            // (output_bgra has no subsampled chroma). Failure is not fatal: Unknown keeps the
-            // renderer's historical center sampling, i.e. "can't measure = status quo".
-            let chroma_siting = if output_bgra {
-                ChromaSiting::Unknown
+            // A1: one-time driver chroma self-test. Only meaningful for NV12 output (output_bgra
+            // has no subsampled chroma). Failure is not fatal: Unknown keeps the renderer's
+            // historical center sampling, i.e. "can't measure = status quo".
+            let vp_chroma = if output_bgra {
+                VpChroma::default()
             } else {
-                Self::probe_chroma_siting_cached(
+                Self::probe_vp_chroma_cached(
                     device,
                     context,
                     &video_device,
@@ -575,6 +755,34 @@ impl D3d11VideoConverter {
                     adapter_luid,
                     driver_version,
                 )
+            };
+            let filter_disabled = std::env::var("AETHER_CHROMA_FILTER")
+                .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"));
+            let mut chroma_pass = None;
+            if !filter_disabled
+                && vp_chroma
+                    .alias_weights
+                    .is_some_and(colorimetry::chroma_is_aliased)
+            {
+                if let Some((first_nv12, _)) = nv12_pool[0].as_ref() {
+                    match ChromaFilterPass::new(device, first_nv12) {
+                        Ok(pass) => {
+                            tracing::info!(
+                                "VideoProcessor point-samples chroma (stripe weights {:?}); filtering chroma in a shader pass",
+                                vp_chroma.alias_weights
+                            );
+                            chroma_pass = Some(pass);
+                        }
+                        Err(err) => tracing::warn!(
+                            "chroma filter pass unavailable ({err}); keeping VideoProcessor chroma"
+                        ),
+                    }
+                }
+            }
+            let chroma_siting = if chroma_pass.is_some() {
+                ChromaSiting::Left
+            } else {
+                vp_chroma.siting
             };
             drop(_lock);
 
@@ -594,6 +802,8 @@ impl D3d11VideoConverter {
                 preserve_exact_even_dims,
                 output_bgra,
                 chroma_siting,
+                vp_chroma_siting: vp_chroma.siting,
+                chroma_pass,
                 active_src_format: None,
                 nv12_pool,
                 pool_cursor: 0,
@@ -614,8 +824,8 @@ impl D3d11VideoConverter {
         self.dst_dims
     }
 
-    /// Measured horizontal chroma siting of this VideoProcessor path (`Unknown` for BGRA output
-    /// or when the one-time self-test could not classify the driver).
+    /// Horizontal chroma siting of the output (`Unknown` for BGRA output or when the one-time
+    /// self-test could not classify the driver).
     pub fn chroma_siting(&self) -> ChromaSiting {
         self.chroma_siting
     }
@@ -879,6 +1089,25 @@ impl D3d11VideoConverter {
             let _ = ManuallyDrop::take(&mut streams[0].pInputSurface);
             blt_res.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
 
+            let same_size = (src_desc.Width, src_desc.Height) == self.src_dims;
+            let filtered = match self.chroma_pass.as_mut() {
+                Some(pass)
+                    if same_size
+                        && matches!(
+                            vp_src_fmt,
+                            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM
+                        ) =>
+                {
+                    pass.run(&self.device, &self.context, vp_src_tex, &out_tex, self.dst_dims)
+                }
+                _ => Ok(()),
+            };
+            if let Err(err) = filtered {
+                tracing::warn!("chroma filter pass failed ({err}); keeping VideoProcessor chroma");
+                self.chroma_pass = None;
+                self.chroma_siting = self.vp_chroma_siting;
+            }
+
             // All hardware encoders (Direct NVENC, Direct AMD AMF, Direct oneVPL, and MFT) run on
             // this exact `ID3D11DeviceContext`, so WDDM executes `CopyResource -> VideoProcessorBlt
             // -> Encode` in a single coalesced GPU command submission without an extra mid-frame
@@ -908,10 +1137,10 @@ impl D3d11VideoConverter {
         }
     }
 
-    /// Looks up (or measures once) the driver's horizontal chroma siting. The cache key is
+    /// Looks up (or measures once) how the driver subsamples chroma. The cache key is
     /// (adapter LUID, WDDM UMD driver version, output color space), so a driver update or a
     /// different adapter never reuses a stale measurement. The cache is process-local.
-    fn probe_chroma_siting_cached(
+    fn probe_vp_chroma_cached(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         video_device: &ID3D11VideoDevice,
@@ -919,7 +1148,7 @@ impl D3d11VideoConverter {
         vendor_id: u32,
         adapter_luid: LUID,
         driver_version: u64,
-    ) -> ChromaSiting {
+    ) -> VpChroma {
         let key = SitingCacheKey {
             luid_low: adapter_luid.LowPart,
             luid_high: adapter_luid.HighPart,
@@ -928,41 +1157,55 @@ impl D3d11VideoConverter {
         };
         let cache = SITING_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(map) = cache.lock() {
-            if let Some(siting) = map.get(&key) {
-                return *siting;
+            if let Some(found) = map.get(&key) {
+                return *found;
             }
         }
-        let Some(measurement) = (unsafe {
-            Self::probe_chroma_siting(device, context, video_device, video_context, vendor_id)
+        let convert = |pixels: &[u8]| unsafe {
+            Self::probe_vp_uv(device, context, video_device, video_context, vendor_id, pixels)
+        };
+        let Some(measurement) = convert(&synth_siting_test_bgra()).and_then(|uv| {
+            measure_chroma_siting_from_uv(&uv, SITING_PROBE_W as usize, SITING_PROBE_H as usize)
         }) else {
-            return ChromaSiting::Unknown;
+            return VpChroma::default();
+        };
+        let alias_weights = convert(&colorimetry::synth_chroma_alias_bgra())
+            .and_then(|uv| colorimetry::chroma_alias_weights(&uv));
+        let found = VpChroma {
+            siting: measurement.siting,
+            alias_weights,
         };
         if let Ok(mut map) = cache.lock() {
-            map.insert(key, measurement.siting);
+            map.insert(key, found);
         }
         tracing::info!(
-            "chroma siting self-test: luid={:08x}:{:08x} driver={:#x} p0_x={:.3} residual={:.2} -> {:?}",
+            "chroma siting self-test: luid={:08x}:{:08x} driver={:#x} p0_x={:.3} residual={:.2} -> {:?}, stripe weights {:?}",
             adapter_luid.LowPart,
             adapter_luid.HighPart as u32,
             driver_version,
             measurement.p0_x,
             measurement.residual,
-            measurement.siting
+            measurement.siting,
+            alias_weights
         );
-        measurement.siting
+        found
     }
 
-    /// Builds a 256x64 VideoProcessor with the same color-space settings as the main converter,
-    /// converts a synthetic chroma-gradient BGRA image to NV12, and fits the chroma sample
-    /// positions. Returns `None` when any D3D11 step fails; callers then keep `Unknown`.
-    unsafe fn probe_chroma_siting(
+    /// Runs a `SITING_PROBE_W x SITING_PROBE_H` BGRA image through a VideoProcessor with the same
+    /// color-space settings as the main converter and returns the NV12 UV plane. Returns `None`
+    /// when any D3D11 step fails; callers then keep `Unknown`.
+    unsafe fn probe_vp_uv(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         video_device: &ID3D11VideoDevice,
         video_context: &ID3D11VideoContext,
         vendor_id: u32,
-    ) -> Option<SitingMeasurement> {
+        pixels: &[u8],
+    ) -> Option<Vec<u8>> {
         let (w, h) = (SITING_PROBE_W, SITING_PROBE_H);
+        if pixels.len() != (w * h * 4) as usize {
+            return None;
+        }
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
@@ -1020,7 +1263,6 @@ impl D3d11VideoConverter {
         video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&rect));
         video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&rect));
 
-        let pixels = synth_siting_test_bgra();
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -1093,8 +1335,7 @@ impl D3d11VideoConverter {
             &mut nv12,
         )
         .ok()?;
-        let uv = nv12.get(w as usize * h as usize..)?.to_vec();
-        measure_chroma_siting_from_uv(&uv, w as usize, h as usize)
+        Some(nv12.get(w as usize * h as usize..)?.to_vec())
     }
 }
 
@@ -1196,8 +1437,21 @@ struct SitingCacheKey {
     output_color_space: i32,
 }
 
-static SITING_CACHE: OnceLock<std::sync::Mutex<HashMap<SitingCacheKey, ChromaSiting>>> =
+/// What the one-time probe learned about this driver's RGB->NV12 chroma.
+#[derive(Debug, Clone, Copy, Default)]
+struct VpChroma {
+    siting: ChromaSiting,
+    /// Even column/row weights on 1 px stripes (`None` when not measured).
+    alias_weights: Option<(f32, f32)>,
+}
+
+static SITING_CACHE: OnceLock<std::sync::Mutex<HashMap<SitingCacheKey, VpChroma>>> =
     OnceLock::new();
+
+const _: () = assert!(
+    colorimetry::CHROMA_ALIAS_PROBE_W == SITING_PROBE_W as usize
+        && colorimetry::CHROMA_ALIAS_PROBE_H == SITING_PROBE_H as usize
+);
 
 #[derive(Debug, Clone, Copy)]
 struct SitingMeasurement {
