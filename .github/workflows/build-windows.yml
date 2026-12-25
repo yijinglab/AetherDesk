@@ -219,7 +219,8 @@ jobs:
             -p aether-vdd \
             -p aether-input \
             -p aether-render \
-            -p aether-desktop 2>&1 | tee test_linux_desktop.log; then
+            -p aether-desktop \
+            -p aether-viewer 2>&1 | tee test_linux_desktop.log; then
             ERR_MSG=$(python3 -c 'import re, sys; raw = re.sub(r"\x1b\[[0-9;]*m", "", open("test_linux_desktop.log", errors="replace").read()); lines = raw.splitlines(); hits = [i for i, l in enumerate(lines) if re.search(r"failures:|test result: FAILED|panicked at|error\[|error:", l)]; out = "\n".join(lines[max(0, hits[0]-2):min(len(lines), hits[-1]+15)]) if hits else "\n".join(lines[-80:]); out = "\n".join(out.splitlines()[-120:]); print(out.replace("\r","").replace("%","%25").replace("\n","%0A"), end="")')
             echo "::error title=LinuxUnitTestDiagnostic::${ERR_MSG}"
             exit 1
