@@ -424,6 +424,8 @@ pub struct MacDisplayInfo {
 /// Hardware-safe stream output ceiling matching `aether_codec::MAX_STREAM_DIMS` (H.264 L5.1 / HEVC
 /// hardware compatibility across Intel & Apple Silicon VideoToolbox and cross-platform decoders).
 const MAX_MAC_CAPTURE_DIMS: (u32, u32) = (4096, 2304);
+/// Frame interval of the CoreGraphics fallback (30 FPS).
+const CG_FALLBACK_INTERVAL: Duration = Duration::from_millis(33);
 
 unsafe fn query_display_geometry(id: CGDirectDisplayID) -> (u32, u32, CGRect) {
     let bounds = CGDisplayBounds(id);
@@ -575,6 +577,8 @@ unsafe fn nserror_description(err: *mut Object) -> String {
     format!("NSError code={code}")
 }
 
+/// Samples 1 pixel in 256, for the SCStream silent-freeze probe only. It misses most small edits
+/// (a typed character, a caret), so never use it to decide that a frame can be dropped.
 fn fast_bgra_hash(bgra: &[u8]) -> u64 {
     let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
     for chunk in bgra.chunks_exact(256).step_by(8) {
@@ -584,6 +588,15 @@ fn fast_bgra_hash(bgra: &[u8]) -> u64 {
         h = h.rotate_left(7) ^ v;
     }
     h
+}
+
+/// Logs a CoreGraphics / WindowServer call that blocked: they run on the Host's capture thread and
+/// have no timeout of their own.
+fn warn_if_blocked(call: &str, started: Instant) {
+    let blocked = started.elapsed();
+    if blocked >= Duration::from_secs(1) {
+        tracing::warn!("macOS {call} blocked for {} ms", blocked.as_millis());
+    }
 }
 
 /// Runtime-resolved `CGDisplayCreateImage` fallback/initial-frame seeder. Using `dlsym` avoids
@@ -611,7 +624,9 @@ fn capture_display_cg_image(
     let create_fn = func?;
 
     unsafe {
+        let started = Instant::now();
         let img = create_fn(display_id);
+        warn_if_blocked("CGDisplayCreateImage", started);
         if img.is_null() {
             return None;
         }
@@ -644,6 +659,7 @@ fn capture_display_cg_image(
             CGImageRelease(img);
             return None;
         }
+        let started = Instant::now();
         CGContextDrawImage(
             ctx,
             CGRect {
@@ -655,6 +671,7 @@ fn capture_display_cg_image(
             },
             img,
         );
+        warn_if_blocked("CGContextDrawImage", started);
         CGContextRelease(ctx);
         CGImageRelease(img);
         Some(CapturedDesktopFrame {
@@ -1767,7 +1784,9 @@ pub struct MacCapturer {
     last_stall_probe_frame_count: u64,
     cg_fallback_active: bool,
     last_cg_poll_at: Instant,
-    last_cg_hash: Option<u64>,
+    /// Last frame the CoreGraphics fallback delivered. Compared byte for byte: a sampled hash only
+    /// ever read every 32nd column, so typing and caret blinks often never reached the Viewer.
+    last_cg_frame: Option<Bytes>,
     reacquire_gen: u64,
     started_at: Instant,
     last_mode_check_at: Instant,
@@ -1853,7 +1872,7 @@ impl MacCapturer {
             last_stall_probe_frame_count: 0,
             cg_fallback_active,
             last_cg_poll_at: now - Duration::from_secs(1),
-            last_cg_hash: None,
+            last_cg_frame: None,
             reacquire_gen: 1,
             started_at: now,
             last_mode_check_at: now,
@@ -1939,7 +1958,9 @@ impl MacCapturer {
             return;
         }
         self.last_mode_check_at = Instant::now();
+        let started = Instant::now();
         let (new_w, new_h, new_bounds) = unsafe { query_display_geometry(self.display.id) };
+        warn_if_blocked("display geometry query", started);
         let bounds_changed = (new_bounds.origin.x - self.display.bounds.origin.x).abs() > 0.5
             || (new_bounds.origin.y - self.display.bounds.origin.y).abs() > 0.5
             || (new_bounds.size.width - self.display.bounds.size.width).abs() > 0.5
@@ -2035,7 +2056,7 @@ impl MacCapturer {
         self.last_stall_probe_hash = None;
         self.last_stall_probe_frame_count = 0;
         self.cg_fallback_active = cg_fb;
-        self.last_cg_hash = None;
+        self.last_cg_frame = None;
         self.reacquire_gen = self.reacquire_gen.wrapping_add(1);
         Ok(())
     }
@@ -2112,7 +2133,6 @@ impl MacCapturer {
                     capture_display_cg_image(self.display.id, self.target_max.0, self.target_max.1)
                 {
                     seed.timestamp_us = self.started_at.elapsed().as_micros() as u64;
-                    self.last_cg_hash = Some(fast_bgra_hash(&seed.bgra_bytes));
                     tracing::info!(
                         "macOS seeded initial frame via CoreGraphics ({}x{}, native {}x{}) while SCStream warms up",
                         seed.width,
@@ -2155,7 +2175,6 @@ impl MacCapturer {
                         self.last_stall_probe_hash = Some(h);
                     } else if self.last_stall_probe_hash != Some(h) {
                         self.last_stall_probe_hash = Some(h);
-                        self.last_cg_hash = Some(h);
                         self.restart_sc_video_or_fallback(
                             "silent 0 FPS freeze detected (desktop changed while SCStream emitted 0 frames)",
                         );
@@ -2173,25 +2192,30 @@ impl MacCapturer {
         let mut frame = if self.cg_fallback_active {
             if let Some(queued) = self.slot.try_take() {
                 self.last_cg_poll_at = Instant::now();
-                self.last_cg_hash = Some(fast_bgra_hash(&queued.bgra_bytes));
+                self.last_cg_frame = Some(queued.bgra_bytes.clone());
                 Some(queued)
-            } else if self.last_cg_poll_at.elapsed() >= Duration::from_millis(33) {
-                self.last_cg_poll_at = Instant::now();
-                let cg_max_w = self.target_max.0.min(MAX_MAC_CAPTURE_DIMS.0);
-                let cg_max_h = self.target_max.1.min(MAX_MAC_CAPTURE_DIMS.1);
-                if let Some(img) = capture_display_cg_image(self.display.id, cg_max_w, cg_max_h) {
-                    let h = fast_bgra_hash(&img.bgra_bytes);
-                    if self.last_cg_hash != Some(h) {
-                        self.last_cg_hash = Some(h);
-                        Some(img)
-                    } else {
-                        None
+            } else {
+                // Nothing signals a new CoreGraphics frame, so wait for the next 30 FPS slot here
+                // (within `timeout_ms`); returning at once made the caller spin a whole core.
+                let until_due = CG_FALLBACK_INTERVAL.saturating_sub(self.last_cg_poll_at.elapsed());
+                let wait = until_due.min(Duration::from_millis(u64::from(timeout_ms)));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                if self.last_cg_poll_at.elapsed() >= CG_FALLBACK_INTERVAL {
+                    self.last_cg_poll_at = Instant::now();
+                    let cg_max_w = self.target_max.0.min(MAX_MAC_CAPTURE_DIMS.0);
+                    let cg_max_h = self.target_max.1.min(MAX_MAC_CAPTURE_DIMS.1);
+                    match capture_display_cg_image(self.display.id, cg_max_w, cg_max_h) {
+                        Some(img) if self.last_cg_frame.as_ref() != Some(&img.bgra_bytes) => {
+                            self.last_cg_frame = Some(img.bgra_bytes.clone());
+                            Some(img)
+                        }
+                        _ => None,
                     }
                 } else {
                     None
                 }
-            } else {
-                None
             }
         } else if timeout_ms == 0 {
             self.slot.try_take()
@@ -2216,7 +2240,9 @@ impl MacCapturer {
 
     fn sample_cursor(&mut self) -> Option<CursorUpdate> {
         unsafe {
+            let started = Instant::now();
             let ev = CGEventCreate(ptr::null());
+            warn_if_blocked("CGEventCreate", started);
             if ev.is_null() {
                 return None;
             }
