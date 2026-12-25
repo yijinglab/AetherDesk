@@ -286,6 +286,70 @@ fn preferred_export_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Size-capped append log: the service-launched Host has no console, so without it a session
+/// leaves no record. The previous file is kept once as `*.old`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct CappedLog {
+    path: PathBuf,
+    file: fs::File,
+    written: u64,
+    limit: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl CappedLog {
+    pub(crate) fn open(path: PathBuf, limit: u64) -> std::io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        let written = file.metadata()?.len();
+        Ok(Self {
+            path,
+            file,
+            written,
+            limit,
+        })
+    }
+
+    /// `%ProgramData%\AetherDesk\aether-desktop.log`, which the diagnostics export collects.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn host_log() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("ProgramData")?).join("AetherDesk");
+        fs::create_dir_all(&dir).ok()?;
+        Self::open(dir.join("aether-desktop.log"), 8 * 1024 * 1024).ok()
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let old = self.path.with_extension("old");
+        let _ = fs::remove_file(&old);
+        fs::rename(&self.path, &old)?;
+        self.file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl std::io::Write for CappedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written > 0 && self.written + buf.len() as u64 > self.limit {
+            // If rotation fails (file locked by a reader), keep appending rather than lose lines.
+            let _ = self.rotate();
+            self.written = 0;
+        }
+        let n = std::io::Write::write(&mut self.file, buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.file)
+    }
+}
+
 fn candidate_log_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     #[cfg(target_os = "windows")]
@@ -502,6 +566,22 @@ mod tests {
         assert!(!safe.contains("eyJhbGciOi"));
         assert!(!safe.contains("my-private-cluster-token"));
         assert!(safe.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn capped_log_rotates_and_keeps_one_old_file() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("aether-log-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aether-desktop.log");
+        let mut log = CappedLog::open(path.clone(), 16).unwrap();
+        log.write_all(b"first line 1\n").unwrap();
+        log.write_all(b"second line\n").unwrap();
+        log.write_all(b"third line 3\n").unwrap();
+        drop(log);
+        assert_eq!(fs::read(&path).unwrap(), b"third line 3\n");
+        assert_eq!(fs::read(path.with_extension("old")).unwrap(), b"second line\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

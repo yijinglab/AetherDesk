@@ -2343,12 +2343,23 @@ fn main() -> anyhow::Result<()> {
         return service_tray::run_windows_service_dispatcher();
     }
     if std::env::args().any(|a| a == "--headless-host") {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "info".into()),
-            )
-            .init();
+        let logs = tracing_subscriber::fmt().with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        );
+        // The service launches this process without a console, so keep a capped log file.
+        #[cfg(target_os = "windows")]
+        {
+            match diagnostics::CappedLog::host_log() {
+                Some(file) => logs
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .init(),
+                None => logs.init(),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        logs.init();
         return run_headless_service_host();
     }
 
