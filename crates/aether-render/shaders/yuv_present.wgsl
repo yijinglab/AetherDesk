@@ -35,8 +35,11 @@ struct PresentUniforms {
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
 @group(0) @binding(1) var tex_u: texture_2d<f32>;
 @group(0) @binding(2) var tex_v: texture_2d<f32>;
+// Nearest at whole-number scales, linear otherwise.
 @group(0) @binding(3) var linear_sampler: sampler;
 @group(0) @binding(4) var<uniform> params: PresentUniforms;
+// Always linear.
+@group(0) @binding(5) var chroma_sampler: sampler;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vert_idx: u32) -> VertexOutput {
@@ -107,14 +110,23 @@ fn nominal_luma(v: f32) -> f32 {
     return clamp((v - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
 }
 
+// The left-siting offset puts every other column of a 1:1 picture exactly on a chroma texel
+// boundary, where nearest filtering depends on how the GPU rounds, so reconstruct bilinearly then.
+fn sample_chroma_plane(plane: texture_2d<f32>, p: vec2<f32>) -> vec4<f32> {
+    if (params.chroma_offset_x != 0.0) {
+        return textureSampleLevel(plane, chroma_sampler, p, 0.0);
+    }
+    return textureSampleLevel(plane, linear_sampler, p, 0.0);
+}
+
 fn sample_uv_raw(p: vec2<f32>, is_nv12: bool) -> vec2<f32> {
     // `chroma_offset_x` is in chroma texels; 0 for CENTER/UNKNOWN so old peers are unchanged.
     let shifted = p + vec2<f32>(params.chroma_offset_x / f32(textureDimensions(tex_u).x), 0.0);
-    let uv_s = textureSampleLevel(tex_u, linear_sampler, shifted, 0.0);
+    let uv_s = sample_chroma_plane(tex_u, shifted);
     if (is_nv12) {
         return uv_s.rg;
     }
-    let v_p = textureSampleLevel(tex_v, linear_sampler, shifted, 0.0).r;
+    let v_p = sample_chroma_plane(tex_v, shifted).r;
     return vec2<f32>(uv_s.r, v_p);
 }
 

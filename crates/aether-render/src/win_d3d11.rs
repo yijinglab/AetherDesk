@@ -254,7 +254,8 @@ cbuffer PresentCb : register(b0) {
 Texture2D<float>  tex_y : register(t0);
 Texture2D<float4> tex_u : register(t1);
 Texture2D<float>  tex_v : register(t2);
-SamplerState      samp  : register(s0);
+SamplerState      samp  : register(s0); // point at whole-number scales, linear otherwise
+SamplerState      chroma_samp : register(s1); // always linear
 
 struct VsOut {
     float4 clip_pos : SV_Position;
@@ -329,11 +330,20 @@ float2 sample_uv_raw(float2 p, bool is_nv12, float2 uv_min, float2 uv_max, float
     // identical to the previous shader. Clamp keeps the shifted taps inside the valid crop.
     float2 shifted = p + float2(chroma_offset_x / uv_tex_size.x, 0.0);
     float2 cp = clamp_uv(shifted, uv_min, uv_max);
-    float4 uv_s = tex_u.SampleLevel(samp, cp, 0.0);
+    // The left-siting offset puts every other column of a 1:1 picture exactly on a chroma texel
+    // boundary, where point sampling depends on how the GPU rounds, so reconstruct bilinearly then.
+    float4 uv_s;
+    float v_p;
+    if (chroma_offset_x != 0.0) {
+        uv_s = tex_u.SampleLevel(chroma_samp, cp, 0.0);
+        v_p = tex_v.SampleLevel(chroma_samp, cp, 0.0).r;
+    } else {
+        uv_s = tex_u.SampleLevel(samp, cp, 0.0);
+        v_p = tex_v.SampleLevel(samp, cp, 0.0).r;
+    }
     if (is_nv12) {
         return uv_s.rg;
     }
-    float v_p = tex_v.SampleLevel(samp, cp, 0.0).r;
     return float2(uv_s.r, v_p);
 }
 
@@ -1656,8 +1666,13 @@ impl WinD3d11Core {
                     self.context.VSSetConstantBuffers(0, Some(&yuv_cbs));
                     self.context.PSSetConstantBuffers(0, Some(&yuv_cbs));
                     self.context.PSSetShaderResources(0, Some(&yuv_srvs));
-                    self.context
-                        .PSSetSamplers(0, Some(&[Some(self.sampler_linear.clone())]));
+                    self.context.PSSetSamplers(
+                        0,
+                        Some(&[
+                            Some(self.sampler_linear.clone()),
+                            Some(self.sampler_linear.clone()),
+                        ]),
+                    );
                     self.context.Draw(3, 0);
                 }
                 self.context.PSSetShaderResources(0, Some(&no_srvs));
@@ -1720,7 +1735,10 @@ impl WinD3d11Core {
                 } else {
                     self.sampler_linear.clone()
                 };
-                self.context.PSSetSamplers(0, Some(&[Some(smp)]));
+                self.context.PSSetSamplers(
+                    0,
+                    Some(&[Some(smp), Some(self.sampler_linear.clone())]),
+                );
                 self.context.Draw(3, 0);
             }
 

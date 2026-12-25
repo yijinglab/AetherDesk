@@ -1976,6 +1976,12 @@ impl WgpuRenderCore {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -2109,6 +2115,10 @@ impl WgpuRenderCore {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(samplers.0),
                     },
                 ],
             })
@@ -7446,6 +7456,20 @@ mod tests {
         };
         let (_p100, cw100, ch100, _, _) = scale_cursor_proportional(&cur100, 1080.0, 1080);
         assert_eq!((cw100, ch100), (128, 128));
+    }
+
+    /// The GPU is absent on CI, so a shader mistake would otherwise only surface as a panic when a
+    /// viewer starts.
+    #[test]
+    fn yuv_present_shader_parses_and_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("../shaders/yuv_present.wgsl"))
+            .expect("yuv_present.wgsl parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .expect("yuv_present.wgsl validates");
     }
 
     #[test]
