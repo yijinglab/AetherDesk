@@ -465,10 +465,13 @@ pub(crate) fn derive_a3c_telemetry_fields(
 /// Capture polls every <=8 ms when healthy (80 ms while video is paused), so 3 s of silence is
 /// already abnormal.
 pub(crate) const CAPTURE_STALE_US: u64 = 3_000_000;
-/// The encoder thread loops at least every ~50 ms, idle or not, so a heartbeat this old means it is
-/// stuck inside a driver call. Kept below the Viewer's 6 s zero-frame wait, so a truly hung encoder
-/// is still caught by the Viewer's first request, while a slow encoder re-init is not.
-pub(crate) const ENCODER_HUNG_US: u64 = 5_000_000;
+/// The encoder thread loops at least every ~50 ms, idle or not, so an older heartbeat means it is
+/// blocked inside a call. Blocks of many seconds that clear on their own happen (seen repeatedly on a
+/// Mac Host), and waiting one out costs little while disconnecting starts a
+/// reconnect loop, so only a block this long counts as hung.
+pub(crate) const ENCODER_HUNG_US: u64 = 60_000_000;
+/// A block this long is worth a log line even though the session is kept.
+pub(crate) const ENCODER_STALL_LOG_US: u64 = 5_000_000;
 
 /// How long a relay-less (pure-direct) fast path may stay unready before it is rebuilt on a new
 /// socket. Shorter dropouts recover in place by re-punching.
@@ -521,13 +524,17 @@ mod tests {
             classify_pipeline_restart_request(0, 8_000, 3_000_000),
             PipelineRestartAction::Ignore
         );
+        // Neither is a block of many seconds that may still clear (seen on a Mac Host).
+        assert_eq!(
+            classify_pipeline_restart_request(0, 8_000, 30_000_000),
+            PipelineRestartAction::Ignore
+        );
     }
 
     #[test]
     fn pipeline_restart_request_disconnects_only_for_a_hung_encoder_thread() {
-        // By the time the Viewer asks (>= 6 s without frames) a truly hung encoder is this old.
         assert_eq!(
-            classify_pipeline_restart_request(0, 8_000, 6_000_000),
+            classify_pipeline_restart_request(0, 8_000, 61_000_000),
             PipelineRestartAction::Disconnect
         );
         assert_eq!(

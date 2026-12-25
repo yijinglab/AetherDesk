@@ -2199,11 +2199,18 @@ pub async fn serve_authenticated_peer(
                         // The Viewer re-asks every ~6 s for as long as the screen stays static, so
                         // this must stay a cheap no-op.
                         PipelineRestartAction::Ignore => {
-                            tracing::debug!(
-                                capture_age_ms = capture_age_us / 1_000,
-                                encoder_age_ms = encoder_age_us / 1_000,
-                                "ignoring RequestVideoPipelineRestart: capture and encoder threads both alive (idle static desktop)"
-                            );
+                            if encoder_age_us >= ENCODER_STALL_LOG_US {
+                                tracing::warn!(
+                                    encoder_age_ms = encoder_age_us / 1_000,
+                                    "video encoder thread is blocked; waiting for it to return"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    capture_age_ms = capture_age_us / 1_000,
+                                    encoder_age_ms = encoder_age_us / 1_000,
+                                    "ignoring RequestVideoPipelineRestart: capture and encoder threads both alive (idle static desktop)"
+                                );
+                            }
                         }
                         // A capture-side DXGI rebuild cannot recover an encoder thread stuck inside
                         // a driver call, so end the session. Reuses the exact fatal-reason +

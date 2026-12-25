@@ -1873,7 +1873,7 @@ impl VtEncoder {
         if needs_idle_flush {
             self.last_flushed_submit_id = self.last_submitted_id;
             let flush_st =
-                unsafe { VTCompressionSessionCompleteFrames(self.session, self.last_pts) };
+                unsafe { complete_frames(self.session, self.last_pts, "idle flush") };
             let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.last_status != 0 {
                 let err = st.last_status;
@@ -2082,7 +2082,7 @@ impl VtEncoder {
         }
 
         if flush_on_timeout && timed_out_in_flight {
-            let _ = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
+            let _ = complete_frames(self.session, K_CM_TIME_INVALID, "submit flush");
             let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.last_status != 0 {
                 let err = st.last_status;
@@ -2229,13 +2229,32 @@ impl VtEncoder {
     }
 }
 
+/// `VTCompressionSessionCompleteFrames`, logging when it blocks: it waits for every pending frame,
+/// has no timeout of its own, and runs on the Host's encoder thread.
+unsafe fn complete_frames(
+    session: VTCompressionSessionRef,
+    complete_until_pts: CMTime,
+    site: &str,
+) -> OSStatus {
+    let started = Instant::now();
+    let status = VTCompressionSessionCompleteFrames(session, complete_until_pts);
+    let blocked = started.elapsed();
+    if blocked >= Duration::from_secs(1) {
+        tracing::warn!(
+            "VideoToolbox CompleteFrames ({site}) blocked for {} ms",
+            blocked.as_millis()
+        );
+    }
+    status
+}
+
 impl Drop for VtEncoder {
     fn drop(&mut self) {
         unsafe {
             if !self.session.is_null() {
                 // Flush all in-flight asynchronous encode frames and invalidate synchronously
                 // before dropping `cb_refcon`, eliminating callback UAF during encoder teardown.
-                let _ = VTCompressionSessionCompleteFrames(self.session, K_CM_TIME_INVALID);
+                let _ = complete_frames(self.session, K_CM_TIME_INVALID, "teardown");
                 VTCompressionSessionInvalidate(self.session);
                 CFRelease(self.session as CFTypeRef);
                 self.session = ptr::null_mut();
