@@ -4636,12 +4636,13 @@ pub async fn serve_authenticated_peer(
                     // instead of falling back to QUIC.
                     .filter(|fp| fp.can_send_now() && (!job.fast_direct_path || fp.is_direct_active()))
                     .cloned();
-                // Use UdpFastPath's own route-aware payload MTU (1400B LAN / 1340B IPv4 / 1180B
-                // IPv6-VPN) instead of borrowing QUIC's conservative 1176-1200B MTU.
-                let raw_mtu = if let Some(ref fp) = active_udp_fp {
-                    fp.recommended_max_payload()
-                } else {
-                    conn_pacer.max_datagram_size().unwrap_or(1200)
+                // UdpFastPath's route size (1400B LAN / 1340B IPv4 / 1180B IPv6-VPN) has no path
+                // MTU discovery, so never exceed what QUIC has validated (as v0.2.165 did):
+                // tunnels and mobile links below ~1450B would fragment or drop it.
+                let quic_mtu = conn_pacer.max_datagram_size().unwrap_or(1200);
+                let raw_mtu = match active_udp_fp {
+                    Some(ref fp) => fp.recommended_max_payload().min(quic_mtu),
+                    None => quic_mtu,
                 };
                 // Under heavy cross-ISP packet loss, cap datagram MTU at 1050 B to avoid PPPoE /
                 // GRE / IPv6 path-MTU fragmentation drops while keeping RS shard counts tight.
