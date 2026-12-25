@@ -702,23 +702,22 @@ impl AbrController {
         // Compute dynamic RS-FEC ratio up front so ABR can budget `video * (1 + fec)` cleanly
         // inside path capacity under 25-30% cross-ISP packet loss without self-inflicted queues.
         // Uses Binomial / Gilbert-Elliott safety margin: at 25% loss -> ~64% FEC; at 30% -> ~78%.
-        // On zero-loss Gigabit LAN (<5 ms) or lossless TCP L5 Relay, drop FEC to 0.0 (zero CPU
-        // FFT work and zero wasted parity bandwidth; NACK handles rare flukes and any loss >0
-        // immediately re-arms adaptive FEC). WAN UDP / L4-XDP retain a proven 8% baseline so
-        // cold-start 60 KB IDRs and sudden cliff drops never lose frames before feedback arrives.
+        // Only a zero-loss TCP L5 Relay drops FEC to 0.0: TCP already retransmits. UDP paths,
+        // LAN included, keep a floor because a lost single-packet frame (typing, cursor) leaves
+        // nothing to NACK or count, so a 0% floor would never re-arm on lossy Wi-Fi.
         let zero_loss_exempt = loss_rate_permille == 0
             && !severe_congestion
             && !moderate_congestion
-            && ((is_direct
-                && ((rtt_us > 0 && rtt_us < 5_000)
-                    || (matches!(self.active_tier, Some(NetworkTier::Tier1Lan))
-                        && baseline_rtt_us > 0
-                        && baseline_rtt_us < 5_000)))
-                || matches!(self.active_tier, Some(NetworkTier::Tier5PublicRelay)));
+            && matches!(self.active_tier, Some(NetworkTier::Tier5PublicRelay));
+        let is_lan = is_direct
+            && ((rtt_us > 0 && rtt_us < 5_000)
+                || (matches!(self.active_tier, Some(NetworkTier::Tier1Lan))
+                    && baseline_rtt_us > 0
+                    && baseline_rtt_us < 5_000));
         // Tracks consecutive samples with zero measured loss and no congestion on a direct path
-        // that is NOT already LAN/relay-exempt above (i.e. a WAN public-direct P2P path). Any
-        // non-clean sample -- real loss, however small, or congestion -- resets it immediately,
-        // so this can only grow on a path that has stayed genuinely clean sample after sample.
+        // that is NOT LAN (i.e. a WAN public-direct P2P path). Any non-clean sample -- real loss,
+        // however small, or congestion -- resets it immediately, so this can only grow on a path
+        // that has stayed genuinely clean sample after sample.
         if is_direct && loss_rate_permille == 0 && !severe_congestion && !moderate_congestion {
             self.direct_clean_streak = self.direct_clean_streak.saturating_add(1);
         } else {
@@ -738,7 +737,7 @@ impl AbrController {
         // zero-loss branch) was lowered instead.
         const DIRECT_CLEAN_STREAK_CONFIRM: u32 = 200;
         let direct_confirmed_clean = is_direct
-            && !zero_loss_exempt
+            && !is_lan
             && !severe_congestion
             && self.direct_clean_streak >= DIRECT_CLEAN_STREAK_CONFIRM;
         let fec_floor: f32 = if severe_congestion {
@@ -1944,16 +1943,20 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_loss_fec_disabled_on_lan_and_tcp_relay_but_rearms_on_first_loss() {
+    fn test_lan_keeps_fec_floor_and_only_tcp_relay_drops_it() {
         let t0 = Instant::now();
 
-        // 1. Clean Gigabit LAN (<5 ms, 0% loss) -> 0.0 FEC; first 0.1% loss immediately re-arms >= 8%.
+        // 1. Clean LAN (<5 ms, 0% loss) keeps the 15% floor, also after the direct-clean streak
+        //    that lowers the WAN P2P floor.
         let mut lan = AbrController::new(40_000, 60);
         lan.set_network_tier(NetworkTier::Tier1Lan);
-        let d_lan_clean = lan.on_path_sample_at(t0, 0, 500, 1_200, true);
-        assert_eq!(d_lan_clean.fec_redundancy_ratio, 0.0);
-        let d_lan_loss = lan.on_path_sample_at(t0 + Duration::from_millis(100), 1, 500, 1_200, true);
-        assert!(d_lan_loss.fec_redundancy_ratio >= 0.08);
+        let mut d_lan_clean = lan.on_path_sample_at(t0, 0, 500, 1_200, true);
+        for i in 1..=250u64 {
+            d_lan_clean = lan.on_path_sample_at(t0 + Duration::from_millis(16 * i), 0, 500, 1_200, true);
+        }
+        assert!((d_lan_clean.fec_redundancy_ratio - 0.15).abs() < 1e-6);
+        let d_lan_loss = lan.on_path_sample_at(t0 + Duration::from_secs(5), 1, 500, 1_200, true);
+        assert!(d_lan_loss.fec_redundancy_ratio >= 0.15 - 1e-6);
 
         // 2. Clean lossless TCP L5 Relay (0% loss) -> 0.0 FEC.
         let mut tcp_relay = AbrController::new(15_000, 60);

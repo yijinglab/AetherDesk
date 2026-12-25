@@ -194,19 +194,19 @@ impl PreciseWaiter {
 const ABR_ZERO_LOSS_RESTING_FLOOR_CEILING: f32 = 0.07;
 
 /// Computes the final per-frame RS-FEC redundancy ratio from ABR's recommendation:
-/// - Clean zero-loss Gigabit LAN (`< 5 ms`) or lossless TCP L5 Relay (`Tier5PublicRelay`): `0.0`
-///   for both P-frames and IDRs (zero FFT CPU / zero parity overhead; NACK handles rare flukes and
-///   any non-zero loss immediately re-arms ABR FEC).
+/// - Zero-loss TCP L5 Relay (`Tier5PublicRelay`): `0.0` for both P-frames and IDRs (TCP already
+///   retransmits).
 /// - ABR sitting at a path's zero-measured-loss resting floor (`<= ABR_ZERO_LOSS_RESTING_FLOOR_CEILING`,
 ///   e.g. confirmed-clean public direct P2P's fixed `1/16` floor): IDRs get no extra loading on
 ///   top of what ABR already recommends for P-frames, instead of being inflated to the 15% WAN
-///   baseline just because that path type isn't LAN/TCP-relay-exempt.
+///   baseline.
 /// - Small but non-zero ABR FEC (`ABR_ZERO_LOSS_RESTING_FLOOR_CEILING < fec_ratio <= 0.085`, e.g.
 ///   real measured loss on WAN UDP / L4-XDP, which ABR floors at `0.08`): keeps ABR's P-frame
 ///   ratio and a compact `0.15` IDR floor (half the old 30% IDR overhead) to absorb sudden
 ///   first-burst drops.
-/// - Lossy links (`fec_ratio > 0.085`): full adaptive FEC + 1.25× IDR super-protection
-///   (`0.25..=1.10`).
+/// - Lossy links and LAN's 15% floor (`fec_ratio > 0.085`): full adaptive FEC + 1.25× IDR
+///   super-protection (`0.25..=1.10`). On a `< 5 ms` direct path P-frames are capped at 5%, which
+///   still gives every frame at least one parity shard.
 pub(crate) fn compute_effective_fec_ratio(
     abr_fec_ratio: f32,
     is_keyframe: bool,
@@ -215,19 +215,13 @@ pub(crate) fn compute_effective_fec_ratio(
     path_rtt: Duration,
     active_tier: NetworkTier,
 ) -> f32 {
-    let clean_zero_loss_lan = abr_fec_ratio <= 0.001
-        && (low_rtt_direct || fast_direct_path)
-        && path_rtt > Duration::ZERO
-        && path_rtt < Duration::from_millis(5);
-    let clean_zero_loss_tcp_relay =
-        abr_fec_ratio <= 0.001 && active_tier == NetworkTier::Tier5PublicRelay;
-    if clean_zero_loss_lan || clean_zero_loss_tcp_relay {
+    if abr_fec_ratio <= 0.001 && active_tier == NetworkTier::Tier5PublicRelay {
         return 0.0;
     }
     if is_keyframe {
         if abr_fec_ratio <= ABR_ZERO_LOSS_RESTING_FLOOR_CEILING {
             // ABR cannot be reacting to real loss here (see the constant's doc comment): this is
-            // a path's fixed zero-measured-loss resting floor (0.0 for the exempt cases above,
+            // a path's fixed zero-measured-loss resting floor (0.0 for the TCP relay,
             // or exactly 1/16 for confirmed-clean public direct P2P). Pass it through unchanged
             // instead of inflating it to the 15% WAN baseline.
             abr_fec_ratio
@@ -806,28 +800,30 @@ mod tests {
 
     #[test]
     fn test_compute_effective_fec_ratio_policy() {
-        // 0% loss LAN (<5 ms): 0.0 for both P-frame and IDR.
-        assert_eq!(
-            compute_effective_fec_ratio(
-                0.0,
+        // LAN (<5 ms) at ABR's 15% floor: 5% P-frames (>=1 parity shard), 25% IDRs.
+        assert!(
+            (compute_effective_fec_ratio(
+                0.15,
                 false,
                 true,
                 true,
                 Duration::from_millis(1),
                 NetworkTier::Tier1Lan,
-            ),
-            0.0
+            ) - 0.05)
+                .abs()
+                < 1e-6
         );
-        assert_eq!(
-            compute_effective_fec_ratio(
-                0.0,
+        assert!(
+            (compute_effective_fec_ratio(
+                0.15,
                 true,
                 true,
                 true,
                 Duration::from_millis(1),
                 NetworkTier::Tier1Lan,
-            ),
-            0.0
+            ) - 0.25)
+                .abs()
+                < 1e-6
         );
 
         // 0% loss TCP L5 Relay: 0.0 for both P-frame and IDR.

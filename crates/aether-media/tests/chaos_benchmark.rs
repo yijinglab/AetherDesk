@@ -728,8 +728,8 @@ fn chaos_clean_lan_baseline() {
             // 1 Gbps leaves 50x headroom over the 20 Mbps target, so the simulated bottleneck
             // never shapes the traffic; the 2 MB FIFO is 16 ms at this rate.
             capacity_kbps: 1_000_000,
-            // 2 ms RTT: below aether-net's <15 ms true-LAN cutoff and ABR's <5 ms zero-loss
-            // FEC exemption, matching a wired same-subnet path.
+            // 2 ms RTT: below aether-net's <15 ms true-LAN cutoff and ABR's <5 ms LAN FEC
+            // policy, matching a wired same-subnet path.
             base_one_way_us: 1_000,
             jitter_us: 300,
             loss_permille: 0,
