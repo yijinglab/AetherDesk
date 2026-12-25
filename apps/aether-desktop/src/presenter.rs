@@ -5247,7 +5247,14 @@ pub async fn serve_authenticated_peer(
                             &reported_backend,
                         );
                         stage_timer.enter("pacing sleep", Instant::now());
-                        enc_waiter.sleep_until(gate);
+                        // An async encoder (AMF, VideoToolbox) finishes mid-interval; wake every
+                        // 2 ms to send its output instead of holding it until the next frame is due.
+                        let wake = if encoder.has_pending_hw_output() {
+                            gate.min(now + Duration::from_millis(2))
+                        } else {
+                            gate
+                        };
+                        enc_waiter.sleep_until(wake);
                         continue;
                     }
                 }
