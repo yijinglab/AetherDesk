@@ -6154,6 +6154,11 @@ async fn run_viewer_streams(
     // 5. Reliable control stream receiver + in-session file/viewport control multiplexing
     let mut ctrl_rx = session.ctrl_rx;
     let conn_close_watch = session.conn.clone();
+    // Phase 3 A3 optional optimization (05-phase3-design doc §3.3): a dedicated clone for the
+    // `P2pUdpCandidates` handler further below, which runs in this same loop, not inside
+    // `input_send_task`'s own `async move` closure above -- `conn_input_health` was fully moved
+    // into that closure (`QuicConnection` is not `Copy`) and is not reachable here.
+    let conn_p2p_punch_hint = session.conn.clone();
     let local_user_disconnected = Arc::new(AtomicBool::new(false));
     let mut host_disconnect_reason: Option<String> = None;
     let mut active_udp_fp_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -6783,7 +6788,7 @@ async fn run_viewer_streams(
                                 let hint_ip = if aether_net::path_policy::path_arbiter_enabled()
                                     && media_path_v2_granted
                                 {
-                                    aether_net::active_path_stats(&conn_input_health)
+                                    aether_net::active_path_stats(&conn_p2p_punch_hint)
                                         .and_then(|s| aether_net::direct_path_ip_hint(&s))
                                 } else {
                                     None
