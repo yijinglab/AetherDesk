@@ -2508,7 +2508,9 @@ impl UdpFastPath {
                         return Ok(out.len());
                     }
                 }
-                res6 = self.v6_socket.as_ref().unwrap().readable(), if self.v6_socket.is_some() => {
+                // `select!` evaluates a branch's future expression even when its guard is false, so
+                // the unwrap must stay inside the async block (panic = abort in release).
+                res6 = async { self.v6_socket.as_ref().expect("guarded").readable().await }, if self.v6_socket.is_some() => {
                     match res6 {
                         Ok(()) => {
                             if let Some(s6) = self.v6_socket.as_ref() {
