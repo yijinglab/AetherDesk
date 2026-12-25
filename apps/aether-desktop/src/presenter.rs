@@ -1470,7 +1470,11 @@ pub async fn serve_authenticated_peer(
                         last_auto_ir_at = Instant::now();
                         cfg_ctrl.lock().pending_intra_refresh.get_or_insert(10);
                     }
-                    let (is_direct, mode_label, xdp_active, fp_rtt_us) = match fp_route {
+                    // Phase 3 A3c (05-phase3-design doc §2.6 A3c), `AETHER_PATH_ARBITER=1` +
+                    // `CAP_MEDIA_PATH_V2`, default off: this fallback is computed unconditionally
+                    // either way (`fp_route` is consumed exactly once regardless), so the
+                    // flag-off path below is byte-for-byte what this match always computed.
+                    let is_direct_mode_label_fallback = match fp_route {
                         Some(UdpFastPathRoute::DirectP2p {
                             rtt_us,
                             mode_label,
@@ -1489,15 +1493,55 @@ pub async fn serve_authenticated_peer(
                             0,
                         ),
                     };
+                    // Without this, `is_direct`/`mode_label`/`xdp_active` (and therefore
+                    // `NetworkTier` classification, `on_tier_upgrade`/`on_tier_downgrade`
+                    // triggering, and the ABR `is_direct` parameter) reflect "is there *any*
+                    // direct fast-path connection", independent of which carrier the arbiter
+                    // actually picked for real dispatch (A3e) -- the exact mismatch the ABR
+                    // companion commit's own commentary flagged as a known, separately tracked
+                    // gap. With the flag+cap on, these now reflect the arbiter's real pick
+                    // instead, using the same winner RTT the ABR companion logic above already
+                    // derived from the same `candidates` list.
+                    let (is_direct, mode_label, xdp_active, fp_rtt_us) =
+                        if aether_net::path_policy::path_arbiter_enabled() && media_path_v2_granted
+                        {
+                            match shadow_decision {
+                                Some((sd, winner_rtt_us)) => {
+                                    // Reuse `PathClass::classify`'s own `is_direct`/`is_xdp_relay`
+                                    // (already computed for this exact `carrier` inside
+                                    // `decide()`) instead of re-deriving the same
+                                    // `matches!(.., XdpRelay | QuicRelay)` logic a second time
+                                    // here, so the two can never drift apart.
+                                    let is_direct = sd.class.is_direct;
+                                    let mode_label = if is_direct {
+                                        sd.carrier.kind.to_direct_mode_label()
+                                    } else {
+                                        "Relay"
+                                    };
+                                    let xdp_active = sd.class.is_xdp_relay;
+                                    (is_direct, mode_label, xdp_active, winner_rtt_us)
+                                }
+                                // The shared arbiter has not seen a candidate yet (e.g. this is
+                                // the very first feedback tick); fall back exactly as if the
+                                // flag were off rather than reporting a meaningless default.
+                                None => is_direct_mode_label_fallback,
+                            }
+                        } else {
+                            is_direct_mode_label_fallback
+                        };
                     let quic_rtt_us = path_stats
                         .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
                         .unwrap_or(0);
                     // Phase 3 A1 shadow mode: log the shadow arbiter's decision next to the real
                     // one so they can be compared by hand later. No computed "agrees" boolean --
-                    // the real decision's `is_direct`/`xdp_active` don't cleanly separate
-                    // transport from path-kind the way the new `Carrier` type does, so a
-                    // same-turn equivalence check would itself need validating. 1Hz-throttled.
+                    // with the flag off (the default), the real decision's `is_direct`/
+                    // `xdp_active` don't cleanly separate transport from path-kind the way the
+                    // new `Carrier` type does, so a same-turn equivalence check would itself need
+                    // validating. With the flag+cap on, `real_*` below is now A3c-derived from
+                    // this same `sd`, so the two are expected to agree by construction -- logged
+                    // side by side anyway as a cheap sanity check that the derivation is sane,
+                    // not because a mismatch would be meaningful. 1Hz-throttled.
                     if let Some((sd, sd_winner_rtt_us)) = shadow_decision {
                         if path_arbiter_shadow_last_log_at.elapsed() >= Duration::from_secs(1) {
                             path_arbiter_shadow_last_log_at = Instant::now();

@@ -79,6 +79,22 @@ impl PathKind {
             _ => Self::P2pV4,
         }
     }
+
+    /// Inverse of [`Self::from_direct_mode_label`] for the four direct kinds, matching
+    /// `aether_net::direct_path_label`'s exact strings so a caller deriving `mode_label` from an
+    /// arbiter decision produces the same labels `NetworkTier::classify_with_rtt` and the rest of
+    /// the codebase already pattern-match on. Also total over the two relay kinds (both return
+    /// `"Relay"`) so this never needs a separate `is_direct` check to avoid a panic, even though
+    /// every current caller already only calls this on a direct kind.
+    pub fn to_direct_mode_label(self) -> &'static str {
+        match self {
+            Self::Lan => "LAN",
+            Self::VpnDirect => "VPN-Direct",
+            Self::P2pV6 => "P2P-v6",
+            Self::P2pV4 => "P2P",
+            Self::XdpRelay | Self::QuicRelay => "Relay",
+        }
+    }
 }
 
 /// Transport carrying this path: the iroh QUIC connection, or the raw `:3478/udp` fast path.
@@ -698,5 +714,25 @@ mod tests {
             0,
         );
         assert_eq!(d.carrier, RELAY_QUIC, "an RTT=0 direct candidate must never win");
+    }
+
+    #[test]
+    fn direct_mode_label_round_trips_through_path_kind() {
+        // `to_direct_mode_label` must produce exactly the strings
+        // `aether_net::direct_path_label` already produces and `from_direct_mode_label` already
+        // parses, since a caller (A3c) derives `mode_label` from a `PathKind` and feeds it into
+        // the same `NetworkTier::classify_with_rtt` call sites that pattern-match on these exact
+        // strings today.
+        for (kind, label) in [
+            (PathKind::Lan, "LAN"),
+            (PathKind::VpnDirect, "VPN-Direct"),
+            (PathKind::P2pV6, "P2P-v6"),
+            (PathKind::P2pV4, "P2P"),
+        ] {
+            assert_eq!(kind.to_direct_mode_label(), label);
+            assert_eq!(PathKind::from_direct_mode_label(label), kind);
+        }
+        assert_eq!(PathKind::XdpRelay.to_direct_mode_label(), "Relay");
+        assert_eq!(PathKind::QuicRelay.to_direct_mode_label(), "Relay");
     }
 }
