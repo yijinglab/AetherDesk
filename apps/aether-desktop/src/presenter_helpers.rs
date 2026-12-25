@@ -4,6 +4,7 @@
 use aether_capture::CapturedDesktopFrame;
 use aether_input::is_windows_system_profile_path;
 use aether_media::NetworkTier;
+use aether_net::path_policy::{PathDecision, Transport};
 use parking_lot::{Condvar, Mutex};
 use std::{
     path::PathBuf,
@@ -400,9 +401,135 @@ pub(crate) fn clamp_to_4k_aspect(width: u32, height: u32) -> (u32, u32) {
     (cw, ch)
 }
 
+/// Phase 3 A3c (05-phase3-design doc §2.6 A3c): derives the telemetry fields `ctrl_task` reports
+/// -- `is_direct`/`mode_label`/`xdp_active`/`fp_rtt_us` (fed to `NetworkTier::classify_with_rtt`
+/// and the ABR `is_direct` parameter) and `fastpath_carries_media` -- either from the shared
+/// arbiter's real pick (`use_arbiter` on and `shadow_decision` holds one) or from `fallback` (the
+/// pre-existing `fp_route` heuristic), used verbatim whenever the flag is off or the arbiter has
+/// no decision yet.
+///
+/// `fastpath_carries_media` is deliberately its own field, not `fp_rtt_us > 0`: once `fp_rtt_us`
+/// can be the arbiter's *QUIC* winner RTT (not only ever a fast-path RTT, the way it was before
+/// A3c), `fp_rtt_us > 0` stops meaning "a FastPath transport is in play" -- a QUIC-only session
+/// with a perfectly real, positive RTT would wrongly look like "fast path in use" to a caller
+/// that kept reading it that way, and get a later RTT reading sourced from the wrong signal
+/// (`presenter.rs`'s `transport_rtt_us` -- see that call site's own comment). `fastpath_carries_media`
+/// reads `shadow_decision`'s own `carrier.transport` instead, which is never ambiguous this way.
+///
+/// A free function (not inlined into `serve_authenticated_peer`) specifically so this is
+/// unit-testable on its own: this exact derivation is where that bug slipped through un-tested
+/// the first time around.
+pub(crate) fn derive_a3c_telemetry_fields(
+    use_arbiter: bool,
+    shadow_decision: Option<(PathDecision, u32)>,
+    fallback: (bool, &'static str, bool, u32),
+) -> (bool, &'static str, bool, u32, bool) {
+    let legacy_fastpath_carries_media = fallback.3 > 0;
+    if !use_arbiter {
+        return (
+            fallback.0,
+            fallback.1,
+            fallback.2,
+            fallback.3,
+            legacy_fastpath_carries_media,
+        );
+    }
+    match shadow_decision {
+        Some((sd, winner_rtt_us)) => {
+            let is_direct = sd.class.is_direct;
+            let mode_label = if is_direct {
+                sd.carrier.kind.to_direct_mode_label()
+            } else {
+                "Relay"
+            };
+            let xdp_active = sd.class.is_xdp_relay;
+            let fastpath_carries_media = sd.carrier.transport == Transport::FastPath;
+            (
+                is_direct,
+                mode_label,
+                xdp_active,
+                winner_rtt_us,
+                fastpath_carries_media,
+            )
+        }
+        None => (
+            fallback.0,
+            fallback.1,
+            fallback.2,
+            fallback.3,
+            legacy_fastpath_carries_media,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_net::path_policy::{Carrier, PathClass, PathKind, SwitchReason};
+
+    fn mk_decision(transport: Transport, kind: PathKind, rtt: Duration, epoch: u64) -> PathDecision {
+        let carrier = Carrier::new(transport, kind);
+        PathDecision {
+            carrier,
+            class: PathClass::classify(carrier, rtt),
+            since: Instant::now(),
+            epoch,
+            reason: SwitchReason::Init,
+        }
+    }
+
+    #[test]
+    fn derive_a3c_telemetry_fields_uses_fallback_verbatim_when_arbiter_off() {
+        let fallback = (true, "LAN", false, 12_000u32);
+        let decision = mk_decision(Transport::Quic, PathKind::Lan, Duration::from_millis(5), 1);
+        assert_eq!(
+            derive_a3c_telemetry_fields(false, Some((decision, 9_000)), fallback),
+            (true, "LAN", false, 12_000, true),
+            "arbiter off must ignore shadow_decision entirely and reuse fallback byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn derive_a3c_telemetry_fields_uses_fallback_when_arbiter_has_no_decision_yet() {
+        let fallback = (false, "Relay", true, 0u32);
+        assert_eq!(
+            derive_a3c_telemetry_fields(true, None, fallback),
+            (false, "Relay", true, 0, false)
+        );
+    }
+
+    #[test]
+    fn derive_a3c_telemetry_fields_fastpath_carries_media_tracks_transport_not_rtt_sign() {
+        let fallback = (false, "Relay", true, 0u32);
+
+        // Regression case for the bug this function was extracted to catch: the arbiter's
+        // winner is a *QUIC* carrier with a perfectly real, positive RTT. fp_rtt_us (the 4th
+        // field) is that RTT -- but fastpath_carries_media (the 5th field) must stay false,
+        // since no FastPath transport is actually serving this session.
+        let quic_winner = mk_decision(Transport::Quic, PathKind::Lan, Duration::from_millis(5), 7);
+        assert_eq!(
+            derive_a3c_telemetry_fields(true, Some((quic_winner, 5_000)), fallback),
+            (true, "LAN", false, 5_000, false),
+            "a QUIC winner with a real, positive RTT must not look like a FastPath carrier"
+        );
+
+        let fastpath_winner =
+            mk_decision(Transport::FastPath, PathKind::P2pV4, Duration::from_millis(5), 8);
+        let (.., fastpath_carries_media) =
+            derive_a3c_telemetry_fields(true, Some((fastpath_winner, 5_000)), fallback);
+        assert!(
+            fastpath_carries_media,
+            "a FastPath winner must look like a FastPath carrier"
+        );
+
+        let xdp_relay_winner =
+            mk_decision(Transport::FastPath, PathKind::XdpRelay, Duration::from_millis(20), 9);
+        assert_eq!(
+            derive_a3c_telemetry_fields(true, Some((xdp_relay_winner, 20_000)), fallback),
+            (false, "Relay", true, 20_000, true),
+            "an XDP relay winner is both xdp_active and fastpath_carries_media"
+        );
+    }
 
     #[test]
     fn test_clamp_to_4k_aspect_aligns_auto_resize_to_32px_ctu_and_keeps_standard_heights() {

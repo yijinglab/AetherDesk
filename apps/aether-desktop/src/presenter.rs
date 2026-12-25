@@ -1501,34 +1501,16 @@ pub async fn serve_authenticated_peer(
                     // companion commit's own commentary flagged as a known, separately tracked
                     // gap. With the flag+cap on, these now reflect the arbiter's real pick
                     // instead, using the same winner RTT the ABR companion logic above already
-                    // derived from the same `candidates` list.
-                    let (is_direct, mode_label, xdp_active, fp_rtt_us) =
-                        if aether_net::path_policy::path_arbiter_enabled() && media_path_v2_granted
-                        {
-                            match shadow_decision {
-                                Some((sd, winner_rtt_us)) => {
-                                    // Reuse `PathClass::classify`'s own `is_direct`/`is_xdp_relay`
-                                    // (already computed for this exact `carrier` inside
-                                    // `decide()`) instead of re-deriving the same
-                                    // `matches!(.., XdpRelay | QuicRelay)` logic a second time
-                                    // here, so the two can never drift apart.
-                                    let is_direct = sd.class.is_direct;
-                                    let mode_label = if is_direct {
-                                        sd.carrier.kind.to_direct_mode_label()
-                                    } else {
-                                        "Relay"
-                                    };
-                                    let xdp_active = sd.class.is_xdp_relay;
-                                    (is_direct, mode_label, xdp_active, winner_rtt_us)
-                                }
-                                // The shared arbiter has not seen a candidate yet (e.g. this is
-                                // the very first feedback tick); fall back exactly as if the
-                                // flag were off rather than reporting a meaningless default.
-                                None => is_direct_mode_label_fallback,
-                            }
-                        } else {
-                            is_direct_mode_label_fallback
-                        };
+                    // derived from the same `candidates` list. See `derive_a3c_telemetry_fields`
+                    // (`presenter_helpers.rs`) for the derivation itself and why
+                    // `fastpath_carries_media` is a separate field from `fp_rtt_us > 0`.
+                    let (is_direct, mode_label, xdp_active, fp_rtt_us, fastpath_carries_media) =
+                        derive_a3c_telemetry_fields(
+                            aether_net::path_policy::path_arbiter_enabled()
+                                && media_path_v2_granted,
+                            shadow_decision,
+                            is_direct_mode_label_fallback,
+                        );
                     let quic_rtt_us = path_stats
                         .as_ref()
                         .map(|s| s.rtt.as_micros() as u32)
@@ -1579,7 +1561,18 @@ pub async fn serve_authenticated_peer(
                             }
                         }
                     }
-                    let transport_rtt_us = if (xdp_active || fp_rtt_us > 0) && measured_rtt_us > 0 {
+                    // Phase 3 A3c fix: `fastpath_carries_media` (from `derive_a3c_telemetry_fields`
+                    // above) gates preferring `measured_rtt_us` (the real send->ACK round trip,
+                    // which can reveal fast-path queue inflation an idle QUIC ping cannot -- see
+                    // the comment at `measured_rtt_us`'s own definition above) over a plain
+                    // transport-level RTT reading. Must NOT be read from `fp_rtt_us > 0` here:
+                    // once `fp_rtt_us` can be the arbiter's *QUIC* winner RTT, a QUIC-only
+                    // session with a perfectly real, positive RTT would wrongly look like "fast
+                    // path in use" and get its tier RTT read from the wrong source, silently
+                    // misclassifying a healthy direct/LAN session down a tier.
+                    let transport_rtt_us = if (xdp_active || fastpath_carries_media)
+                        && measured_rtt_us > 0
+                    {
                         measured_rtt_us
                     } else if fp_rtt_us > 0 {
                         fp_rtt_us
