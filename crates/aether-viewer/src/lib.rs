@@ -4342,6 +4342,39 @@ struct PrecollectedCandidates {
     handle: tokio::task::JoinHandle<ControlMessage>,
 }
 
+/// Phase 3 A8 (05-phase3-design doc §2.6 A8): is this QUIC path LAN-grade enough that NACK
+/// retransmit requests should always go via QUIC, never the fast path? Whether to keep that
+/// policy at all is out of scope here -- the doc's own §6 point 4 flags its original motivation
+/// as unconfirmed, so this function only ever picks the classification *source*, never removes
+/// or weakens the policy that reads its result.
+///
+/// `use_path_class`: when `false` (the default -- `AETHER_PATH_ARBITER` off or
+/// `CAP_MEDIA_PATH_V2` not granted), reproduces the exact pre-A8 ad hoc formula byte-for-byte,
+/// including its `rtt == 0` quirk (an unmeasured RTT reads as "LAN"). When `true`, classifies
+/// through the same `PathClass::classify` pure function Host's shadow arbiter already uses (fed
+/// by this same QUIC-only observation -- no `ControlMessage` needed, since this classifies
+/// Viewer's own view of the QUIC path, not Host's real pick; 05 doc §2.7: uplink/NACK is "each
+/// end decides its own sending direction, using the same cost function", not Host-authoritative),
+/// which additionally requires `rtt > 0`.
+///
+/// A free function (not inlined into the `compute_nack_grace` closure) specifically so it can be
+/// unit-tested directly instead of only reachable through that closure's captured thread state.
+fn classify_is_lan_nack(stats: Option<&aether_net::ActivePathStats>, use_path_class: bool) -> bool {
+    if use_path_class {
+        use aether_net::path_policy::{Carrier, PathClass, PathKind, Transport};
+        stats.is_some_and(|p| {
+            let kind = if p.is_direct {
+                PathKind::from_direct_mode_label(p.mode_label)
+            } else {
+                PathKind::QuicRelay
+            };
+            PathClass::classify(Carrier::new(Transport::Quic, kind), p.rtt).is_low_rtt
+        })
+    } else {
+        stats.is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8))
+    }
+}
+
 async fn run_viewer_streams(
     session: ViewerSession,
     proxy: SessionEventTarget,
@@ -4353,6 +4386,12 @@ async fn run_viewer_streams(
 ) -> SessionExitState {
     let epoch = Instant::now();
     let granted_caps = session.granted_caps;
+    // Phase 3 A8 (05-phase3-design doc §2.6 A8), `AETHER_PATH_ARBITER=1` + `CAP_MEDIA_PATH_V2`,
+    // default off: gates the NACK-path classification source swap in the `aether-fec-reasm`
+    // thread below. Captured once here (plain `bool`, `Copy`) rather than re-deriving it from
+    // `granted_caps` inside that thread's closure, matching the `media_path_v2_granted` naming
+    // already used for the equivalent Host-side flag in `presenter.rs`.
+    let media_path_v2_granted = (granted_caps & CAP_MEDIA_PATH_V2) != 0;
     let keepalive_ep = session.endpoint_handle();
     let local_iface_ips = session.local_interface_ips();
     let monitor_count = session.monitor_count.max(1);
@@ -5048,9 +5087,13 @@ async fn run_viewer_streams(
                     cached_path_stats = aether_net::active_path_stats(&conn_nack);
                     last_path_stats_at = Some(Instant::now());
                 }
-                let is_lan_nack = cached_path_stats
-                    .as_ref()
-                    .is_some_and(|p| p.is_direct && p.rtt < Duration::from_millis(8));
+                // Phase 3 A8 (05-phase3-design doc §2.6 A8), `AETHER_PATH_ARBITER=1` +
+                // `CAP_MEDIA_PATH_V2`, default off: see `classify_is_lan_nack` doc comment for
+                // what changes and what deliberately does not.
+                let is_lan_nack = classify_is_lan_nack(
+                    cached_path_stats.as_ref(),
+                    aether_net::path_policy::path_arbiter_enabled() && media_path_v2_granted,
+                );
                 let path_rtt_ms = cached_path_stats
                     .as_ref()
                     .map(|p| p.rtt.as_millis() as u32)
@@ -6937,6 +6980,53 @@ fn classify_viewer_reconnect_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_is_lan_nack_legacy_formula_when_flag_off() {
+        let mk = |is_direct: bool, rtt_ms: u64, mode_label: &'static str| aether_net::ActivePathStats {
+            is_direct,
+            rtt: Duration::from_millis(rtt_ms),
+            mode_label,
+            peer_addr: "10.0.0.5:3478".to_string(),
+        };
+        assert!(classify_is_lan_nack(Some(&mk(true, 5, "LAN")), false));
+        // The legacy ad hoc formula never guards against an unmeasured RTT, so a fresh direct
+        // path that hasn't completed its first round trip yet reads as "LAN" here -- preserved
+        // byte-for-byte when the flag is off so default sessions see zero behavior change.
+        assert!(classify_is_lan_nack(Some(&mk(true, 0, "LAN")), false));
+        assert!(
+            !classify_is_lan_nack(Some(&mk(false, 1, "Relay")), false),
+            "a relay is never LAN"
+        );
+        assert!(
+            !classify_is_lan_nack(Some(&mk(true, 10, "LAN")), false),
+            "10ms is over the 8ms threshold"
+        );
+        assert!(!classify_is_lan_nack(None, false));
+    }
+
+    #[test]
+    fn classify_is_lan_nack_path_class_formula_when_flag_on_fixes_the_unmeasured_rtt_quirk() {
+        let mk = |is_direct: bool, rtt_ms: u64, mode_label: &'static str| aether_net::ActivePathStats {
+            is_direct,
+            rtt: Duration::from_millis(rtt_ms),
+            mode_label,
+            peer_addr: "10.0.0.5:3478".to_string(),
+        };
+        assert!(classify_is_lan_nack(Some(&mk(true, 5, "LAN")), true));
+        // Unlike the legacy formula, `PathClass::is_low_rtt` requires `rtt > 0`, so an
+        // unmeasured path is correctly not treated as "LAN" instead of defaulting to it.
+        assert!(!classify_is_lan_nack(Some(&mk(true, 0, "LAN")), true));
+        assert!(
+            !classify_is_lan_nack(Some(&mk(false, 1, "Relay")), true),
+            "a relay is never LAN"
+        );
+        assert!(
+            !classify_is_lan_nack(Some(&mk(true, 10, "LAN")), true),
+            "10ms is over the 8ms threshold"
+        );
+        assert!(!classify_is_lan_nack(None, true));
+    }
 
     #[test]
     fn test_resolve_monitor_target_cycle_and_bounds() {
