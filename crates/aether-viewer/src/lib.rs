@@ -20,7 +20,7 @@ use aether_proto::{
     CAP_AUDIO_STREAM, CAP_AV1_CODEC, CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CLIPBOARD_SYNC,
     CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE, CAP_DRAG_DROP_FILES,
     CAP_FILE_RESUME, CAP_FILE_TRANSFER, CAP_INTRA_REFRESH, CAP_MEDIA_PATH_V2, CAP_P2P_UDP_PUNCH, CAP_PRIVACY_SCREEN,
-    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIDEO_PIPELINE_WATCHDOG, CAP_VIEW_ONLY_CONTROL,
+    CAP_REMOTE_TERMINAL, CAP_VIDEO_PAUSE, CAP_VIDEO_PIPELINE_WATCHDOG_V2, CAP_VIEW_ONLY_CONTROL,
     CAP_VIEWER_HW_YUV444_DEC, CAP_YUV444_NEGOTIATION, FLAG_SYNTHETIC,
 };
 use aether_render::{
@@ -707,7 +707,7 @@ pub fn run_viewer_session(config: ViewerSessionConfig) -> anyhow::Result<()> {
         | CAP_AV1_CODEC
         | CAP_VIDEO_PAUSE
         | CAP_CLIPBOARD_LAZY
-        | CAP_VIDEO_PIPELINE_WATCHDOG;
+        | CAP_VIDEO_PIPELINE_WATCHDOG_V2;
     if local_hw_yuv444 {
         requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
     }
@@ -1972,7 +1972,7 @@ impl PreparedSessionDial {
             | CAP_AV1_CODEC
             | CAP_VIDEO_PAUSE
             | CAP_CLIPBOARD_LAZY
-            | CAP_VIDEO_PIPELINE_WATCHDOG;
+            | CAP_VIDEO_PIPELINE_WATCHDOG_V2;
         if local_hw_yuv444 {
             requested_caps |= CAP_VIEWER_HW_YUV444_DEC;
         }
@@ -5952,7 +5952,7 @@ async fn run_viewer_streams(
                         // RustDesk's `ClientFirstFrameWatchdog` -> `refresh_video_display` ->
                         // `video_service::refresh()` recovery path and Sunshine's capture `reinit`
                         // handling; keeps retrying every ~6 s until frames resume.
-                        if (granted_caps & CAP_VIDEO_PIPELINE_WATCHDOG) != 0
+                        if (granted_caps & CAP_VIDEO_PIPELINE_WATCHDOG_V2) != 0
                             && !video_paused_fb.load(Ordering::Acquire)
                             && session_started.elapsed() >= Duration::from_secs(8)
                         {

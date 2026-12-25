@@ -343,19 +343,19 @@ pub async fn serve_authenticated_peer(
     // Phase 1.1 (04-F1): `RequestVideoPipelineRestart` false-positive guard. These are the
     // Host-side ground truth the Viewer cannot see on its own: `capture_last_ok_us` /
     // `capture_consecutive_errors` are written every `poll_next()` call on the capture thread,
-    // `encoder_last_ok_us` is written after every successful encode call on the encoder thread,
-    // and all three are read only by `ctrl_task` when the Viewer reports zero decoded frames.
-    // `Relaxed` is sufficient throughout: independent liveness timestamps/counters, never used
-    // to order or gate access to other memory.
+    // `encoder_heartbeat_us` is written at the top of every encoder loop iteration, and all three
+    // are read only by `ctrl_task` when the Viewer reports zero decoded frames. `Relaxed` is
+    // sufficient throughout: independent liveness timestamps/counters, never used to order or gate
+    // access to other memory.
     let capture_last_ok_us = Arc::new(AtomicU64::new(0));
     let capture_last_ok_us_ctrl = capture_last_ok_us.clone();
     let capture_last_ok_us_cap = capture_last_ok_us;
     let capture_consecutive_errors_shared = Arc::new(AtomicU32::new(0));
     let capture_consecutive_errors_ctrl = capture_consecutive_errors_shared.clone();
     let capture_consecutive_errors_cap = capture_consecutive_errors_shared;
-    let encoder_last_ok_us = Arc::new(AtomicU64::new(0));
-    let encoder_last_ok_us_ctrl = encoder_last_ok_us.clone();
-    let encoder_last_ok_us_enc = encoder_last_ok_us;
+    let encoder_heartbeat_us = Arc::new(AtomicU64::new(0));
+    let encoder_heartbeat_us_ctrl = encoder_heartbeat_us.clone();
+    let encoder_heartbeat_us_enc = encoder_heartbeat_us;
     // Relocated from just above `cap_handle` below (still assigned there via the `fatal_cap`
     // clone) so `ctrl_task` can also hold a clone and escalate a stuck encoder straight to a
     // full disconnect (see `RequestVideoPipelineRestart` below) instead of only being able to
@@ -2157,88 +2157,79 @@ pub async fn serve_authenticated_peer(
                     // cannot tell a truly stuck pipeline apart from a genuinely healthy static
                     // desktop (idle-freeze guard in `presenter_helpers.rs` intentionally stops
                     // encoding once the screen settles). Only the Host knows which one this is,
-                    // from `capture_last_ok_us` / `capture_consecutive_errors` (updated every
-                    // `poll_next()` on the capture thread) and `encoder_last_ok_us` (updated
-                    // after every successful encode). Modeled on RustDesk's
+                    // from the liveness of its two threads: `capture_last_ok_us` /
+                    // `capture_consecutive_errors` (updated every `poll_next()`) and
+                    // `encoder_heartbeat_us` (updated every encoder loop iteration, whether or
+                    // not there was anything to encode). Modeled on RustDesk's
                     // `refresh_video_display` -> `video_service::refresh()` and Sunshine's
-                    // capture `reinit` recovery, refined per 04-protocol-threading-stability.md
-                    // F1 to stop the original unconditional handler from false-triggering a DXGI
-                    // rebuild + IDR roughly every ~7s on an idle session (S1).
+                    // capture `reinit` recovery.
                     let now_us = idr_clock_epoch.elapsed().as_micros() as u64;
                     let capture_age_us =
                         now_us.saturating_sub(capture_last_ok_us_ctrl.load(Ordering::Relaxed));
                     let encoder_age_us =
-                        now_us.saturating_sub(encoder_last_ok_us_ctrl.load(Ordering::Relaxed));
+                        now_us.saturating_sub(encoder_heartbeat_us_ctrl.load(Ordering::Relaxed));
                     let capture_errors = capture_consecutive_errors_ctrl.load(Ordering::Relaxed);
-                    // Capture polls far more often than this when healthy (non-blocking on
-                    // Windows/Linux, <=8ms waits on macOS), so 3s of silence is already abnormal.
-                    const CAPTURE_STALE_US: u64 = 3_000_000;
-                    // Matches 04-F1's S3 escalation spec: an encoder thread stuck inside a
-                    // driver call (e.g. a hung NVENC session) never observes a bumped
-                    // `capture_epoch`, so a capture-side DXGI rebuild cannot recover it.
-                    const ENCODER_STALE_DISCONNECT_US: u64 = 2_000_000;
-
-                    if capture_errors == 0
-                        && capture_age_us < CAPTURE_STALE_US
-                        && encoder_age_us < ENCODER_STALE_DISCONNECT_US
-                    {
-                        // Capture is ticking and the encoder ran recently: this is the idle
-                        // static-desktop false positive. Explicitly allowed to no-op by 04-F1
-                        // ("or just ignore entirely") -- the Viewer's own watchdog keeps
-                        // re-arming on a healthy session, so silently ignoring a harmless repeat
-                        // request is safe and avoids any action at all.
-                        tracing::debug!(
-                            capture_age_ms = capture_age_us / 1_000,
-                            encoder_age_ms = encoder_age_us / 1_000,
-                            "ignoring RequestVideoPipelineRestart: capture and encoder both healthy (idle static desktop)"
-                        );
-                    } else if encoder_age_us >= ENCODER_STALE_DISCONNECT_US {
-                        // Encoder thread has not produced a frame in >= 2s: escalate straight to
-                        // a full disconnect (S3) instead of a no-op DXGI rebuild. Reuses the
-                        // exact fatal-reason + stop_flag path `cap_handle`'s own fatal errors
-                        // already use, so teardown (`conn.close()` with
-                        // `DISCONNECT_REASON_TRANSPORT_INTERRUPTED`) happens exactly once, in
-                        // the existing end-of-session sequence.
-                        tracing::warn!(
-                            encoder_age_ms = encoder_age_us / 1_000,
-                            capture_age_ms = capture_age_us / 1_000,
-                            "video encoder pipeline appears stuck (no encoded frame for over 2s); disconnecting so the Viewer reconnects with a fresh encoder session"
-                        );
-                        *fatal_disconnect_reason_ctrl.lock() =
-                            Some(aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED.to_string());
-                        stop_ctrl.store(true, Ordering::Relaxed);
-                    } else {
-                        // Capture itself is stale or erroring: the original recovery applies,
-                        // rate-limited by exponential backoff so a persistently unhealthy path
-                        // gets at most one DXGI rebuild per window instead of the original
-                        // once-per-~7s thrash.
-                        let due = pipeline_restart_next_allowed_us == 0
-                            || now_us >= pipeline_restart_next_allowed_us;
-                        if due {
-                            tracing::warn!(
-                                capture_age_ms = capture_age_us / 1_000,
-                                capture_errors,
-                                next_backoff_s = pipeline_restart_backoff_us / 1_000_000,
-                                "Host capture looks unhealthy after a viewer 0-FPS report; forcing encoder soft-reset and capture re-acquisition"
-                            );
-                            force_capture_reacquire_ctrl.store(true, Ordering::Relaxed);
-                            {
-                                let mut g = cfg_ctrl.lock();
-                                g.capture_epoch = g.capture_epoch.wrapping_add(1);
-                                g.force_keyframe = true;
-                                g.last_ack_at = Instant::now();
-                            }
-                            wake_ctrl.notify();
-                            pipeline_restart_next_allowed_us =
-                                now_us + pipeline_restart_backoff_us;
-                            pipeline_restart_backoff_us =
-                                (pipeline_restart_backoff_us * 2).min(60_000_000);
-                        } else {
+                    match classify_pipeline_restart_request(
+                        capture_errors,
+                        capture_age_us,
+                        encoder_age_us,
+                    ) {
+                        // The Viewer re-asks every ~6 s for as long as the screen stays static, so
+                        // this must stay a cheap no-op.
+                        PipelineRestartAction::Ignore => {
                             tracing::debug!(
-                                retry_in_ms =
-                                    pipeline_restart_next_allowed_us.saturating_sub(now_us) / 1_000,
-                                "rate-limiting repeated RequestVideoPipelineRestart (exponential backoff)"
+                                capture_age_ms = capture_age_us / 1_000,
+                                encoder_age_ms = encoder_age_us / 1_000,
+                                "ignoring RequestVideoPipelineRestart: capture and encoder threads both alive (idle static desktop)"
                             );
+                        }
+                        // A capture-side DXGI rebuild cannot recover an encoder thread stuck inside
+                        // a driver call, so end the session. Reuses the exact fatal-reason +
+                        // stop_flag path `cap_handle`'s own fatal errors already use, so teardown
+                        // happens exactly once, in the existing end-of-session sequence.
+                        PipelineRestartAction::Disconnect => {
+                            tracing::warn!(
+                                encoder_age_ms = encoder_age_us / 1_000,
+                                capture_age_ms = capture_age_us / 1_000,
+                                "video encoder thread appears hung; disconnecting so the Viewer reconnects with a fresh encoder session"
+                            );
+                            *fatal_disconnect_reason_ctrl.lock() = Some(
+                                aether_proto::DISCONNECT_REASON_TRANSPORT_INTERRUPTED.to_string(),
+                            );
+                            stop_ctrl.store(true, Ordering::Relaxed);
+                        }
+                        // Rate-limited by exponential backoff so a persistently unhealthy path gets
+                        // at most one DXGI rebuild per window.
+                        PipelineRestartAction::ReacquireCapture => {
+                            let due = pipeline_restart_next_allowed_us == 0
+                                || now_us >= pipeline_restart_next_allowed_us;
+                            if due {
+                                tracing::warn!(
+                                    capture_age_ms = capture_age_us / 1_000,
+                                    capture_errors,
+                                    next_backoff_s = pipeline_restart_backoff_us / 1_000_000,
+                                    "Host capture looks unhealthy after a viewer 0-FPS report; forcing encoder soft-reset and capture re-acquisition"
+                                );
+                                force_capture_reacquire_ctrl.store(true, Ordering::Relaxed);
+                                {
+                                    let mut g = cfg_ctrl.lock();
+                                    g.capture_epoch = g.capture_epoch.wrapping_add(1);
+                                    g.force_keyframe = true;
+                                    g.last_ack_at = Instant::now();
+                                }
+                                wake_ctrl.notify();
+                                pipeline_restart_next_allowed_us =
+                                    now_us + pipeline_restart_backoff_us;
+                                pipeline_restart_backoff_us =
+                                    (pipeline_restart_backoff_us * 2).min(60_000_000);
+                            } else {
+                                tracing::debug!(
+                                    retry_in_ms = pipeline_restart_next_allowed_us
+                                        .saturating_sub(now_us)
+                                        / 1_000,
+                                    "rate-limiting repeated RequestVideoPipelineRestart (exponential backoff)"
+                                );
+                            }
                         }
                     }
                 }
@@ -5051,6 +5042,12 @@ pub async fn serve_authenticated_peer(
             };
 
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
+                // Liveness for `RequestVideoPipelineRestart`. Must stay ahead of every `continue`
+                // below so an idle, paused or backpressured encoder never looks hung.
+                encoder_heartbeat_us_enc.store(
+                    idr_clock_epoch.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
                 if video_paused_enc.load(Ordering::Acquire) {
                     was_video_paused = true;
                     held_async_encoded = None;
@@ -6093,10 +6090,6 @@ pub async fn serve_authenticated_peer(
                         });
                     }
                     live_encode_calls = live_encode_calls.saturating_add(1);
-                    encoder_last_ok_us_enc.store(
-                        idr_clock_epoch.elapsed().as_micros() as u64,
-                        Ordering::Relaxed,
-                    );
                     // Advance the submission deadline as soon as a live desktop frame is accepted
                     // into the encoder pipeline (even if a 4K hardware frame finishes 3-5ms later
                     // via `poll_pending_encoded()`), preventing unthrottled back-to-back submits.

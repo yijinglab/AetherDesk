@@ -20,7 +20,7 @@ use aether_proto::{
     CAP_CLIPBOARD_LAZY, CAP_CLIPBOARD_MEDIA, CAP_CODEC_NEGOTIATION, CAP_CURSOR_SHAPE_RESYNC, CAP_DEFAULT_INTERACTIVE,
     CAP_DRAG_DROP_FILES, CAP_FILE_RESUME, CAP_INTRA_REFRESH, CAP_AV1_CODEC, CAP_MANUAL_APPROVAL_NOTICE, CAP_MEDIA_PATH_V2, CAP_P2P_UDP_PUNCH,
     CAP_PRIVACY_SCREEN, CAP_REMOTE_TERMINAL, CAP_TRUSTED_AUTH, CAP_VIDEO_PAUSE,
-    CAP_VIDEO_PIPELINE_WATCHDOG,
+    CAP_VIDEO_PIPELINE_WATCHDOG, CAP_VIDEO_PIPELINE_WATCHDOG_V2,
     CAP_VIEW_ONLY_CONTROL, CAP_VIEWER_HW_YUV444_DEC, CAP_VIRTUAL_DISPLAY, CAP_YUV444_NEGOTIATION,
     FILE_CHUNK_BYTES,
     MAX_CLIPBOARD_FILE_BATCH_BYTES, MAX_CLIPBOARD_FILE_BATCH_ITEMS, MAX_CLIPBOARD_IMAGE_PIXELS,
@@ -3541,7 +3541,8 @@ impl AetherNode {
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
                         | CAP_CLIPBOARD_LAZY
-                        | CAP_VIDEO_PIPELINE_WATCHDOG)
+                        | CAP_VIDEO_PIPELINE_WATCHDOG
+                        | CAP_VIDEO_PIPELINE_WATCHDOG_V2)
                     | grant_media_path_v2_if_requested(requested_caps);
                 if let Err(err) = tokio::time::timeout(
                     HOST_HANDSHAKE_STEP_TIMEOUT,
@@ -3722,7 +3723,8 @@ impl AetherNode {
                         | CAP_AV1_CODEC
                         | CAP_VIDEO_PAUSE
                         | CAP_CLIPBOARD_LAZY
-                        | CAP_VIDEO_PIPELINE_WATCHDOG)
+                        | CAP_VIDEO_PIPELINE_WATCHDOG
+                        | CAP_VIDEO_PIPELINE_WATCHDOG_V2)
                     | grant_media_path_v2_if_requested(requested_caps);
                 write_control_msg(
                     &mut ctrl_tx,
@@ -3887,7 +3889,8 @@ impl AetherNode {
                     | CAP_AV1_CODEC
                     | CAP_VIDEO_PAUSE
                     | CAP_CLIPBOARD_LAZY
-                    | CAP_VIDEO_PIPELINE_WATCHDOG)
+                    | CAP_VIDEO_PIPELINE_WATCHDOG
+                    | CAP_VIDEO_PIPELINE_WATCHDOG_V2)
                 | grant_media_path_v2_if_requested(requested_caps);
             write_control_msg(
                 &mut ctrl_tx,

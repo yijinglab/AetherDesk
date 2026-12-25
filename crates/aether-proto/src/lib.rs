@@ -106,6 +106,10 @@ pub const CAP_VIDEO_PAUSE: u32 = 1 << 23;
 /// `ClipboardOfferAnnounce`, `ClipboardPullImage`, `ClipboardPullFiles`, `ClipboardPullFileRange`)
 /// so copying files or images never transfers payload bytes until pasted or explicitly pulled.
 pub const CAP_CLIPBOARD_LAZY: u32 = 1 << 24;
+/// Superseded by [`CAP_VIDEO_PIPELINE_WATCHDOG_V2`] and never requested by current Viewers: a
+/// v0.2.167 Host answers the request on a healthy static desktop by disconnecting. Hosts still
+/// grant it so that v0.2.167 Viewers keep their watchdog against a fixed Host.
+///
 /// Indicates peer support for `ControlMessage::RequestVideoPipelineRestart`: the Viewer may ask
 /// the Host to fully re-acquire its desktop capturer and soft-reset its encoder (not just request
 /// a keyframe) after seeing zero decoded video frames for an extended period while connected.
@@ -126,6 +130,11 @@ pub const CAP_VIDEO_PIPELINE_WATCHDOG: u32 = 1 << 25;
 /// sides disagreeing about who owns this decision is exactly the oscillation (05 doc §1.3
 /// "机制3") this capability exists to prevent.
 pub const CAP_MEDIA_PATH_V2: u32 = 1 << 26;
+/// Same message and purpose as [`CAP_VIDEO_PIPELINE_WATCHDOG`]; granting it additionally promises
+/// that the Host tells an idle static desktop apart from a hung pipeline. A Viewer sends
+/// `RequestVideoPipelineRestart` only when this bit is granted, so it stays quiet towards v0.2.167
+/// Hosts.
+pub const CAP_VIDEO_PIPELINE_WATCHDOG_V2: u32 = 1 << 27;
 pub const CAP_DEFAULT_INTERACTIVE: u32 = CAP_VIEW_SCREEN
     | CAP_INPUT_CONTROL
     | CAP_CLIPBOARD_SYNC
@@ -769,7 +778,8 @@ pub enum ControlMessage {
     /// encoder session (bumping `capture_epoch`, forcing a fresh keyframe) instead of the lighter
     /// in-place `ReceiverFeedback { request_keyframe: true }` recovery, which cannot help when the
     /// capture/encode pipeline itself has stopped producing frames. Sent only when
-    /// `CAP_VIDEO_PIPELINE_WATCHDOG` is granted; appended last to preserve bincode discriminants.
+    /// `CAP_VIDEO_PIPELINE_WATCHDOG_V2` is granted (v0.2.167 Viewers: `CAP_VIDEO_PIPELINE_WATCHDOG`);
+    /// appended last to preserve bincode discriminants.
     RequestVideoPipelineRestart,
 }
 

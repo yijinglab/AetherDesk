@@ -462,10 +462,87 @@ pub(crate) fn derive_a3c_telemetry_fields(
     }
 }
 
+/// Capture polls every <=8 ms when healthy (80 ms while video is paused), so 3 s of silence is
+/// already abnormal.
+pub(crate) const CAPTURE_STALE_US: u64 = 3_000_000;
+/// The encoder thread loops at least every ~50 ms, idle or not, so a heartbeat this old means it is
+/// stuck inside a driver call. Kept below the Viewer's 6 s zero-frame wait, so a truly hung encoder
+/// is still caught by the Viewer's first request, while a slow encoder re-init is not.
+pub(crate) const ENCODER_HUNG_US: u64 = 5_000_000;
+
+/// What the Host does with a Viewer's `RequestVideoPipelineRestart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineRestartAction {
+    /// Both threads are alive: the Viewer sees 0 FPS only because the desktop is static.
+    Ignore,
+    /// Capture is stale or erroring: soft-reset the encoder and re-acquire the capturer.
+    ReacquireCapture,
+    /// The encoder thread stopped looping: only a fresh session recovers it.
+    Disconnect,
+}
+
+/// `encoder_heartbeat_age_us` is the time since the encoder thread last started a loop iteration,
+/// NOT the time since it last encoded a frame. A static desktop is deliberately never encoded, so
+/// "no recent encode" is its normal state; treating that as a hung encoder disconnected every idle
+/// session in v0.2.167.
+pub(crate) fn classify_pipeline_restart_request(
+    capture_errors: u32,
+    capture_age_us: u64,
+    encoder_heartbeat_age_us: u64,
+) -> PipelineRestartAction {
+    if encoder_heartbeat_age_us >= ENCODER_HUNG_US {
+        PipelineRestartAction::Disconnect
+    } else if capture_errors == 0 && capture_age_us < CAPTURE_STALE_US {
+        PipelineRestartAction::Ignore
+    } else {
+        PipelineRestartAction::ReacquireCapture
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aether_net::path_policy::{Carrier, PathClass, PathKind, SwitchReason};
+
+    #[test]
+    fn pipeline_restart_request_on_an_idle_static_desktop_is_ignored() {
+        // Healthy idle session: capture polled 8 ms ago, encoder thread looped 50 ms ago. How long
+        // ago a frame was last *encoded* is deliberately not an input.
+        assert_eq!(
+            classify_pipeline_restart_request(0, 8_000, 50_000),
+            PipelineRestartAction::Ignore
+        );
+        // A slow encoder re-init (codec / resolution switch) is not a hang.
+        assert_eq!(
+            classify_pipeline_restart_request(0, 8_000, 3_000_000),
+            PipelineRestartAction::Ignore
+        );
+    }
+
+    #[test]
+    fn pipeline_restart_request_disconnects_only_for_a_hung_encoder_thread() {
+        // By the time the Viewer asks (>= 6 s without frames) a truly hung encoder is this old.
+        assert_eq!(
+            classify_pipeline_restart_request(0, 8_000, 6_000_000),
+            PipelineRestartAction::Disconnect
+        );
+        assert_eq!(
+            classify_pipeline_restart_request(3, 10_000_000, ENCODER_HUNG_US),
+            PipelineRestartAction::Disconnect
+        );
+    }
+
+    #[test]
+    fn pipeline_restart_request_reacquires_an_unhealthy_capture() {
+        assert_eq!(
+            classify_pipeline_restart_request(0, CAPTURE_STALE_US, 50_000),
+            PipelineRestartAction::ReacquireCapture
+        );
+        assert_eq!(
+            classify_pipeline_restart_request(1, 8_000, 50_000),
+            PipelineRestartAction::ReacquireCapture
+        );
+    }
 
     fn mk_decision(transport: Transport, kind: PathKind, rtt: Duration, epoch: u64) -> PathDecision {
         let carrier = Carrier::new(transport, kind);
