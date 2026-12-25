@@ -477,6 +477,53 @@ pub(crate) const ENCODER_STALL_LOG_US: u64 = 5_000_000;
 /// socket. Shorter dropouts recover in place by re-punching.
 pub(crate) const DIRECT_ONLY_REBIND_AFTER: Duration = Duration::from_secs(10);
 
+/// A capture or encoder loop iteration this long is reported with the stage that took longest.
+pub(crate) const STALL_REPORT: Duration = Duration::from_secs(1);
+
+/// Times the stages of each iteration of a Host thread loop, so a stall of seconds can be pinned on
+/// the call that blocked.
+pub(crate) struct StageTimer {
+    iteration_start: Instant,
+    stage: &'static str,
+    stage_start: Instant,
+    slowest: (&'static str, Duration),
+}
+
+impl StageTimer {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            iteration_start: now,
+            stage: "other",
+            stage_start: now,
+            slowest: ("other", Duration::ZERO),
+        }
+    }
+
+    /// Ends the current stage and starts `stage`.
+    pub(crate) fn enter(&mut self, stage: &'static str, now: Instant) {
+        let spent = now.saturating_duration_since(self.stage_start);
+        if spent > self.slowest.1 {
+            self.slowest = (self.stage, spent);
+        }
+        self.stage = stage;
+        self.stage_start = now;
+    }
+
+    /// Call at the top of the loop, which also covers every `continue`. When the iteration that just
+    /// ended reached `threshold`, returns its duration, its slowest stage and that stage's duration.
+    pub(crate) fn restart(
+        &mut self,
+        now: Instant,
+        threshold: Duration,
+    ) -> Option<(Duration, &'static str, Duration)> {
+        self.enter("other", now);
+        let total = now.saturating_duration_since(self.iteration_start);
+        let report = (total >= threshold).then_some((total, self.slowest.0, self.slowest.1));
+        *self = Self::new(now);
+        report
+    }
+}
+
 /// What the Host does with a Viewer's `RequestVideoPipelineRestart`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PipelineRestartAction {
@@ -510,6 +557,27 @@ pub(crate) fn classify_pipeline_restart_request(
 mod tests {
     use super::*;
     use aether_net::path_policy::{Carrier, PathClass, PathKind, SwitchReason};
+
+    #[test]
+    fn stage_timer_blames_the_slowest_stage_of_a_stalled_iteration() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut timer = StageTimer::new(start);
+        timer.enter("frame wait", at(1));
+        timer.enter("encode", at(10));
+        timer.enter("other", at(6_010));
+        assert_eq!(
+            timer.restart(at(6_012), STALL_REPORT),
+            Some((
+                Duration::from_millis(6_012),
+                "encode",
+                Duration::from_millis(6_000)
+            ))
+        );
+        // The next iteration starts clean.
+        timer.enter("encode", at(6_013));
+        assert_eq!(timer.restart(at(6_040), STALL_REPORT), None);
+    }
 
     #[test]
     fn pipeline_restart_request_on_an_idle_static_desktop_is_ignored() {

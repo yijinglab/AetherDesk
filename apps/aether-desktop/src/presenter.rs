@@ -256,6 +256,7 @@ pub async fn serve_authenticated_peer(
     accept_at: Instant,
 ) -> anyhow::Result<bool> {
     let _timer_guard = WinTimerPeriodGuard::activate_1ms();
+    let _latency_activity = crate::host_power::LatencyActivity::begin();
     let shared_cfg = Arc::new(Mutex::new(SharedEncoderState {
         decision: AbrDecision {
             target_bitrate_kbps: 15_000,
@@ -3411,7 +3412,16 @@ pub async fn serve_authenticated_peer(
         let mut last_seen_input_ms: u64 = 0;
         let mut secure_desktop_notified = false;
 
+        let mut stage_timer = StageTimer::new(Instant::now());
         while !stop_cap.load(Ordering::Relaxed) && conn_cap.close_reason().is_none() {
+            if let Some((total, stage, spent)) = stage_timer.restart(Instant::now(), STALL_REPORT) {
+                tracing::warn!(
+                    "video capture loop iteration took {} ms, {} ms of it in {stage}{}",
+                    total.as_millis(),
+                    spent.as_millis(),
+                    crate::host_power::pressure_note()
+                );
+            }
             let (switch_mon, req_vdd_toggle, req_vdd_mode, req_vdd_dpi, viewer_max_w, viewer_max_h) = {
                 let mut g = cfg_cap.lock();
                 (
@@ -3924,6 +3934,7 @@ pub async fn serve_authenticated_peer(
             // `Condvar` with zero encoder lock contention, so waiting up to 8 ms inside `poll_next`
             // delivers incoming frames in <0.1 ms instead of falling into an 8 ms blind poll sleep.
             let poll_timeout_ms: u32 = if cfg!(target_os = "macos") { 8 } else { 0 };
+            stage_timer.enter("poll capture", Instant::now());
             let mut tick = match capturer.poll_next(poll_timeout_ms) {
                 Ok(tick) => {
                     consecutive_poll_errors = 0;
@@ -3982,6 +3993,7 @@ pub async fn serve_authenticated_peer(
                     }
                 }
             }
+            stage_timer.enter("other", Instant::now());
 
             if capturer.is_secure_desktop_blocked() {
                 if !secure_desktop_notified {
@@ -4439,6 +4451,7 @@ pub async fn serve_authenticated_peer(
                         || path_arbiter_cap.lock().as_ref().is_none_or(|a| {
                             a.current().transport == aether_net::path_policy::Transport::FastPath
                         });
+                    stage_timer.enter("send cursor", Instant::now());
                     let sent_fp = prefer_fastpath_cursor
                         && udp_fp_cap
                             .lock()
@@ -4447,6 +4460,7 @@ pub async fn serve_authenticated_peer(
                     if !sent_fp {
                         let _ = conn_cap.send_datagram(dgram);
                     }
+                    stage_timer.enter("other", Instant::now());
                 }
 
                 if let Some(shape) = cur.shape {
@@ -4492,7 +4506,9 @@ pub async fn serve_authenticated_peer(
                     reacquire_settle_until = None;
                 }
                 last_pixel_store_at = Instant::now();
+                stage_timer.enter("store frame", Instant::now());
                 slot_producer.store(desktop);
+                stage_timer.enter("other", Instant::now());
             } else if cfg!(target_os = "windows") {
                 // Sleep completely outside DXGI `AcquireNextFrame` with ZERO `ID3D11Device` lock held:
                 // 1 ms during active interaction, or 8 ms low-power wait when idle that wakes in
@@ -5070,6 +5086,7 @@ pub async fn serve_authenticated_peer(
                 }
             };
 
+            let mut stage_timer = StageTimer::new(Instant::now());
             while !stop_enc.load(Ordering::Relaxed) && conn_enc.close_reason().is_none() {
                 // Liveness for `RequestVideoPipelineRestart`. Must stay ahead of every `continue`
                 // below so an idle, paused or backpressured encoder never looks hung.
@@ -5077,6 +5094,16 @@ pub async fn serve_authenticated_peer(
                     idr_clock_epoch.elapsed().as_micros() as u64,
                     Ordering::Relaxed,
                 );
+                if let Some((total, stage, spent)) =
+                    stage_timer.restart(Instant::now(), STALL_REPORT)
+                {
+                    tracing::warn!(
+                        "video encoder loop iteration took {} ms, {} ms of it in {stage}{}",
+                        total.as_millis(),
+                        spent.as_millis(),
+                        crate::host_power::pressure_note()
+                    );
+                }
                 if video_paused_enc.load(Ordering::Acquire) {
                     was_video_paused = true;
                     held_async_encoded = None;
@@ -5090,6 +5117,7 @@ pub async fn serve_authenticated_peer(
                         host_pipeline_ewma_us,
                         &reported_backend,
                     );
+                    stage_timer.enter("sleep", Instant::now());
                     std::thread::sleep(Duration::from_millis(40));
                     next_due = Instant::now();
                     last_frame_sent = Instant::now();
@@ -5197,7 +5225,9 @@ pub async fn serve_authenticated_peer(
                 // `next_due`, and preserve it across `in_flight` / `queue_budget` waits so an
                 // already-encoded P-frame is never silently discarded on `continue`.
                 if held_async_encoded.is_none() {
+                    stage_timer.enter("poll encoder output", Instant::now());
                     held_async_encoded = encoder.poll_pending_encoded().ok().flatten();
+                    stage_timer.enter("other", Instant::now());
                 }
                 if held_async_encoded.is_none() && frame_seq > 1 {
                     let now = Instant::now();
@@ -5216,6 +5246,7 @@ pub async fn serve_authenticated_peer(
                             host_pipeline_ewma_us,
                             &reported_backend,
                         );
+                        stage_timer.enter("pacing sleep", Instant::now());
                         enc_waiter.sleep_until(gate);
                         continue;
                     }
@@ -5375,6 +5406,7 @@ pub async fn serve_authenticated_peer(
                         host_pipeline_ewma_us,
                         &reported_backend,
                     );
+                    stage_timer.enter("backpressure sleep", Instant::now());
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -5567,6 +5599,7 @@ pub async fn serve_authenticated_peer(
                         host_pipeline_ewma_us,
                         &reported_backend,
                     );
+                    stage_timer.enter("backpressure sleep", Instant::now());
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -5592,6 +5625,7 @@ pub async fn serve_authenticated_peer(
                         host_pipeline_ewma_us,
                         &reported_backend,
                     );
+                    stage_timer.enter("backpressure sleep", Instant::now());
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
@@ -5649,6 +5683,7 @@ pub async fn serve_authenticated_peer(
                 let mut frame_captured_at: Option<Instant> = None;
                 let mut pre_encoded = held_async_encoded.take();
                 let drained_async_output = pre_encoded.is_some();
+                stage_timer.enter("frame wait", Instant::now());
                 let frame_to_encode = if pre_encoded.is_some() {
                     None
                 } else if let Some(desktop) = frame_slot.take_wait(slot_wait) {
@@ -5709,6 +5744,7 @@ pub async fn serve_authenticated_peer(
                         shared_cfg.lock().force_keyframe = false;
                         encoder.set_micro_dirty(false);
                         encoder.request_keyframe();
+                        stage_timer.enter("re-encode", Instant::now());
                         match encoder.reencode_last_frame()? {
                             Some(encoded_kf) => {
                                 had_motion_burst = false;
@@ -5724,8 +5760,10 @@ pub async fn serve_authenticated_peer(
                                 // 4K IDRs); wait 2 ms and harvest via `poll_pending_encoded()`.
                                 if !encoder.has_pending_hw_output() {
                                     shared_cfg.lock().force_keyframe = true;
+                                    stage_timer.enter("sleep", Instant::now());
                                     std::thread::sleep(Duration::from_millis(4));
                                 } else {
+                                    stage_timer.enter("sleep", Instant::now());
                                     std::thread::sleep(Duration::from_millis(2));
                                 }
                                 maybe_send_telemetry(
@@ -5752,6 +5790,7 @@ pub async fn serve_authenticated_peer(
                     // screen immediately without waiting for remote desktop motion!
                     pending_static_idr_companion = false;
                     encoder.set_micro_dirty(false);
+                    stage_timer.enter("re-encode", Instant::now());
                     if let Ok(Some(companion)) = encoder.reencode_last_frame() {
                         frame_is_synthetic = true;
                         pre_encoded = Some(companion);
@@ -5773,6 +5812,7 @@ pub async fn serve_authenticated_peer(
                     motion_burst_frames = 0;
                     encoder.set_micro_dirty(false);
                     encoder.set_sharpness_boost(true);
+                    stage_timer.enter("re-encode", Instant::now());
                     let flush_res = encoder.reencode_last_frame();
                     encoder.set_sharpness_boost(false);
                     if let Ok(Some(flushed)) = flush_res {
@@ -5804,6 +5844,7 @@ pub async fn serve_authenticated_peer(
                     );
                     continue;
                 };
+                stage_timer.enter("other", Instant::now());
 
                 let (encoded, fec_ratio, ts_us, is_synthetic) = if let Some(pending) = pre_encoded {
                     // Live async hardware packets drained via `poll_pending_encoded()` (`!frame_is_synthetic`)
@@ -5967,6 +6008,7 @@ pub async fn serve_authenticated_peer(
                     }
                     pending_capture_ts.push_back(desktop_captured_at);
 
+                    stage_timer.enter("encode", Instant::now());
                     #[cfg(target_os = "windows")]
                     let enc_start = Instant::now();
                     #[cfg(target_os = "windows")]
@@ -6082,6 +6124,7 @@ pub async fn serve_authenticated_peer(
                         encoder.encode_bgra(desktop.width, desktop.height, &desktop.bgra_bytes)?;
                     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                     let enc_elapsed_us = enc_start.elapsed().as_micros() as u32;
+                    stage_timer.enter("other", Instant::now());
                     if let Some(reject_reason) = encoder.take_yuv444_rejection() {
                         shared_cfg.lock().yuv444 = false;
                         {
@@ -6308,11 +6351,13 @@ pub async fn serve_authenticated_peer(
                 let job_bytes = job.encoded.payload.len() as u64;
                 pacer_queued.fetch_add(1, Ordering::Release);
                 pacer_pending_bytes.fetch_add(job_bytes, Ordering::Release);
+                stage_timer.enter("hand off to pacer", Instant::now());
                 if pacer_tx.send(job).is_err() {
                     pacer_queued.fetch_sub(1, Ordering::Release);
                     pacer_pending_bytes.fetch_sub(job_bytes, Ordering::Release);
                     break;
                 }
+                stage_timer.enter("other", Instant::now());
 
                 maybe_send_telemetry(
                     &mut last_telemetry_at,

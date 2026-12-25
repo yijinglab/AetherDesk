@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod host_power;
 mod presenter;
 mod presenter_helpers;
 mod privacy_shield;
