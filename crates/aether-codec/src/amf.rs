@@ -2578,9 +2578,14 @@ impl AmfDecoder {
         }
         std::ptr::copy_nonoverlapping(annexb.as_ptr(), dst, annexb.len());
         std::ptr::write_bytes(dst.add(annexb.len()), 0, PADDING);
-        ((*(*buf).pVtbl).SetPts)(buf, self.pts_counter * 166_667);
+        // Counting from 1 keeps 0 meaning "the output carries no timestamp".
         self.pts_counter = self.pts_counter.wrapping_add(1);
+        ((*(*buf).pVtbl).SetPts)(buf, self.last_input_pts());
         Ok(buf)
+    }
+
+    fn last_input_pts(&self) -> i64 {
+        self.pts_counter.wrapping_mul(166_667)
     }
 
     pub fn decode_into(
@@ -2702,13 +2707,20 @@ impl AmfDecoder {
                 let mut out_data: *mut AMFData = std::ptr::null_mut();
                 let rc = ((*(*self.decoder).pVtbl).QueryOutput)(self.decoder, &mut out_data);
                 if rc == AMF_OK && !out_data.is_null() {
+                    // The decoder copies the input timestamp onto its output surface.
+                    let out_pts = ((*(*out_data).pVtbl).GetPts)(out_data);
                     let reuse = latest.take().or_else(|| recycle_slot.take());
                     match self.drain_one_surface(out_data, req_w, req_h, bt709, reuse) {
                         Ok(Some(planes)) => {
-                            // Immediately return the decoded surface instead of looping into a
-                            // second `QueryOutput` that blocks for the full `QueryTimeout = 2 ms`
-                            // waiting on a non-existent second frame.
-                            return Ok(Some(planes));
+                            if out_pts != 0 && out_pts >= self.last_input_pts() {
+                                // Caught up: skip querying for a second frame that does not exist,
+                                // which would block for the full `QueryTimeout = 2 ms`.
+                                return Ok(Some(planes));
+                            }
+                            // Behind (an earlier decode overran its budget) or no timestamp:
+                            // query again so the picture does not stay one frame late.
+                            latest = Some(planes);
+                            continue;
                         }
                         Ok(None) => continue,
                         Err(err) if err.contains("smaller than stream") && reinit_count < 3 => {
