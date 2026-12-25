@@ -36,12 +36,16 @@
 //!   other: the negotiator (A3a/A3b: whether the fast path should even exist right now), the
 //!   encode loop (A3e: which carrier serves each video frame), both NACK retransmission entry
 //!   points (A3d, now also consistent with each other -- the fast-path-side one never consulted
-//!   this at all before), and the cursor and audio senders. `ctrl_task`'s own
-//!   `is_direct`/`mode_label`/`xdp_active` reporting (A3c), `udp_fastpath.rs`'s internal
-//!   direct-vs-relay promotion (A4-A6), the Viewer's own LAN-only-NACK-via-QUIC rule (A8), and
-//!   tier classification (C1) are not wired to this module yet -- each is its own follow-up
-//!   pass. The Viewer's independent fast-path teardown (A3f, `aether_viewer::lib`'s
-//!   `emit_hud`) *is* wired, gated on the same `CAP_MEDIA_PATH_V2` grant.
+//!   this at all before), the cursor and audio senders, and `ctrl_task`'s own
+//!   `is_direct`/`mode_label`/`xdp_active` reporting (A3c, reusing the same decision's own
+//!   `PathClass` fields rather than re-deriving them). The Viewer's own LAN-only-NACK-via-QUIC
+//!   rule (A8) is independently wired to this module's [`PathClass::classify`] (not to a shared
+//!   `PathArbiter` instance -- Viewer has none; see `aether_viewer::lib`'s
+//!   `classify_is_lan_nack` doc comment for why that is the right boundary here). The Viewer's
+//!   independent fast-path teardown (A3f, `aether_viewer::lib`'s `emit_hud`) *is* wired, gated on
+//!   the same `CAP_MEDIA_PATH_V2` grant. `udp_fastpath.rs`'s internal direct-vs-relay promotion
+//!   (A4-A6) and tier classification (C1) are not wired to this module yet -- each is its own
+//!   follow-up pass.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -94,6 +98,16 @@ impl PathKind {
             Self::P2pV4 => "P2P",
             Self::XdpRelay | Self::QuicRelay => "Relay",
         }
+    }
+
+    /// `true` for the three kinds the design doc (§3.3 "加快快速通道直连建立") calls out as
+    /// never port-translated by a NAT: LAN, an overlay VPN (Tailscale/WireGuard-style ULA or
+    /// RFC1918 tunnel), or global IPv6. A caller can safely pair one of these kinds' own IP with
+    /// a port learned from a *different* local interface's already-reported P2P candidate,
+    /// because that port is not NAT-remapped differently per interface the way a public IPv4
+    /// direct path's port might be.
+    pub fn has_no_nat_ambiguity(self) -> bool {
+        matches!(self, Self::Lan | Self::VpnDirect | Self::P2pV6)
     }
 }
 
@@ -734,5 +748,15 @@ mod tests {
         }
         assert_eq!(PathKind::XdpRelay.to_direct_mode_label(), "Relay");
         assert_eq!(PathKind::QuicRelay.to_direct_mode_label(), "Relay");
+    }
+
+    #[test]
+    fn has_no_nat_ambiguity_is_true_only_for_lan_vpn_and_v6() {
+        for kind in [PathKind::Lan, PathKind::VpnDirect, PathKind::P2pV6] {
+            assert!(kind.has_no_nat_ambiguity(), "{kind:?} should have no NAT ambiguity");
+        }
+        for kind in [PathKind::P2pV4, PathKind::XdpRelay, PathKind::QuicRelay] {
+            assert!(!kind.has_no_nat_ambiguity(), "{kind:?} should have NAT ambiguity");
+        }
     }
 }

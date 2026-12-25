@@ -2765,9 +2765,40 @@ impl UdpFastPath {
         }
     }
 
+    /// Phase 3 A3 optional optimization (05-phase3-design doc §3.3, "加快快速通道直连建立"):
+    /// pairs `hint_ip` (see `direct_path_ip_hint` in `lib.rs`) with each distinct port already
+    /// present in `existing` (capped at 8, see below), since `hint_ip`'s own port (the live QUIC
+    /// path's port) is almost never the fast-path UDP socket's port, while a port the peer's own
+    /// `P2pUdpCandidates` already reported for a *different* local interface is worth trying
+    /// against this otherwise-untried IP too. A free function (not inlined into
+    /// `spawn_synchronized_punch`) specifically so the synthesis itself is unit-testable without
+    /// a live `UdpFastPath`.
+    fn synthesize_hint_candidates(hint_ip: IpAddr, existing: &[SocketAddr]) -> Vec<SocketAddr> {
+        let mut ports: Vec<u16> = existing.iter().map(|a| a.port()).collect();
+        ports.sort_unstable();
+        ports.dedup();
+        // Defensive cap: a well-behaved peer reports 1-3 distinct ports in practice (the same
+        // bound local port repeated across several interface IPs, plus maybe one NAT-mapped
+        // external port). Capping at 8 keeps a buggy or hostile peer's candidate list from
+        // turning this optional hint into a probe-count amplifier.
+        ports.truncate(8);
+        ports.into_iter().map(|port| SocketAddr::new(hint_ip, port)).collect()
+    }
+
     /// Launches the 4-wave synchronized multi-strategy direct UDP hole-punching engine against
     /// `peer_msg` (`ControlMessage::P2pUdpCandidates`), aborting any superseded round immediately.
-    pub fn spawn_synchronized_punch(self: &Arc<Self>, peer_msg: ControlMessage) {
+    ///
+    /// `extra_candidate_ip_hint`: Phase 3 A3 optional optimization (05-phase3-design doc §3.3),
+    /// default `None` unless the caller has both opted into `AETHER_PATH_ARBITER` +
+    /// `CAP_MEDIA_PATH_V2` and found one via `direct_path_ip_hint`. Folded into the same
+    /// candidate list the peer sent (deduplicated the same way) rather than given any special
+    /// priority, so a wrong or stale hint costs at most a few extra probe packets instead of
+    /// displacing a real candidate.
+    pub fn spawn_synchronized_punch(
+        self: &Arc<Self>,
+        peer_msg: ControlMessage,
+        extra_candidate_ip_hint: Option<IpAddr>,
+    ) {
         let ControlMessage::P2pUdpCandidates {
             round,
             nat_kind: peer_nat_u8,
@@ -2796,6 +2827,13 @@ impl UdpFastPath {
                 if addr.ip().is_loopback() && !allow_loopback {
                     continue;
                 }
+                if seen.insert(addr) {
+                    parsed.push(addr);
+                }
+            }
+        }
+        if let Some(hint_ip) = extra_candidate_ip_hint {
+            for addr in Self::synthesize_hint_candidates(hint_ip, &parsed) {
                 if seen.insert(addr) {
                     parsed.push(addr);
                 }
@@ -3293,6 +3331,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn synthesize_hint_candidates_pairs_hint_ip_with_every_distinct_existing_port() {
+        let hint_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let existing = [
+            "192.168.1.5:40000".parse().unwrap(),
+            "192.168.1.6:40000".parse().unwrap(), // same port as above -> only one synthesized
+            "203.0.113.9:51000".parse().unwrap(),
+        ];
+        let mut hinted = UdpFastPath::synthesize_hint_candidates(hint_ip, &existing);
+        hinted.sort_by_key(|a: &SocketAddr| a.port());
+        assert_eq!(
+            hinted,
+            vec![
+                SocketAddr::new(hint_ip, 40000),
+                SocketAddr::new(hint_ip, 51000),
+            ]
+        );
+    }
+
+    #[test]
+    fn synthesize_hint_candidates_empty_existing_yields_no_candidates() {
+        let hint_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        assert!(UdpFastPath::synthesize_hint_candidates(hint_ip, &[]).is_empty());
+    }
+
+    #[test]
+    fn synthesize_hint_candidates_caps_distinct_ports_at_eight() {
+        let hint_ip: IpAddr = "192.168.1.50".parse().unwrap();
+        let existing: Vec<SocketAddr> = (0u16..20)
+            .map(|i| SocketAddr::new("203.0.113.9".parse().unwrap(), 40000 + i))
+            .collect();
+        assert_eq!(
+            UdpFastPath::synthesize_hint_candidates(hint_ip, &existing).len(),
+            8
+        );
+    }
+
+    #[test]
     fn direct_silence_threshold_adaptive_bounds_and_cold_start() {
         // Cold start: an unreliable early estimate must keep the historical fixed 1600 ms.
         assert_eq!(
@@ -3658,8 +3733,8 @@ mod tests {
             candidates: vec![format!("127.0.0.1:{}", fp_b.v4_local_port())],
             is_ack_sync: true,
         };
-        fp_b.spawn_synchronized_punch(msg_a);
-        fp_a.spawn_synchronized_punch(msg_b);
+        fp_b.spawn_synchronized_punch(msg_a, None);
+        fp_a.spawn_synchronized_punch(msg_b, None);
 
         for _ in 0..40 {
             if fp_a.is_direct_active() && fp_b.is_direct_active() {

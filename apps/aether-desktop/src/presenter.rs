@@ -2273,6 +2273,20 @@ pub async fn serve_authenticated_peer(
                                 candidates,
                                 is_ack_sync,
                             };
+                            // Phase 3 A3 optional optimization (05-phase3-design doc §3.3,
+                            // "加快快速通道直连建立"), `AETHER_PATH_ARBITER=1` +
+                            // `CAP_MEDIA_PATH_V2`, default off/`None`: see `direct_path_ip_hint`'s
+                            // doc comment for what this is and, just as importantly, what it
+                            // deliberately is not (never a replacement for the peer's own
+                            // candidates, never treated as "no hint means no good path").
+                            let hint_ip = if aether_net::path_policy::path_arbiter_enabled()
+                                && media_path_v2_granted
+                            {
+                                aether_net::active_path_stats(&conn_ctrl)
+                                    .and_then(|s| aether_net::direct_path_ip_hint(&s))
+                            } else {
+                                None
+                            };
                             if !is_ack_sync {
                                 let ips = local_ips_ctrl.clone();
                                 let tx_ref = ctrl_tx_pong.clone();
@@ -2287,10 +2301,10 @@ pub async fn serve_authenticated_peer(
                                     )
                                     .await;
                                     tokio::time::sleep(Duration::from_millis(10)).await;
-                                    fp.spawn_synchronized_punch(peer_msg);
+                                    fp.spawn_synchronized_punch(peer_msg, hint_ip);
                                 });
                             } else {
-                                fp.spawn_synchronized_punch(peer_msg);
+                                fp.spawn_synchronized_punch(peer_msg, hint_ip);
                             }
                         }
                     }

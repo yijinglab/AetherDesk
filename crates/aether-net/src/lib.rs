@@ -341,6 +341,27 @@ pub fn active_path_stats(conn: &Connection) -> Option<ActivePathStats> {
     })
 }
 
+/// Phase 3 A3 optional optimization (05-phase3-design doc §3.3, "加快快速通道直连建立"):
+/// when the QUIC connection is itself already a confirmed no-NAT-ambiguity direct path (LAN,
+/// overlay VPN, or global IPv6 -- the three `PathKind`s `path_policy::PathKind::
+/// has_no_nat_ambiguity` calls out as never port-translated), extracts just that peer's IP so a
+/// caller can try it against whatever port the peer's own `P2pUdpCandidates` already reported
+/// for a *different* local interface. Returns `None` for every other case (relayed, public IPv4
+/// direct where NAT port mapping is a real possibility, or a `peer_addr` this module could not
+/// parse back into a `SocketAddr`) rather than guessing: a wrong guess here only costs a few
+/// wasted punch packets (`spawn_synchronized_punch` already tolerates bad candidates), but a
+/// caller must never read `None` as "this connection has no good path" -- this is purely an
+/// optional hint layered on top of the peer's own candidate list, never a replacement for it.
+pub fn direct_path_ip_hint(stats: &ActivePathStats) -> Option<IpAddr> {
+    if !stats.is_direct {
+        return None;
+    }
+    if !path_policy::PathKind::from_direct_mode_label(stats.mode_label).has_no_nat_ambiguity() {
+        return None;
+    }
+    stats.peer_addr.parse::<SocketAddr>().ok().map(|s| s.ip())
+}
+
 fn extract_http_url_from_debug(raw: &str) -> Option<String> {
     let start = raw.find("http://").or_else(|| raw.find("https://"))?;
     let tail = &raw[start..];
@@ -7298,6 +7319,43 @@ pub async fn read_control_msg_bounded(
 mod tests {
     use super::*;
     use aether_proto::derive_short_code_from_pubkey;
+
+    #[test]
+    fn direct_path_ip_hint_only_for_no_nat_ambiguity_direct_kinds() {
+        let mk = |is_direct: bool, mode_label: &'static str, peer_addr: &str| ActivePathStats {
+            is_direct,
+            rtt: Duration::from_millis(5),
+            mode_label,
+            peer_addr: peer_addr.to_string(),
+        };
+        assert_eq!(
+            direct_path_ip_hint(&mk(true, "LAN", "192.168.1.5:3478")),
+            Some("192.168.1.5".parse().unwrap())
+        );
+        assert_eq!(
+            direct_path_ip_hint(&mk(true, "VPN-Direct", "100.64.0.3:51820")),
+            Some("100.64.0.3".parse().unwrap())
+        );
+        assert_eq!(
+            direct_path_ip_hint(&mk(true, "P2P-v6", "[2408::1]:443")),
+            Some("2408::1".parse().unwrap())
+        );
+        assert_eq!(
+            direct_path_ip_hint(&mk(true, "P2P", "203.0.113.5:443")),
+            None,
+            "public IPv4 direct can be NAT-remapped per interface, so no hint"
+        );
+        assert_eq!(
+            direct_path_ip_hint(&mk(false, "Relay", "203.0.113.5:443")),
+            None,
+            "a relayed path's remote address is the relay, not the peer"
+        );
+        assert_eq!(
+            direct_path_ip_hint(&mk(true, "LAN", "not-a-valid-addr")),
+            None,
+            "falls back to the raw iroh debug string when socket_from_debug failed to parse it"
+        );
+    }
 
     #[test]
     fn decode_control_frame_payload_skips_unknown_variant_then_resyncs() {
