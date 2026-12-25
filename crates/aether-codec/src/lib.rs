@@ -3849,13 +3849,14 @@ impl ScreenEncoder {
 
         if self.vt_hw.is_some() {
             // Keep ZERO ScreenCaptureKit IOSurfaces pinned! Periodically refresh a reusable
-            // detached CVPixelBuffer in-place (on IDR, >= 500 ms, or genuine scroll-stop tail
-            // >= 85 ms so steady 24-30 FPS video NEVER triggers per-frame CPU copies or IOSurface
-            // allocations) for static-screen `reencode_last_frame()` refinement.
+            // detached CVPixelBuffer in-place (on IDR, >= 180 ms, or a slowdown >= 32 ms such as a
+            // scroll coming to rest) for static-screen `reencode_last_frame()` refinement. The
+            // settle frame only runs when this copy holds the last frame, so longer thresholds
+            // leave text at motion quality after scrolling stops.
             let now = std::time::Instant::now();
             let tail_slowdown = self
                 .last_mac_live_at
-                .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(85));
+                .is_some_and(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(32));
             self.last_mac_live_at = Some(now);
             let refresh_detached = force_idr
                 || tail_slowdown
@@ -3866,7 +3867,7 @@ impl ScreenEncoder {
                     .is_some_and(|p| p.dims() != (hw_w, hw_h) || p.bt709() != input.bt709)
                 || self
                     .last_mac_pb_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(500));
+                    .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_millis(180));
             if refresh_detached {
                 let ok = unsafe {
                     videotoolbox::RetainedCvPixelBuffer::copy_from_or_alloc(
